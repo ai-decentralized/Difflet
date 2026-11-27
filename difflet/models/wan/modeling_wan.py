@@ -710,11 +710,11 @@ class WanAttention(nn.Module):
                                         causal=False)
             else:
                 if cp_self_attn:
-                    stacked_kv = torch.stack([k, v], dim=0)  # [2, B, heads, S/cp, head_dim]
-                    stacked_kv = gather_from_tensor_model_parallel_region_with_dim(
-                        stacked_kv, gather_dim=3, process_group=self.cp_group
-                    )  # [2, B, heads, S, head_dim]
-                    k, v = torch.unbind(stacked_kv, dim=0)
+                    # K and V all-gathered separately: stacking them for one collective
+                    # copies both, before and after it.
+                    k, v = (gather_from_tensor_model_parallel_region_with_dim(
+                        t, gather_dim=2, process_group=self.cp_group) for t in (k, v)
+                    )  # [B, heads, S, head_dim]
                 out = _attn_kernel(q, k, v, head_dim=self.head_dim,
                                    mx=not self.is_cross_attention,
                                    constmax_sigma=getattr(self, "constmax_sigma", None))
