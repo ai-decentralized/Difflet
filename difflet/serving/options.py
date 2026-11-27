@@ -172,8 +172,11 @@ _GUIDANCE_DISTILLED_MODELS = frozenset({"flux", "hunyuan_video", "minimax_h3"})
 
 # --attention const-max: the models served natively (difflet.backends.neuron.serving) that
 # have a committed const-max table (difflet/models/<model>/attn_constmax.json; the CLI's
-# CONSTMAX_MODELS). MiniMax-H3 has none yet.
-_CONSTMAX_SERVING_MODELS = frozenset({"flux", "qwen_image", "wan", "hunyuan_video", "ltx_2"})
+# CONSTMAX_MODELS), and MiniMax-H3, whose own adapter (difflet.serving.models.minimax_h3) exports the
+# variable the same way.
+_CONSTMAX_SERVING_MODELS = frozenset(
+    {"flux", "qwen_image", "wan", "hunyuan_video", "ltx_2", "minimax_h3"}
+)
 
 # --quant mxfp8: the models served natively (difflet.backends.neuron.serving) that have MXFP8
 # target layers (difflet.quant.targets; the CLI's QUANT_MODELS). MiniMax-H3 has none yet.
