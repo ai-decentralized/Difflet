@@ -434,11 +434,11 @@ class _QwenImageTrainiumAttnProcessor:
         else:
             # gather_kv path: all-gather image K,V before joint attention.
             if self.context_parallel_enabled:
-                stacked_kv = torch.stack([img_key, img_value], dim=0)  # [2, B, S/cp, H, d]
-                stacked_kv = gather_from_tensor_model_parallel_region_with_dim(
-                    stacked_kv, gather_dim=2, process_group=self.cp_group
-                )  # [2, B, S, H, d]
-                img_key, img_value = torch.unbind(stacked_kv, dim=0)
+                # K and V all-gathered separately: stacking them for one collective
+                # copies both, before and after it.
+                img_key, img_value = (gather_from_tensor_model_parallel_region_with_dim(
+                    t, gather_dim=1, process_group=self.cp_group) for t in (img_key, img_value)
+                )  # [B, S, H, d]
 
             joint_query = torch.cat([txt_query, img_query], dim=1)
             joint_key = torch.cat([txt_key, img_key], dim=1)
@@ -538,11 +538,10 @@ class _QwenImageTrainiumAttnProcessor:
             )
             return bhsd(torch.cat([txt_out, img_out], dim=2))
         if self.context_parallel_enabled:
-            stacked_kv = gather_from_tensor_model_parallel_region_with_dim(
-                torch.stack([img_key, img_value], dim=0), gather_dim=2,
-                process_group=self.cp_group,
-            )
-            img_key, img_value = torch.unbind(stacked_kv, dim=0)
+            # K and V all-gathered separately: stacking them for one collective
+            # copies both, before and after it.
+            img_key, img_value = (gather_from_tensor_model_parallel_region_with_dim(
+                t, gather_dim=1, process_group=self.cp_group) for t in (img_key, img_value))
         if int(img_key.shape[1]) != int(image_seq_len):
             raise ValueError(
                 f"image keys {int(img_key.shape[1])} != image_seq_len {int(image_seq_len)}"

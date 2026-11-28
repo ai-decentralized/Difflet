@@ -456,11 +456,12 @@ def test_cp2_gather_kv_matches_tp1(tiny, world_size, tp, exec_mode):
         assert result["warmup_shapes"] == WARMUP_SHAPES  # every rank gets the full sequence
         assert result["unwarmed_shapes"] == []
         if exec_mode == "compile":
-            # One graph for both blocks; its only collective is the image K/V all-gather (the
-            # token scatter is a local narrow and the output gather is outside the blocks).
+            # One graph for both blocks; its only collectives are the image K and V all-gathers,
+            # one each (the token scatter is a local narrow and the output gather is outside
+            # the blocks).
             assert result["compiled_blocks"] == TINY_BLOCK_NAMES
             assert result["unique_graphs_after_forwards"] == 1
-            assert result["collectives_per_graph"] == [1]
+            assert result["collectives_per_graph"] == [2]
 
 
 # ---- (e2) the text mask ----------------------------------------------------------------------
