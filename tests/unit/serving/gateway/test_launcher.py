@@ -225,3 +225,21 @@ def test_down_terms_then_kills(tmp_path, monkeypatch):
     assert sent[0] == (4242, signal.SIGTERM)
     assert sent[-1] == (4242, signal.SIGKILL)
     assert not pid_file.exists()
+
+
+def test_up_runs_an_entry_on_all_its_devices(tmp_path, fake_host, popen):
+    sock, port = _closed_port()
+    popen.on_poll = lambda proc: sock.listen()
+    config = _config(tmp_path, _entry(device=10, devices=(10, 11), port=port))
+    up(config)
+    (launch,) = popen.calls
+    assert launch.kwargs["env"]["NEURON_RT_VISIBLE_CORES"] == "40-47"
+    assert launch.argv[:3] == ["taskset", "-c", "0-95"]  # devices 10 and 11: NUMA node 1
+    sock.close()
+
+
+def test_up_refuses_an_entry_when_any_of_its_devices_is_busy(tmp_path, fake_host, popen):
+    fake_host[11] = [{"pid": 999998, "comm": "python", "uid": 1, "NEURON_RT_VISIBLE_CORES": "44-47"}]
+    with pytest.raises(LauncherError, match=r"device 10\+11 .*999998"):
+        up(_config(tmp_path, _entry(device=10, devices=(10, 11))))
+    assert popen.calls == []

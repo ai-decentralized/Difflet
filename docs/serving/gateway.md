@@ -70,14 +70,14 @@ models:
 | `gateway.wait` | Estimated waits at which the page warns and the gateway refuses ([Wait thresholds](#wait-thresholds)); each field optional |
 | `runs_dir` | Parent of each backend's working directory (required) |
 | `model_id` | A checkpoint `difflet serve` serves (`model_id` with a trailing `/` routes the same) |
-| `device` | The Neuron device the backend gets, all its cores |
+| `device` | The Neuron device the backend gets, all its cores. A list (`device: [6, 7]`) runs one backend on all of them, for a model whose layout needs more cores than one device has (Wan 2.2 A14B, `--tp-degree 8`); pick devices that are directly linked (`neuron-ls`'s connected devices; on trn3 the pairs 0+1, 2+3, …, 14+15), or the backend's first collective fails. No device may appear in two entries |
 | `port` | The backend's port on `127.0.0.1` |
 | `cache_dir` | The backend's `--cache-dir`: compiled artifacts and generated videos |
 | `serve_args` | Every other `difflet serve` flag; the shape flags here are what the page shows |
 | `slug` | Optional name of the working directory; default: the model id, lower-cased, with `/` and `.` as `-` |
 | `env` | Optional extra environment for this backend (`HF_HUB_CACHE`, `PYTHONPATH`, ...) |
 | `estimate` | Optional, measured: a request takes about `base_s + per_step_s * steps` seconds. The page shows it; the wait thresholds use it at the entry's default steps (`defaults`) |
-| `defaults` | Optional `{steps, guidance, negative_prompt}`: what the page sends when its Steps or Guidance field is empty, and the steps the estimates and wait thresholds assume. Unset, the backend's own default (the model's spec). `guidance` is refused for a model that takes none (Qwen-Image, MiniMax-H3). API requests that omit them still get the backend's default. `negative_prompt` (video models with guidance only) is different: the gateway adds it to every `/v1/videos` form that has no `negative_prompt` field, page and API alike, since the backends otherwise run CFG against an empty prompt; a client's own `negative_prompt`, even an empty one, is forwarded as sent. Wan 2.1 and LTX-2 ship one in their model cards |
+| `defaults` | Optional `{steps, guidance, negative_prompt, guidance_2}`: what the page sends when its Steps or Guidance field is empty, and the steps the estimates and wait thresholds assume. Unset, the backend's own default (the model's spec). `guidance` is refused for a model that takes none (Qwen-Image, MiniMax-H3). API requests that omit them still get the backend's default. `negative_prompt` (video models with guidance only) is different: the gateway adds it to every `/v1/videos` form that has no `negative_prompt` field, page and API alike, since the backends otherwise run CFG against an empty prompt; a client's own `negative_prompt`, even an empty one, is forwarded as sent. Wan 2.1 and LTX-2 ship one in their model cards. `guidance_2` (Wan 2.2 A14B only) is filled in the same way as `guidance_scale_2`, the low-noise stage's scale (the model card's 3.0; without it the backend reuses `guidance_scale`) |
 
 The file is refused, with the field named, when a field is unknown, a model, device, port or
 slug repeats, the gateway's port is also a backend's, `serve_args` sets `--host`, `--port`,
