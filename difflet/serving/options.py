@@ -157,16 +157,17 @@ class ServeOptions:
 # which hands the flags to the same pipelines `difflet generate` runs). Every other
 # backend refuses both modes in serving (see _validate_probe_free_teacache).
 _PROBE_FREE_TEACACHE_SERVING_MODELS = frozenset(
-    {"flux", "qwen_image", "wan", "hunyuan_video", "ltx_2"}
+    {"flux", "qwen_image", "wan", "hunyuan_video", "hunyuan_video_15", "ltx_2"}
 )
 _PROBE_FREE_TEACACHE_SERVING_BACKENDS = frozenset({"tpu", "neuron"})
 
 # --cfg-parallel splits the two classifier-free-guidance branches (uncond, cond) over two rank
 # groups. Served on the native neuron backend (difflet.backends.neuron.serving) for the models
-# whose resident app runs both branches on the request path: Wan 2.1 and LTX-2 take the
-# request's guidance_scale and negative prompt and, under CFG parallel, make one batch-2 DiT
-# call per step (the trn3 eval's best layout for both is TP2 x CFG2).
-_NATIVE_CFG_PARALLEL_SERVING_MODELS = frozenset({"wan", "ltx_2"})
+# whose resident app runs both branches on the request path: Wan 2.1, HunyuanVideo 1.5 and
+# LTX-2 take the request's guidance_scale and negative prompt and, under CFG parallel, make one
+# batch-2 DiT call per step (TP2 x CFG2 is the trn3 eval's best layout for Wan 2.1 and LTX-2 and
+# HunyuanVideo 1.5's registry default).
+_NATIVE_CFG_PARALLEL_SERVING_MODELS = frozenset({"wan", "hunyuan_video_15", "ltx_2"})
 # Guidance-distilled DiTs: one forward per step, so there is no second branch to split.
 _GUIDANCE_DISTILLED_MODELS = frozenset({"flux", "hunyuan_video", "minimax_h3"})
 
@@ -175,7 +176,7 @@ _GUIDANCE_DISTILLED_MODELS = frozenset({"flux", "hunyuan_video", "minimax_h3"})
 # CONSTMAX_MODELS), and MiniMax-H3, whose own adapter (difflet.serving.models.minimax_h3) exports the
 # variable the same way.
 _CONSTMAX_SERVING_MODELS = frozenset(
-    {"flux", "qwen_image", "wan", "hunyuan_video", "ltx_2", "minimax_h3"}
+    {"flux", "qwen_image", "wan", "hunyuan_video", "hunyuan_video_15", "ltx_2", "minimax_h3"}
 )
 
 # --quant mxfp8: the models served natively (difflet.backends.neuron.serving) that have MXFP8
@@ -395,8 +396,8 @@ def build_serving_profile(
 
 
 def _validate_cfg_parallel(*, model_id: str, model_type: str) -> None:
-    """Accept --cfg-parallel where a served app runs both CFG branches per request: Wan 2.1 and
-    LTX-2 on the native neuron backend. Everything else is refused at option resolution,
+    """Accept --cfg-parallel where a served app runs both CFG branches per request: Wan 2.1,
+    HunyuanVideo 1.5 and LTX-2 on the native neuron backend. Everything else is refused at option resolution,
     before a worker loads any weights, with the reason."""
     from difflet.backends.registry import current_backend
 

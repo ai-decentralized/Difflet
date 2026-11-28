@@ -194,7 +194,7 @@ Measured timings against stock diffusers, and the full pass/limit matrix, are in
 | Qwen-Image | ✅ image | ✅ | ✅ | ✅ | ✅ image | ✅ |
 | Wan 2.2 / 2.1 | ✅ video | ✅ | ✅ | ✅ | ✅ video ¹² | ✅ |
 | HunyuanVideo | ✅ video | ✅ | ✅ | ✅ | ✅ video | ✅ |
-| HunyuanVideo 1.5 | ⚠️ video ¹⁶ | ❌ | ⚠️ ¹⁷ | ✅ | ❌ | ✅ |
+| HunyuanVideo 1.5 | ⚠️ video ¹⁶ | ❌ | ⚠️ ¹⁷ | ✅ | ✅ video ¹⁸ | ✅ |
 | LTX-2 | ✅ video | ❌ | ✅ | ✅ | ✅ video | ✅ |
 | MiniMax-H3 | ✅ video + stereo audio | ❌ | ❌ | ❌ | ❌ | ❌ |
 
@@ -298,6 +298,7 @@ reference for all seven models).
 15. `--tp-degree 4 --sp` needs the image token count divisible by 4. It works at 320×512×61; at the default 480×848×121 it is refused before compile, so use the default `--tp-degree 2 --cfg-parallel` there.
 16. The DiT runs on the NeuronCores; the VAE decodes on the host by default (diffusers' tiled decoder in fp32), because the compiled decoder does not build on neuronx-cc 2.26 (`--device-vae` opts into it). The host decode takes about 7 minutes at 320×512×61 and about 45 minutes at 480×848×121. Verified on device: TP2, TP2 × CFG2, TP4, TP4 + SP, TP2 × CP2 (ulysses and gather_kv), DP, JSONL batches and the default shape; see [docs/verification/hv15-aot-evidence.md](docs/verification/hv15-aot-evidence.md).
 17. Available but not recommended for HunyuanVideo 1.5: the calibration signal is weak and the output is visibly degraded, and the probe loads a second copy of the DiT weights, so it does not fit at the default shape. Use `--teacache-cadence 2` (20 of 50 steps skipped, about 40% less denoise time).
+18. Native backend (`DIFFLET_BACKEND=neuron`) only. `difflet serve` runs the CLI's encode, transformer and vae stages in one resident process per rank: the Qwen2.5-VL/ByT5 encoders on rank 0's host, the DiT on every rank, the VAE's tiles decoded across all the ranks (bit-identical to one core; on a cold cache rank 0 first builds the decoder's kernels on its own core). Default `--tp-degree 2 --cfg-parallel` at 480×848×121 on one trn3 device; `--attention const-max` and `--teacache-cadence 2` are served, `--quant mxfp8` is not (no default MXFP8 target table).
 
 Context parallelism (`--cp-degree > 1`) and CFG-parallel both consume the data-parallel lanes, so they are mutually exclusive, except for HunyuanVideo-1.5 on the native `--backend neuron` path, which runs `--tp-degree 2 --cfg-parallel --cp-degree 2` on 8 cores; each is mutually exclusive with `--sp`. `world_size = dp × (2 if cfg-parallel else 1) × cp_degree × tp_degree`; `--sp` leaves it unchanged. `difflet plan --model-id <id>` lists the combinations your host can run.
 
@@ -491,7 +492,7 @@ serving profile owns all four cores on a `trn2.3xlarge`, so you cannot run two s
 server and a CLI generation, at the same time.
 
 On the PyTorch-native `neuron` backend (`DIFFLET_BACKEND=neuron`, e.g. trn3), FLUX.1-dev,
-Qwen-Image, Wan 2.1 and 2.2, HunyuanVideo and LTX-2 serve through
+Qwen-Image, Wan 2.1 and 2.2, HunyuanVideo 1.0 and 1.5 and LTX-2 serve through
 `difflet/backends/neuron/serving.py`:
 one resident pipeline per rank, the VAE decode in the same process, the primary rank writing the
 PNG or MP4 (LTX-2 without its audio track). Nothing is compiled ahead of time: the first start

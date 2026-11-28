@@ -1,5 +1,6 @@
-"""Native neuron serving for FLUX, Qwen-Image, Wan 2.1 and 2.2, HunyuanVideo and LTX-2: routing,
-the per-model call contract, the runtime plan, and the rank-0-only output. No device."""
+"""Native neuron serving for FLUX, Qwen-Image, Wan 2.1 and 2.2, HunyuanVideo 1.0 and 1.5 and
+LTX-2: routing, the per-model call contract, the runtime plan, and the rank-0-only output.
+No device."""
 
 from __future__ import annotations
 
@@ -25,8 +26,9 @@ QWEN = "Qwen/Qwen-Image"
 WAN21 = "Wan-AI/Wan2.1-T2V-14B-Diffusers"
 WAN22 = "Wan-AI/Wan2.2-T2V-A14B-Diffusers"
 HV = "hunyuanvideo-community/HunyuanVideo"
+HV15 = "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v"
 LTX2 = "Lightricks/LTX-2"
-NATIVE_IDS = (FLUX, QWEN, WAN21, WAN22, HV, LTX2)
+NATIVE_IDS = (FLUX, QWEN, WAN21, WAN22, HV, HV15, LTX2)
 ADAPTER = "difflet.backends.neuron.serving:NeuronServingStageAdapter"
 
 
@@ -117,6 +119,8 @@ def test_application_kwargs_load_the_decoder_in_process():
     assert kwargs["hunyuan_video"]["enable_vae_decoder"] is True
     assert kwargs["ltx_2"]["enable_decode_components"] is True
     assert kwargs["ltx_2"]["text_encoder_device"] == "neuron"
+    # The CLI's stages in one app; no prompt budget to pass (the spec has none).
+    assert kwargs["hunyuan_video_15"] == {"encoder_threads": 12}
 
 
 def test_request_kwargs_per_model(on_neuron):
@@ -146,6 +150,15 @@ def test_request_kwargs_per_model(on_neuron):
     hv = _profile(HV)
     got = native.native_request_kwargs("hunyuan_video", _request(HV, hv), hv, primary=True)
     assert set(got) == {"prompt", "num_inference_steps", "guidance_scale", "output_type"}
+
+    hv15 = _profile(HV15)
+    assert (hv15.height, hv15.width, hv15.num_frames) == (480, 848, 121)
+    got = native.native_request_kwargs("hunyuan_video_15", _request(HV15, hv15, negative_prompt="blur"),
+                                       hv15, primary=False)
+    assert got == {"prompt": "a red fox", "num_inference_steps": 7, "guidance_scale": 3.0,
+                   "output_type": "pt", "negative_prompt": "blur"}
+    got = native.native_request_kwargs("hunyuan_video_15", _request(HV15, hv15), hv15, primary=True)
+    assert "negative_prompt" not in got  # the app encodes "" for the unconditional branch
 
 
 def test_ltx2_decodes_on_the_primary_replica_only(on_neuron):
@@ -256,7 +269,7 @@ def _cfg_profile(model_id: str):
     return resolve_serving_model(options).profile
 
 
-@pytest.mark.parametrize("model_id", [WAN21, LTX2])
+@pytest.mark.parametrize("model_id", [WAN21, HV15, LTX2])
 def test_cfg_parallel_is_served_natively_for_true_cfg_models(on_neuron, model_id):
     profile = _cfg_profile(model_id)
 
@@ -309,13 +322,14 @@ def _validator(profile, monkeypatch):
     return validator
 
 
-def test_ltx2_under_cfg_parallel_refuses_a_request_without_cfg(on_neuron, monkeypatch):
-    profile = _cfg_profile(LTX2)
+@pytest.mark.parametrize("model_id,name", [(LTX2, "LTX-2"), (HV15, "HunyuanVideo 1.5")])
+def test_cfg_parallel_refuses_a_request_without_cfg(on_neuron, monkeypatch, model_id, name):
+    profile = _cfg_profile(model_id)
     validator = _validator(profile, monkeypatch)
 
-    validator.validate(_request(LTX2, profile))  # guidance 3.0
-    no_cfg = dataclasses.replace(_request(LTX2, profile), guidance_scale=1.0)
-    with pytest.raises(DiffletServingError, match="guidance_scale must be > 1"):
+    validator.validate(_request(model_id, profile))  # guidance 3.0
+    no_cfg = dataclasses.replace(_request(model_id, profile), guidance_scale=1.0)
+    with pytest.raises(DiffletServingError, match=f"this {name} server.*guidance_scale must be > 1"):
         validator.validate(no_cfg)
 
 
