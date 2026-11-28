@@ -243,7 +243,7 @@ function renderModels() {
 function renderModelInfo() {
   const m = current();
   const info = $('model-info');
-  info.textContent = m ? 'Shape ' + shapeText(m.shapes[0]) + ' · device ' + m.device
+  info.textContent = m ? 'Shape ' + shapeText(m.shapes[0]) + ' · device ' + m.devices
     + (m.steps ? ' · default ' + m.steps + ' steps' : '')
     : (STATIC && !MODELS.length ? 'Loading models…' : 'No ' + kind + ' model is ready yet.');
   const steps = readNumber('steps');
@@ -651,7 +651,7 @@ def _ui_model(entry: FleetEntry, status: str) -> dict:
         "id": entry.model_id,
         "label": entry.model_id.rsplit("/", 1)[-1],
         "kind": entry.kind,
-        "device": entry.device_label,
+        "devices": entry.device_label,
         "shapes": [list(shape) for shape in entry.shapes],
         "status": status,
         "steps": steps,

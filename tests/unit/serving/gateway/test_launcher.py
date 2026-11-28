@@ -17,10 +17,10 @@ FLUX = "black-forest-labs/FLUX.1-dev"
 HV = "hunyuanvideo-community/HunyuanVideo"
 
 
-def _entry(model_id=FLUX, device=0, port=8100, **kw):
+def _entry(model_id=FLUX, devices=(0,), port=8100, **kw):
     args = ("--tp-degree", "4", "--height", "1024", "--width", "1024")
-    return FleetEntry(model_id=model_id, device=device, port=port,
-                      cache_dir=Path(f"/c/{device}"), serve_args=args, **kw)
+    return FleetEntry(model_id=model_id, devices=devices, port=port,
+                      cache_dir=Path(f"/c/{devices[0]}"), serve_args=args, **kw)
 
 
 def _config(tmp_path, *entries):
@@ -88,7 +88,7 @@ def popen(monkeypatch):
 
 
 def test_backend_env_device_2():
-    env = backend_env(_entry(device=2), {"DIFFLET_API_KEY": "secret", "HOME": "/h"},
+    env = backend_env(_entry(devices=(2,)), {"DIFFLET_API_KEY": "secret", "HOME": "/h"},
                       visible_cores="8-11", cc_dir=None)
     assert env["NEURON_RT_VISIBLE_CORES"] == "8-11"
     assert env["DIFFLET_API_KEY"] == ""
@@ -144,7 +144,7 @@ def test_up_refuses_busy_device(tmp_path, fake_host, popen):
 
 def test_up_ignores_fleet_own_pids(tmp_path, fake_host, popen, monkeypatch):
     sock, port = _closed_port()
-    other, mine = _entry(HV, device=1, port=8101), _entry(port=port)
+    other, mine = _entry(HV, devices=(1,), port=8101), _entry(port=port)
     config = _config(tmp_path, mine, other)
     config.run_dir(other).mkdir(parents=True)
     config.pid_file(other).write_text(str(os.getpid()))
@@ -186,7 +186,7 @@ def test_up_waits_for_port_then_next(tmp_path, fake_host, popen):
         sockets[port].listen()
 
     popen.on_poll = listen
-    config = _config(tmp_path, _entry(port=port_a), _entry(HV, device=9, port=port_b))
+    config = _config(tmp_path, _entry(port=port_a), _entry(HV, devices=(9,), port=port_b))
     up(config)
     assert listened == [(port_a, 1), (port_b, 2)]
     first, second = popen.calls
@@ -230,7 +230,7 @@ def test_down_terms_then_kills(tmp_path, monkeypatch):
 def test_up_runs_an_entry_on_all_its_devices(tmp_path, fake_host, popen):
     sock, port = _closed_port()
     popen.on_poll = lambda proc: sock.listen()
-    config = _config(tmp_path, _entry(device=10, devices=(10, 11), port=port))
+    config = _config(tmp_path, _entry(port=port, devices=(10, 11)))
     up(config)
     (launch,) = popen.calls
     assert launch.kwargs["env"]["NEURON_RT_VISIBLE_CORES"] == "40-47"
@@ -241,5 +241,5 @@ def test_up_runs_an_entry_on_all_its_devices(tmp_path, fake_host, popen):
 def test_up_refuses_an_entry_when_any_of_its_devices_is_busy(tmp_path, fake_host, popen):
     fake_host[11] = [{"pid": 999998, "comm": "python", "uid": 1, "NEURON_RT_VISIBLE_CORES": "44-47"}]
     with pytest.raises(LauncherError, match=r"device 10\+11 .*999998"):
-        up(_config(tmp_path, _entry(device=10, devices=(10, 11))))
+        up(_config(tmp_path, _entry(devices=(10, 11))))
     assert popen.calls == []
