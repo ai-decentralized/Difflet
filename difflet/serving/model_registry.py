@@ -60,8 +60,6 @@ def resolve_serving_model(options: ServeOptions) -> ResolvedServingModel:
                 f"checkpoint {options.model_id!r} is not served on the "
                 f"{platform.display_name} backend yet; served for {entry.name}: {allowed}"
             )
-        # Before the GPU count: a video model cannot use replicas on any box.
-        _refuse_video_replicas(int(options.replicas), metadata)
         if options.teacache_calibration and options.teacache_speedup is None:
             # The profile keeps no calibration without a speedup, so the file would be ignored
             # silently; the GPU CLI refuses it by name the same way.
@@ -174,20 +172,6 @@ def _refuse_unsupported_replicas(dp_degree: int, platform) -> None:
             f"--dp-degree {dp_degree} exceeds the {count} visible GPU(s) "
             f"({platform.visible_devices_var}); one resident replica needs one GPU"
         )
-
-
-def _refuse_video_replicas(dp_degree: int, metadata: ServingModelMetadata) -> None:
-    """``--dp-degree N > 1`` for a video model on CUDA: the video service
-    dispatches one video job at a time, so every replica past the first would only hold a GPU."""
-    if dp_degree <= 1 or metadata.output_modality != "video":
-        return
-    from difflet.serving.errors import feature_not_supported
-
-    raise feature_not_supported(
-        f"--dp-degree {dp_degree}: {metadata.model_type} serves video, and the video service "
-        "runs one video job at a time, so a second resident replica would sit idle; serve "
-        "with one replica (a concurrent video dispatcher is a follow-up)"
-    )
 
 
 def _gpu_serving_metadata(entry_name: str, model_id: str, platform) -> ServingModelMetadata:

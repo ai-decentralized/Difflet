@@ -14,9 +14,11 @@ import time
 from collections import deque
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
+from difflet.serving.engines.replicated import ReplicatedServingEngine
 from difflet.serving.errors import DiffletServingError, internal_error, request_cancelled
 from difflet.serving.types import (
     DiffletGenerateRequest,
@@ -168,6 +170,10 @@ class VideoGenerationService:
     The resident engine remains the sole model owner, while this service is the
     sole parent-side admission owner.  It also owns the cancellation fence and
     the staging-to-committed publication protocol.
+
+    Each resident engine runs one video job at a time. A replicated engine
+    (``serve --dp-degree N`` on GPUs) gives the FIFO N lanes, one per replica, so
+    N jobs run at once; each job's worker fence is its own replica's.
     """
 
     def __init__(
@@ -208,11 +214,19 @@ class VideoGenerationService:
         ):
             raise ValueError("video retention, job cap, and sweep interval must be positive")
         self.engine = engine
+        self._lanes: tuple[Any, ...] = (
+            engine.replicas if isinstance(engine, ReplicatedServingEngine) else (engine,)
+        )
+        self._busy_lanes: set[int] = set()
+        self._lane_tasks: set[asyncio.Task[None]] = set()
+        self._lane_freed = asyncio.Event()
+        self._lane_freed.set()
+        self._next_lane = 0
         # Whether the model's MP4 may carry an audio track (ServingModelMetadata.output_has_audio).
         self.allow_audio = bool(allow_audio)
         self.jobs = jobs
         self.artifacts = artifacts
-        self.capacity = 1 + int(max_queued_requests)
+        self.capacity = len(self._lanes) + int(max_queued_requests)
         self.queue_timeout_s = float(queue_timeout_s)
         self.request_timeout_s = float(request_timeout_s)
         self.recovery_timeout_s = float(recovery_timeout_s)
@@ -288,8 +302,14 @@ class VideoGenerationService:
                 self._accepting = False
                 items = tuple(self._items.values())
                 self._queue_ready.set()
-            for item in items:
-                await self._cancel_item(item, delete_requested=False)
+            # All at once: with several lanes, each running job waits for its own worker fence.
+            results = await asyncio.gather(
+                *(self._cancel_item(item, delete_requested=False) for item in items),
+                return_exceptions=True,
+            )
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
             dispatcher = self._dispatcher
             if dispatcher is not None:
                 with suppress(BaseException):
@@ -776,13 +796,26 @@ class VideoGenerationService:
             self._active_reserved_bytes += item.accounted_bytes
 
     async def _dispatch_loop(self) -> None:
+        try:
+            await self._dispatch_until_closed()
+        finally:
+            # Like the queue, a running job outlives the loop until its own cleanup ends.
+            await asyncio.gather(*self._lane_tasks, return_exceptions=True)
+
+    async def _dispatch_until_closed(self) -> None:
         while True:
             await self._queue_ready.wait()
+            await self._lane_freed.wait()
             async with self._lock:
                 if not self._queue:
                     self._queue_ready.clear()
                     if not self._accepting:
                         return
+                    continue
+                lane = self._pick_lane()
+                if lane is None:
+                    # No lane can take the next job until a running one ends.
+                    self._lane_freed.clear()
                     continue
                 item = self._queue.popleft()
                 if not self._queue:
@@ -818,6 +851,8 @@ class VideoGenerationService:
                             )
                             self._start_deadline_watch(item)
                         claimed = True
+                if claimed:
+                    self._busy_lanes.add(lane)
             if not claimed:
                 if not item.finished and not item.cancelled and queue_expired:
                     await self._fail_queued_item(
@@ -831,18 +866,49 @@ class VideoGenerationService:
                     continue
                 await self._finish_item(item)
                 continue
-            item.task = asyncio.create_task(
-                self._execute_item(item), name=f"difflet-video-{item.key}"
+            task = asyncio.create_task(
+                self._execute_item(item, self._lanes[lane]), name=f"difflet-video-{item.key}"
             )
-            try:
-                await item.task
-            except asyncio.CancelledError:
-                # `_execute_item` performs the worker fence and cleanup.
-                pass
-            except BaseException:
-                logger.exception("video.dispatch_unhandled request_id=%s", item.key)
-            finally:
-                item.task = None
+            item.task = task
+            self._lane_tasks.add(task)
+            task.add_done_callback(partial(self._release_lane, item, lane))
+
+    def _pick_lane(self) -> int | None:
+        """The idle lane the next job runs on, or None while it has to wait for one.
+
+        One engine is one lane. Among replicas, a ready idle one in turn; a replica
+        that is down takes a job only when none is ready, so the job gets that
+        replica's own 503 as it would from one engine instead of waiting in the queue.
+        """
+        count = len(self._lanes)
+        idle = [
+            lane
+            for lane in ((self._next_lane + step) % count for step in range(count))
+            if lane not in self._busy_lanes
+        ]
+        if count > 1:
+            ready = [lane for lane in idle if self._lanes[lane].ready]
+            if not ready and any(self._lanes[lane].ready for lane in self._busy_lanes):
+                return None
+            idle = ready or idle
+        if not idle:
+            return None
+        self._next_lane = (idle[0] + 1) % count
+        return idle[0]
+
+    def _release_lane(self, item: _VideoWorkItem, lane: int, task: asyncio.Task[None]) -> None:
+        """Done callback of a dispatched job: its cleanup and worker fence have ended."""
+        item.task = None
+        self._lane_tasks.discard(task)
+        self._busy_lanes.discard(lane)
+        self._lane_freed.set()
+        # `_execute_item` performs the worker fence and cleanup on cancellation.
+        if not task.cancelled() and task.exception() is not None:
+            logger.error(
+                "video.dispatch_unhandled request_id=%s",
+                item.key,
+                exc_info=task.exception(),
+            )
 
     async def _discard_outputs(self, item: _VideoWorkItem) -> None:
         """Delete a failed item's committed artifact, if any, and its staging file."""
@@ -854,7 +920,7 @@ class VideoGenerationService:
             with suppress(Exception):
                 await asyncio.to_thread(self.artifacts.delete_staging, item.target)
 
-    async def _execute_item(self, item: _VideoWorkItem) -> None:
+    async def _execute_item(self, item: _VideoWorkItem, engine: Any) -> None:
         keep_artifact = False
         outputs_discarded = False
         worker_output_fenced = True
@@ -882,9 +948,9 @@ class VideoGenerationService:
                         raise asyncio.CancelledError
                     item.phase = "engine"
                 worker_output_fenced = False
-                output = await asyncio.wait_for(self.engine.generate(request), timeout=remaining)
+                output = await asyncio.wait_for(engine.generate(request), timeout=remaining)
             except asyncio.TimeoutError as exc:
-                await self._wait_for_engine_fence()
+                await self._wait_for_engine_fence(engine)
                 worker_output_fenced = True
                 raise DiffletServingError(
                     504,
@@ -898,7 +964,7 @@ class VideoGenerationService:
                 # A non-cancellation engine result is terminal: the worker has
                 # returned an error and can no longer write this target.  Still
                 # wait for any resident-engine restart before draining backlog.
-                await self._wait_for_engine_fence()
+                await self._wait_for_engine_fence(engine)
                 worker_output_fenced = True
                 raise
             worker_output_fenced = True
@@ -1015,7 +1081,7 @@ class VideoGenerationService:
             keep_artifact = True
         except asyncio.CancelledError:
             if not worker_output_fenced:
-                await self._wait_for_engine_fence()
+                await self._wait_for_engine_fence(engine)
                 worker_output_fenced = True
             # Clean up before the job turns terminal: a client that sees "failed" must not
             # find this request's files still on disk.
@@ -1138,8 +1204,8 @@ class VideoGenerationService:
             item.future.set_exception(error)
         await self._finish_item(item)
 
-    async def _wait_for_engine_fence(self) -> None:
-        wait_for_recovery = getattr(self.engine, "wait_for_recovery", None)
+    async def _wait_for_engine_fence(self, engine: Any) -> None:
+        wait_for_recovery = getattr(engine, "wait_for_recovery", None)
         if wait_for_recovery is None:
             return
         try:
