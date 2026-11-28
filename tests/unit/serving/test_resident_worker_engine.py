@@ -18,6 +18,7 @@ from difflet.serving.engines.resident_worker import (
     _error_from_reply,
     _reply_from_error,
 )
+from difflet.serving.options import ServeOptions
 from difflet.serving.types import (
     ArtifactBinding,
     ArtifactSet,
@@ -475,16 +476,20 @@ def test_resident_worker_engine_health_stays_ok_during_recovery():
     assert engine.healthy is False
 
 
-def test_queue_wait_uses_request_timeout_when_deadline_expires():
+@pytest.mark.parametrize(
+    ("queue_timeout", "status", "code"),
+    [(5, 504, "request_timeout"), (None, 504, "request_timeout"), (0.05, 429, "queue_timeout")],
+)
+def test_queue_wait_ends_at_the_earlier_of_the_queue_and_request_timeouts(
+    queue_timeout, status, code
+):
+    # Serve's default (None) lets an image request wait for the worker until its request timeout.
+    options = ServeOptions(model_id="fake/model", queue_timeout=queue_timeout, request_timeout=0.3)
+
     async def _run():
-        engine = ResidentWorkerServingEngine(
-            runtime=_runtime(),
-            orchestrator_factory="tests.unit.serving.fake_worker:FakeServingOrchestrator",
-            config=ResidentWorkerConfig(
-                queue_timeout=5,
-                request_timeout=0.01,
-                worker_restart_timeout=5,
-            ),
+        engine = _fake_engine(
+            queue_timeout=options.effective_queue_timeout("image"),
+            request_timeout=options.request_timeout,
         )
         engine._worker.ready = True
         engine._worker.healthy = True
@@ -492,11 +497,40 @@ def test_queue_wait_uses_request_timeout_when_deadline_expires():
         try:
             with pytest.raises(DiffletServingError) as exc:
                 await engine.generate(_request("req-deadline", "hello"))
-            return exc.value.code
+            return exc.value
         finally:
             engine._run_lock.release()
 
-    assert asyncio.run(_run()) == "request_timeout"
+    error = asyncio.run(_run())
+
+    assert (error.status_code, error.code) == (status, code)
+
+
+def test_concurrent_requests_queue_in_arrival_order_up_to_capacity():
+    async def _run():
+        engine = _fake_engine(max_queued_requests=2, request_timeout=10)
+        await engine.start()
+        try:
+            finished: list[str] = []
+            tasks = []
+            for request_id, prompt in (("first", "sleep:0.5"), ("second", "b"), ("third", "c")):
+                task = asyncio.create_task(engine.generate(_request(request_id, prompt)))
+                task.add_done_callback(lambda _, request_id=request_id: finished.append(request_id))
+                tasks.append(task)
+                while engine.pending_requests < len(tasks):
+                    await asyncio.sleep(0)
+            with pytest.raises(DiffletServingError) as rejected:
+                await engine.generate(_request("fourth", "d"))
+            outputs = await asyncio.gather(*tasks)
+            return rejected.value, finished, [output.data for output in outputs]
+        finally:
+            await engine.shutdown()
+
+    rejected, finished, outputs = asyncio.run(_run())
+
+    assert (rejected.status_code, rejected.code) == (429, "queue_full")
+    assert finished == ["first", "second", "third"]
+    assert outputs == [b"sleep:0.5:64x64", b"b:64x64", b"c:64x64"]
 
 
 def test_cancelled_queued_caller_does_not_later_acquire_run_lock():

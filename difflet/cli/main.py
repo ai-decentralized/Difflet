@@ -770,7 +770,8 @@ def _add_serve_flags(p: argparse.ArgumentParser) -> None:
         default=None,
         metavar="SECONDS",
         help=(
-            "Maximum time a request may wait in the queue (default: 30 for image, 86400 for video)"
+            "Maximum time a request may wait in the queue before 429 queue_timeout (default: "
+            "image requests wait until --request-timeout; 86400 for video)"
         ),
     )
     p.add_argument(
