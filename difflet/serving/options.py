@@ -83,8 +83,8 @@ class ServeOptions:
     # Resident replicas of the model, one GPU each (`--dp-degree`); 1 is one
     # resident worker. Not a DiffletParallelConfig axis: each replica is a dp=1 worker.
     replicas: int = 1
-    # None preserves modality-specific defaults: 30 seconds for image serving
-    # and 24 hours for the shared video FIFO.
+    # None uses the modality default (effective_queue_timeout): an image request waits
+    # until its request timeout, a video request up to 24 hours in the shared video FIFO.
     queue_timeout: float | None = None
     request_timeout: float = 300.0
     artifact_store_timeout: float = 60.0
@@ -148,7 +148,11 @@ class ServeOptions:
     def effective_queue_timeout(self, output_modality: OutputModality) -> float:
         if self.queue_timeout is not None:
             return float(self.queue_timeout)
-        return 24.0 * 60.0 * 60.0 if output_modality == "video" else 30.0
+        if output_modality == "video":
+            return 24.0 * 60.0 * 60.0
+        # An image request's request_timeout counts from receipt, so it already bounds the
+        # wait for the worker.
+        return float(self.request_timeout)
 
 
 # Serving adapters that wire the probe-free TeaCache controller

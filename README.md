@@ -121,7 +121,7 @@ see the per-model limits below.
 | Model | CLI generation | Serving | `--torch-compile` | TeaCache (fixed cadence) | DP | CFG-parallel | TP / CP / SP | Multi-shape |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
 | FLUX.1-dev | ✅ image | ✅ image | ✅ | ❌ | ✅ ² | — ¹ | ❌ | ❌ |
-| Qwen-Image | ✅ image | ⚠️ image ³ | ✅ | ✅ | ✅ | — ⁴ | ❌ | ❌ |
+| Qwen-Image | ✅ image | ✅ image ³ | ✅ | ✅ | ✅ | — ⁴ | ❌ | ❌ |
 | Wan 2.2 | ✅ video | ✅ video | ✅ | ❌ | ⚠️ ⁵ | ✅ ⁶ | ❌ | ❌ |
 | Wan 2.1 ¹¹ | ✅ video | ✅ video | ✅ | ❌ | ⚠️ ⁵ | ✅ ⁶ | ❌ | ❌ |
 | HunyuanVideo (original) | ⚠️ experimental ⁷ | ⚠️ experimental ⁷ | ⚠️ execution observed ⁷ | ❌ | Not measured | — ¹ | ❌ | ❌ |
@@ -136,8 +136,9 @@ TeaCache (adaptive), TAEF1, and `--host-vae` are refused on GPUs for these model
    is no second CFG branch to split.
 2. Two replicas verified on 2 × A100 (`--dp 2 --requests` and `serve --dp-degree 2`), with
    output byte-identical to one card.
-3. `difflet serve` handles one request at a time. A second concurrent request gets `429`
-   after the 30 s queue timeout. Use `serve --dp-degree N` for concurrency.
+3. `difflet serve` runs one request at a time. Concurrent requests queue in arrival order, up
+   to `--max-queued-requests` (default 8; beyond that `429`), and each is bounded, wait
+   included, by `--request-timeout` (default 300 s). Use `serve --dp-degree N` to run N at once.
 4. Qwen-Image runs one transformer pass per step, so there is no CFG branch to split.
 5. `--dp N --requests` works, with output bit-identical to one GPU. `serve --dp-degree` does
    not apply, because the video service runs one job at a time.
