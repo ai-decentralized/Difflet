@@ -54,11 +54,27 @@ def test_create_application_rejects_backends_other_than_trainium_and_neuron():
         )
 
 
-def test_create_application15_rejects_non_trainium_backend():
-    with pytest.raises(NotImplementedError, match="trainium"):
+def test_create_application15_rejects_backends_other_than_trainium_and_neuron():
+    with pytest.raises(NotImplementedError, match="trainium and neuron"):
         entry.create_hunyuan_video15_application(
             model_path="x", parallel=_parallel(), dtype="bf16", shape={}, backend="cuda"
         )
+
+
+def test_create_application15_on_neuron_builds_the_resident_app(monkeypatch):
+    from difflet.backends.neuron.hunyuan_video15 import application as native
+
+    built = {}
+    monkeypatch.setattr(native, "TorchNeuronHunyuanVideo15Application",
+                        lambda **kwargs: built.update(kwargs) or "app")
+    shape = {"height": 480, "width": 848, "num_frames": 121}
+    # ring stays allowed here: only the AoT (trainium) path rejects it
+    parallel = _parallel(cp_degree=2, cp_mode="ring")
+    assert entry.create_hunyuan_video15_application(
+        model_path="x", parallel=parallel, dtype="bf16", shape=shape, backend="neuron",
+        encoder_threads=12) == "app"
+    assert built == {"model_path": "x", "parallel": parallel, "dtype": "bf16", "shape": shape,
+                     "encoder_threads": 12}
 
 
 def test_create_application_rejects_cfg_parallel():
