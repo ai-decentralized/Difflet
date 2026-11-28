@@ -93,8 +93,10 @@ class TorchNeuronHunyuanVideo15Application:
     def _load_encoder(self) -> None:
         from diffusers import HunyuanVideo15Pipeline
 
+        # As the encode stage: the pipeline's __init__ reads vae.config, so the host VAE loads too
+        # (bf16, unused here).
         self._encoder = HunyuanVideo15Pipeline.from_pretrained(
-            self.model_path, transformer=None, vae=None, torch_dtype=torch.bfloat16)
+            self.model_path, transformer=None, torch_dtype=torch.bfloat16)
 
     def _encode_on_rank0(self, prompt: str, negative_prompt: str | None, cfg: bool):
         with intra_op_threads(self.encoder_threads), torch.no_grad():
