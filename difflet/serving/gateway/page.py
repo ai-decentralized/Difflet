@@ -574,7 +574,7 @@ def render_info(config: FleetConfig, statuses: Mapping[str, str], *, base_url: s
                            for shape in entry.shapes)
         rows.append(
             f"<tr><td><code>{escape(entry.model_id)}</code></td><td>{escape(entry.kind)}</td>"
-            f"<td>{entry.device}</td><td>{escape(shapes)}</td>"
+            f"<td>{entry.device_label}</td><td>{escape(shapes)}</td>"
             f"<td>{escape(estimate_text(entry, entry_defaults(entry)[0]))}</td>"
             f'<td><span class="badge {escape(status)}" title="{escape(_STATUS_HELP.get(status, ""))}">'
             f"{escape(status)}</span></td></tr>")
@@ -618,7 +618,7 @@ def _ui_model(entry: FleetEntry, status: str) -> dict:
         "id": entry.model_id,
         "label": entry.model_id.rsplit("/", 1)[-1],
         "kind": entry.kind,
-        "device": entry.device,
+        "device": entry.device_label,
         "shapes": [list(shape) for shape in entry.shapes],
         "status": status,
         "steps": steps,

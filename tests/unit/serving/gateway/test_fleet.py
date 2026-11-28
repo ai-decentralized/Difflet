@@ -237,3 +237,40 @@ def test_serving_output_modality(model_id):
 def test_serving_output_modality_unknown():
     with pytest.raises(ValueError):
         serving_output_modality("nobody/nothing")
+
+
+WAN22 = "Wan-AI/Wan2.2-T2V-A14B-Diffusers"
+_WAN_SHAPE = ("--height", "480", "--width", "832", "--num-frames", "81")
+
+
+def test_an_entry_on_several_devices(tmp_path):
+    (entry,) = _load(tmp_path, _entry(model_id=WAN22, device=[6, 7], serve_args=_WAN_SHAPE)).models
+    assert (entry.device, entry.devices, entry.device_label) == (6, (6, 7), "6+7")
+    (single,) = _load(tmp_path, _entry()).models
+    assert (single.devices, single.device_label) == ((0,), "0")
+
+
+@pytest.mark.parametrize("device, match", [([], "empty list"), ([6, 6], "twice"),
+                                           ([6, "7"], "device")])
+def test_bad_device_lists_rejected(tmp_path, device, match):
+    with pytest.raises(FleetConfigError, match=match):
+        _load(tmp_path, _entry(model_id=WAN22, device=device, serve_args=_WAN_SHAPE))
+
+
+def test_a_device_shared_by_two_entries_is_rejected(tmp_path):
+    with pytest.raises(FleetConfigError, match="device 7 appears more than once"):
+        _load(tmp_path, _entry(model_id=WAN22, device=[6, 7], serve_args=_WAN_SHAPE),
+              _entry(device=7, port=8101))
+
+
+def test_guidance_2_default_for_wan22_only(tmp_path):
+    (entry,) = _load(tmp_path, _entry(model_id=WAN22, device=[6, 7], serve_args=_WAN_SHAPE,
+                                      defaults={"guidance_2": 3})).models
+    assert entry.default_guidance_2 == 3.0
+    assert entry.form_defaults == {"guidance_scale_2": "3.0"}
+    wan21 = _entry(model_id="Wan-AI/Wan2.1-T2V-14B-Diffusers", serve_args=_WAN_SHAPE,
+                   defaults={"guidance_2": 3.0})
+    with pytest.raises(FleetConfigError, match="one denoising stage"):
+        _load(tmp_path, wan21)
+    with pytest.raises(FleetConfigError, match="guidance_2 must be a number"):
+        _load(tmp_path, _entry(model_id=WAN22, serve_args=_WAN_SHAPE, defaults={"guidance_2": -1}))

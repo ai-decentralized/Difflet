@@ -55,10 +55,31 @@ class FleetEntry:
     #: A video model's negative prompt, filled into a ``/v1/videos`` form that sends none (the
     #: page never does); None forwards the form as it came.
     default_negative_prompt: str | None = None
+    #: Wan 2.2's low-noise-stage guidance scale, filled into a ``/v1/videos`` form that sends
+    #: no ``guidance_scale_2`` (the backend otherwise reuses ``guidance_scale``).
+    default_guidance_2: float | None = None
+    #: Every device the backend runs on (``device`` is the first); one unless the fleet file
+    #: gives ``device`` a list, for a model that needs more cores than one device has.
+    devices: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         if self.slug is None:
             object.__setattr__(self, "slug", re.sub(r"[/.]", "-", self.model_id.lower()))
+        if not self.devices:
+            object.__setattr__(self, "devices", (self.device,))
+
+    @property
+    def device_label(self) -> str:
+        """"3", or "6+7" for an entry on several devices."""
+        return "+".join(str(d) for d in self.devices)
+
+    @property
+    def form_defaults(self) -> dict[str, str]:
+        """The ``/v1/videos`` form fields the gateway adds when a request sends none."""
+        values = {"negative_prompt": self.default_negative_prompt,
+                  "guidance_scale_2": (None if self.default_guidance_2 is None
+                                       else repr(self.default_guidance_2))}
+        return {name: value for name, value in values.items() if value is not None}
 
     @property
     def kind(self) -> str:
@@ -164,10 +185,12 @@ def load_fleet(path: str | Path) -> FleetConfig:
         limits=_positive_ints(Limits, gateway.get("limits", {}), "gateway.limits"),
         wait=wait,
     )
-    for name in ("model_id", "device", "port", "slug"):
-        values = [getattr(e, name) for e in config.models]
+    for name in ("model_id", "devices", "port", "slug"):
+        values = [v for e in config.models
+                  for v in (e.devices if name == "devices" else (getattr(e, name),))]
         dup = next((v for v in values if values.count(v) > 1), None)
         if dup is not None:
+            name = "device" if name == "devices" else name
             raise FleetConfigError(f"models: {name} {dup!r} appears more than once")
     if config.port in {e.port for e in config.models}:
         raise FleetConfigError(f"gateway.port {config.port} is also a model's port")
@@ -202,7 +225,19 @@ def _entry(raw: Any, where: str) -> FleetEntry:
         if estimate[0] < 0 or estimate[1] <= 0:
             raise FleetConfigError(f"{where}.estimate: base_s >= 0 and per_step_s > 0")
     defaults = _mapping(raw.get("defaults") or {}, f"{where}.defaults",
-                        {"steps", "guidance", "negative_prompt"})
+                        {"steps", "guidance", "negative_prompt", "guidance_2"})
+    guidance_2 = defaults.get("guidance_2")
+    if guidance_2 is not None:
+        if (isinstance(guidance_2, bool) or not isinstance(guidance_2, (int, float))
+                or not math.isfinite(guidance_2) or guidance_2 < 0):
+            raise FleetConfigError(f"{where}.defaults.guidance_2 must be a number >= 0")
+        guidance_2 = float(guidance_2)
+    devices = raw["device"] if isinstance(raw["device"], list) else [raw["device"]]
+    if not devices:
+        raise FleetConfigError(f"{where}.device: an empty list")
+    devices = tuple(_int(d, f"{where}.device", 0, 1023) for d in devices)
+    if len(set(devices)) != len(devices):
+        raise FleetConfigError(f"{where}.device lists a device twice")
     negative = defaults.get("negative_prompt")
     if negative is not None and not (isinstance(negative, str) and negative.strip()):
         raise FleetConfigError(f"{where}.defaults.negative_prompt must be a non-empty string")
@@ -216,7 +251,8 @@ def _entry(raw: Any, where: str) -> FleetEntry:
         default_guidance = float(default_guidance)
     entry = FleetEntry(
         model_id=str(raw["model_id"]).rstrip("/"),
-        device=_int(raw["device"], f"{where}.device", 0, 1023),
+        device=devices[0],
+        devices=devices,
         port=_int(raw["port"], f"{where}.port", 1, 65535),
         cache_dir=Path(str(raw["cache_dir"])),
         serve_args=args,
@@ -226,11 +262,15 @@ def _entry(raw: Any, where: str) -> FleetEntry:
         default_steps=default_steps,
         default_guidance=default_guidance,
         default_negative_prompt=negative,
+        default_guidance_2=guidance_2,
     )
     try:
         kind = entry.kind
     except ValueError as exc:
         raise FleetConfigError(f"{where}.model_id: {exc}") from exc
+    if guidance_2 is not None and not _takes_guidance_2(entry.model_id):
+        raise FleetConfigError(f"{where}.defaults.guidance_2: {entry.model_id} has one "
+                               "denoising stage (no guidance_scale_2)")
     if negative is not None and kind != "video":
         raise FleetConfigError(f"{where}.defaults.negative_prompt: only a video model's "
                                "(the gateway fills it into /v1/videos forms)")
@@ -288,3 +328,16 @@ def _int(value: Any, where: str, lo: int, hi: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not lo <= value <= hi:
         raise FleetConfigError(f"{where} must be an integer in {lo}..{hi}")
     return value
+
+
+def _takes_guidance_2(model_id: str) -> bool:
+    """Whether the checkpoint's served app takes ``guidance_scale_2`` (Wan 2.2's low-noise
+    stage): the Wan spec's ``guidance_scale_2_checkpoint_ids``, as the request validator."""
+    from difflet.models.spec import gpu_model_spec
+    from difflet.registry import resolve_model
+
+    try:
+        spec = gpu_model_spec(resolve_model(model_id).name)
+    except (KeyError, ValueError):
+        return False
+    return spec is not None and model_id.rstrip("/") in spec.guidance_scale_2_checkpoint_ids
