@@ -24,9 +24,9 @@ NOT_FOUND = {"error": {"message": "Video job was not found", "type": "invalid_re
 def _config(tmp_path, **gateway):
     image = ("--height", "1024", "--width", "1024")
     return FleetConfig(host="0.0.0.0", port=8000, runs_dir=tmp_path, models=(
-        FleetEntry(FLUX, 0, 8100, Path("/c/0"), image),
-        FleetEntry(HV, 3, 8103, Path("/c/3"), ("--shapes", "320x512x61,320x512x33")),
-        FleetEntry(LTX, 4, 8104, Path("/c/4"),
+        FleetEntry(FLUX, (0,), 8100, Path("/c/0"), image),
+        FleetEntry(HV, (3,), 8103, Path("/c/3"), ("--shapes", "320x512x61,320x512x33")),
+        FleetEntry(LTX, (4,), 8104, Path("/c/4"),
                    ("--height", "512", "--width", "768", "--num-frames", "121"))), **gateway)
 
 
@@ -173,9 +173,9 @@ def test_videos_sync_streams_bytes(tmp_path, backends):
 
 def _negative_config(tmp_path):
     return FleetConfig(host="0.0.0.0", port=8000, runs_dir=tmp_path, models=(
-        FleetEntry(HV, 3, 8103, Path("/c/3"), ("--shapes", "320x512x61"),
+        FleetEntry(HV, (3,), 8103, Path("/c/3"), ("--shapes", "320x512x61"),
                    default_negative_prompt="static, overexposed"),
-        FleetEntry(LTX, 4, 8104, Path("/c/4"),
+        FleetEntry(LTX, (4,), 8104, Path("/c/4"),
                    ("--height", "512", "--width", "768", "--num-frames", "121"))))
 
 
@@ -216,7 +216,7 @@ def test_video_form_gets_the_entry_negative_prompt(tmp_path, backends):
 def test_video_form_gets_every_entry_form_default(tmp_path, backends):
     backends.routes[(8103, "POST", "/v1/videos/sync")] = httpx.Response(200, content=b"mp4")
     config = FleetConfig(host="0.0.0.0", port=8000, runs_dir=tmp_path, models=(
-        FleetEntry(HV, 3, 8103, Path("/c/3"), ("--shapes", "320x512x61"),
+        FleetEntry(HV, (3,), 8103, Path("/c/3"), ("--shapes", "320x512x61"),
                    default_negative_prompt="static", default_guidance_2=3.0),))
     client = _client(tmp_path, backends, config=config, statuses={HV: "ready"})
     multipart, ctype = _multipart([("model", HV), ("prompt", "a fox"), ("guidance_scale_2", "2.5")])
@@ -330,7 +330,7 @@ def test_models_lists_config(tmp_path, backends):
     assert [m["id"] for m in data] == [FLUX, HV, LTX]
     assert data[0]["difflet_kind"] == "image" and data[0]["difflet_shapes"] == ["1024x1024"]
     assert data[1]["difflet_shapes"] == ["320x512x61", "320x512x33"]
-    assert data[1]["difflet_device"] == 3 and data[1]["difflet_status"] == "loading"
+    assert data[1]["difflet_devices"] == [3] and data[1]["difflet_status"] == "loading"
     assert backends.seen == []
 
 
@@ -502,7 +502,7 @@ def test_ui_models_lists_the_page_models_with_live_status(tmp_path, backends):
     assert body["wait"] == {"notice_s": 60, "suggest_s": 120, "reject_s": 300}
     assert body["limits"] == {"client_active": 1, "client_per_hour": 5, "ip_per_hour": 2000}
     flux, hv, ltx = body["models"]
-    assert flux == {"id": FLUX, "label": "FLUX.1-dev", "kind": "image", "device": "0",
+    assert flux == {"id": FLUX, "label": "FLUX.1-dev", "kind": "image", "devices": "0",
                     "shapes": [[1024, 1024, None]], "status": "ready", "steps": 28,
                     "guidance": 3.5, "estimate": None}
     assert (hv["id"], hv["status"], hv["shapes"]) == (HV, "loading", [[320, 512, 61], [320, 512, 33]])
@@ -674,7 +674,7 @@ def test_the_wait_threshold_assumes_the_fleet_default_steps(tmp_path, backends, 
     # at the fleet's 100 steps 3 x 110 = 330 s > 250 s.
     assert model_defaults(HV)[0] == 50
     config = FleetConfig(host="0.0.0.0", port=8000, runs_dir=tmp_path, models=(
-        FleetEntry(HV, 3, 8103, Path("/c/3"), ("--shapes", "320x512x61"), estimate=(10, 1.0),
+        FleetEntry(HV, (3,), 8103, Path("/c/3"), ("--shapes", "320x512x61"), estimate=(10, 1.0),
                    default_steps=default_steps),), wait=Wait(1, 1, 250))
     backends.routes[(8103, "GET", "/v1/videos")] = httpx.Response(200, json={"data": [
         {"id": f"video_gen_{i}", "status": "queued"} for i in range(3)]})
@@ -692,9 +692,9 @@ def test_model_busy_names_shorter_waits(tmp_path, backends):
     hv_each = 10 + 1.0 * model_defaults(HV)[0]
     image = ("--height", "1024", "--width", "1024")
     config = FleetConfig(host="0.0.0.0", port=8000, runs_dir=tmp_path, models=(
-        FleetEntry(FLUX, 0, 8100, Path("/c/0"), image),
-        FleetEntry(HV, 3, 8103, Path("/c/3"), ("--shapes", "320x512x61"), estimate=(10, 1.0)),
-        FleetEntry(LTX, 4, 8104, Path("/c/4"),
+        FleetEntry(FLUX, (0,), 8100, Path("/c/0"), image),
+        FleetEntry(HV, (3,), 8103, Path("/c/3"), ("--shapes", "320x512x61"), estimate=(10, 1.0)),
+        FleetEntry(LTX, (4,), 8104, Path("/c/4"),
                    ("--height", "512", "--width", "768", "--num-frames", "121"),
                    estimate=(5, 0.5))), wait=Wait(1, 1, int(2.5 * hv_each)))
     backends.routes[(8103, "GET", "/v1/videos")] = httpx.Response(200, json={"data": [

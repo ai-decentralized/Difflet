@@ -397,7 +397,7 @@ def create_gateway_app(
             "object": "model",
             "owned_by": "difflet",
             "difflet_kind": e.kind,
-            "difflet_device": e.device,
+            "difflet_devices": list(e.devices),
             "difflet_shapes": ["x".join(str(n) for n in s if n is not None) for s in e.shapes],
             "difflet_status": found.get(e.model_id, "down"),
         } for e in config.models]}

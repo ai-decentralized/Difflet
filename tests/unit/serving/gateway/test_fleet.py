@@ -13,10 +13,12 @@ FLUX = "black-forest-labs/FLUX.1-dev"
 HV = "hunyuanvideo-community/HunyuanVideo"
 
 
-def _entry(model_id=FLUX, device=0, port=8100, serve_args=("--height", "1024", "--width", "1024"),
+def _entry(model_id=FLUX, devices=(0,), port=8100, serve_args=("--height", "1024", "--width", "1024"),
            **extra):
-    return {"model_id": model_id, "device": device, "port": port,
-            "cache_dir": f"/tmp/cache/{device}", "serve_args": list(serve_args), **extra}
+    devices = list(devices) if isinstance(devices, (list, tuple)) else devices
+    first = devices[0] if isinstance(devices, list) and devices else devices
+    return {"model_id": model_id, "devices": devices, "port": port,
+            "cache_dir": f"/tmp/cache/{first}", "serve_args": list(serve_args), **extra}
 
 
 def _load(tmp_path, *models, gateway=None):
@@ -29,7 +31,7 @@ def _load(tmp_path, *models, gateway=None):
 
 def test_load_example_fleet():
     config = load_fleet(EXAMPLE)
-    assert sorted(e.device for e in config.models) == list(range(len(config.models)))
+    assert sorted(d for e in config.models for d in e.devices) == list(range(len(config.models)))
     videos = [e.model_id for e in config.models if e.kind == "video"]
     assert videos[0] == "hunyuanvideo-community/HunyuanVideo"  # the page lists in file order
     assert videos[-1] == "Wan-AI/Wan2.1-T2V-14B-Diffusers"  # the slowest last
@@ -154,10 +156,10 @@ def test_video_shapes_from_shapes_flag(tmp_path):
     assert config.video_entries() == config.models
 
 
-@pytest.mark.parametrize("field", ["device", "port", "model_id", "slug"])
+@pytest.mark.parametrize("field", ["devices", "port", "model_id", "slug"])
 def test_duplicate_device_port_or_model_rejected(tmp_path, field):
     first = _entry(slug="a")
-    second = _entry(HV, device=1, port=8101, slug="b",
+    second = _entry(HV, devices=(1,), port=8101, slug="b",
                     serve_args=["--height", "320", "--width", "512", "--num-frames", "61"])
     second[field] = first[field]
     with pytest.raises(FleetConfigError, match=field):
@@ -247,27 +249,36 @@ _WAN_SHAPE = ("--height", "480", "--width", "832", "--num-frames", "81")
 
 
 def test_an_entry_on_several_devices(tmp_path):
-    (entry,) = _load(tmp_path, _entry(model_id=WAN22, device=[6, 7], serve_args=_WAN_SHAPE)).models
-    assert (entry.device, entry.devices, entry.device_label) == (6, (6, 7), "6+7")
-    (single,) = _load(tmp_path, _entry()).models
+    (entry,) = _load(tmp_path, _entry(model_id=WAN22, devices=[6, 7], serve_args=_WAN_SHAPE)).models
+    assert (entry.devices, entry.device_label) == ((6, 7), "6+7")
+    (single,) = _load(tmp_path, _entry()).models  # devices: [0]
     assert (single.devices, single.device_label) == ((0,), "0")
+    (bare,) = _load(tmp_path, _entry(devices=2)).models  # one device may be written bare
+    assert bare.devices == (2,)
 
 
-@pytest.mark.parametrize("device, match", [([], "empty list"), ([6, 6], "twice"),
-                                           ([6, "7"], "device")])
-def test_bad_device_lists_rejected(tmp_path, device, match):
+def test_the_old_device_key_names_its_replacement(tmp_path):
+    raw = _entry()
+    raw["device"] = raw.pop("devices")[0]
+    with pytest.raises(FleetConfigError, match=r"device is now devices, a list \(devices: \[3\]\)"):
+        _load(tmp_path, raw)
+
+
+@pytest.mark.parametrize("devices, match", [([], "empty list"), ([6, 6], "twice"),
+                                            ([6, "7"], "devices")])
+def test_bad_device_lists_rejected(tmp_path, devices, match):
     with pytest.raises(FleetConfigError, match=match):
-        _load(tmp_path, _entry(model_id=WAN22, device=device, serve_args=_WAN_SHAPE))
+        _load(tmp_path, _entry(model_id=WAN22, devices=devices, serve_args=_WAN_SHAPE))
 
 
 def test_a_device_shared_by_two_entries_is_rejected(tmp_path):
-    with pytest.raises(FleetConfigError, match="device 7 appears more than once"):
-        _load(tmp_path, _entry(model_id=WAN22, device=[6, 7], serve_args=_WAN_SHAPE),
-              _entry(device=7, port=8101))
+    with pytest.raises(FleetConfigError, match="device 7 is in more than one entry's devices"):
+        _load(tmp_path, _entry(model_id=WAN22, devices=[6, 7], serve_args=_WAN_SHAPE),
+              _entry(devices=[7], port=8101))
 
 
 def test_guidance_2_default_for_wan22_only(tmp_path):
-    (entry,) = _load(tmp_path, _entry(model_id=WAN22, device=[6, 7], serve_args=_WAN_SHAPE,
+    (entry,) = _load(tmp_path, _entry(model_id=WAN22, devices=[6, 7], serve_args=_WAN_SHAPE,
                                       defaults={"guidance_2": 3})).models
     assert entry.default_guidance_2 == 3.0
     assert entry.form_defaults == {"guidance_scale_2": "3.0"}

@@ -54,7 +54,7 @@ runs_dir: /mnt/nvme/difflet-fleet/runs
 models:
   - model_id: black-forest-labs/FLUX.1-dev
     slug: flux
-    device: 0
+    devices: [0]
     port: 8100
     cache_dir: /mnt/nvme/difflet-fleet/cache/flux
     env: {HF_HUB_CACHE: /mnt/nvme/hub}
@@ -70,7 +70,7 @@ models:
 | `gateway.wait` | Estimated waits at which the page warns and the gateway refuses ([Wait thresholds](#wait-thresholds)); each field optional |
 | `runs_dir` | Parent of each backend's working directory (required) |
 | `model_id` | A checkpoint `difflet serve` serves (`model_id` with a trailing `/` routes the same) |
-| `device` | The Neuron device the backend gets, all its cores. A list (`device: [6, 7]`) runs one backend on all of them, for a model whose layout needs more cores than one device has (Wan 2.2 A14B, `--tp-degree 8`); pick devices that are directly linked (`neuron-ls`'s connected devices; on trn3 the pairs 0+1, 2+3, …, 14+15), or the backend's first collective fails. No device may appear in two entries |
+| `devices` | The Neuron devices the backend gets, all their cores: a list, usually of one (`devices: [3]`; a bare `3` means the same). Several (`devices: [6, 7]`) run one backend on all of them, for a model whose layout needs more cores than one device has (Wan 2.2 A14B, `--tp-degree 8`); pick devices that are directly linked (`neuron-ls`'s connected devices; on trn3 the pairs 0+1, 2+3, …, 14+15), or the backend's first collective fails. No device may be in two entries. The former `device` key is refused with this hint |
 | `port` | The backend's port on `127.0.0.1` |
 | `cache_dir` | The backend's `--cache-dir`: compiled artifacts and generated videos |
 | `serve_args` | Every other `difflet serve` flag; the shape flags here are what the page shows |
@@ -107,10 +107,10 @@ directory is put first on `PATH` when it is not on it already.
 | `POST /v1/videos`, `POST /v1/videos/sync` | Routed by the form's `model` (a video model); the form bytes, keyframe files included, are forwarded unchanged |
 | `GET /v1/videos/{id}`, `GET /v1/videos/{id}/content`, `DELETE /v1/videos/{id}` | Asked of each video backend in turn; the first answer that is not `404` is returned |
 | `GET /v1/videos?model=...` | That model's job list; `model` is required and removed before forwarding (`limit`, `after` pass through) |
-| `GET /v1/models` | Every configured model with `difflet_kind`, `difflet_device`, `difflet_shapes` (`HxW` or `HxWxF`) and `difflet_status` |
+| `GET /v1/models` | Every configured model with `difflet_kind`, `difflet_devices` (a list), `difflet_shapes` (`HxW` or `HxWxF`) and `difflet_status` |
 | `GET /ready` | `200` when every model is ready, else `503`; the body lists each model's status |
 | `GET /health` | `200` while the gateway runs |
-| `GET /ui/models` | The page's model list (`id`, `label`, `kind`, `device`, `shapes`, `status`, default `steps` and `guidance`, `estimate`), plus `wait` and `limits` |
+| `GET /ui/models` | The page's model list (`id`, `label`, `kind`, `devices`, `shapes`, `status`, default `steps` and `guidance`, `estimate`), plus `wait` and `limits` |
 | `GET /queue` | Per model, the requests running or waiting: held by the gateway, plus a video backend's queued or in-progress jobs |
 | `GET /` | The generation page |
 | `GET /info` | Every model's kind, device, shapes, estimated time and status, and an example request per model |

@@ -20,12 +20,12 @@ def _config(*entries):
 
 
 def _flux():
-    return FleetEntry(model_id=FLUX, device=0, port=8100, cache_dir=Path("/c"),
+    return FleetEntry(model_id=FLUX, devices=(0,), port=8100, cache_dir=Path("/c"),
                       serve_args=("--tp-degree", "4", "--height", "1024", "--width", "1024"))
 
 
 def _hv(shapes="320x512x61,320x512x33"):
-    return FleetEntry(model_id=HV, device=3, port=8103, cache_dir=Path("/c"),
+    return FleetEntry(model_id=HV, devices=(3,), port=8103, cache_dir=Path("/c"),
                       serve_args=("--tp-degree", "4", "--shapes", shapes))
 
 
@@ -127,9 +127,9 @@ def test_page_carries_the_difflet_logo_and_powered_by():
 
 
 def test_page_models_carry_the_backend_defaults():
-    qwen = FleetEntry(model_id=QWEN, device=1, port=8101, cache_dir=Path("/c"),
+    qwen = FleetEntry(model_id=QWEN, devices=(1,), port=8101, cache_dir=Path("/c"),
                       serve_args=("--height", "1024", "--width", "1024"))
-    h3 = FleetEntry(model_id=H3, device=5, port=8105, cache_dir=Path("/c"),
+    h3 = FleetEntry(model_id=H3, devices=(5,), port=8105, cache_dir=Path("/c"),
                     serve_args=("--height", "256", "--width", "448", "--num-frames", "124"))
     models = _models(render_page(_config(_flux(), qwen, h3), {}))
 
@@ -160,7 +160,7 @@ def test_an_empty_steps_or_guidance_field_sends_the_default():
 
 
 def test_page_shows_the_measured_estimate():
-    flux = FleetEntry(model_id=FLUX, device=0, port=8100, cache_dir=Path("/c"),
+    flux = FleetEntry(model_id=FLUX, devices=(0,), port=8100, cache_dir=Path("/c"),
                       serve_args=("--height", "1024", "--width", "1024"), estimate=(1.5, 0.25))
     page = render_page(_config(flux, _hv()), {FLUX: "ready"})
 
