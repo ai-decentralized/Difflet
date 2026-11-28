@@ -72,15 +72,16 @@ def up(config: FleetConfig, *, wait_s: float = 3600.0) -> None:
             continue
         # A backend's ranks are in its session (started with start_new_session), so they are
         # the fleet's own too.
-        holders = [h for h in host.device_holders([entry.device])[entry.device]
+        held = host.device_holders(entry.devices)
+        holders = [h for d in entry.devices for h in held[d]
                    if h["pid"] not in fleet and _sid(h["pid"]) not in fleet]
         if holders:
             who = "; ".join(f"pid {h['pid']} {h['comm']} (cores "
                             f"{h['NEURON_RT_VISIBLE_CORES'] or '?'})" for h in holders[:3])
-            raise LauncherError(f"device {entry.device} ({entry.model_id}) is in use: {who}")
+            raise LauncherError(f"device {entry.device_label} ({entry.model_id}) is in use: {who}")
         if _port_open(entry.port):
             raise LauncherError(f"port {entry.port} ({entry.model_id}) is already in use")
-        cores = host.devices_to_cores([entry.device])
+        cores = host.devices_to_cores(entry.devices)
         node = host.topology()["devices"][entry.device].numa_node
         cpus = host.format_cpu_list(host.numa_cpus()[node])
         env = backend_env(entry, os.environ, visible_cores=cores,
@@ -93,7 +94,7 @@ def up(config: FleetConfig, *, wait_s: float = 3600.0) -> None:
                                     stderr=subprocess.STDOUT, start_new_session=True)
         config.pid_file(entry).write_text(f"{proc.pid}\n")
         fleet.add(proc.pid)
-        print(f"{entry.model_id}: pid {proc.pid} on device {entry.device} (cores {cores}, "
+        print(f"{entry.model_id}: pid {proc.pid} on device {entry.device_label} (cores {cores}, "
               f"CPUs {cpus}); waiting for port {entry.port}, log {log_file}", flush=True)
         deadline = time.monotonic() + wait_s
         while not _port_open(entry.port):

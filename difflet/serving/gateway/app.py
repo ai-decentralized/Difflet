@@ -201,9 +201,10 @@ def create_gateway_app(
         body = await _read_body(request)
         model, fields = await _form_model(request, body)
         entry = route(model, "video")
-        if entry.default_negative_prompt is not None and "negative_prompt" not in fields:
-            body = _with_form_field(request.headers.get("content-type", ""), body,
-                                    "negative_prompt", entry.default_negative_prompt)
+        for name, value in entry.form_defaults.items():  # the fleet's, where the form has none
+            if name not in fields:
+                body = _with_form_field(request.headers.get("content-type", ""), body,
+                                        name, value)
         return await submit(request, entry, request.url.path, body,
                             hold=request.url.path.endswith("/sync"))
 

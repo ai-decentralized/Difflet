@@ -213,6 +213,22 @@ def test_video_form_gets_the_entry_negative_prompt(tmp_path, backends):
     assert post(content=sent, headers={"Content-Type": ctype}).content == sent
 
 
+def test_video_form_gets_every_entry_form_default(tmp_path, backends):
+    backends.routes[(8103, "POST", "/v1/videos/sync")] = httpx.Response(200, content=b"mp4")
+    config = FleetConfig(host="0.0.0.0", port=8000, runs_dir=tmp_path, models=(
+        FleetEntry(HV, 3, 8103, Path("/c/3"), ("--shapes", "320x512x61"),
+                   default_negative_prompt="static", default_guidance_2=3.0),))
+    client = _client(tmp_path, backends, config=config, statuses={HV: "ready"})
+    multipart, ctype = _multipart([("model", HV), ("prompt", "a fox"), ("guidance_scale_2", "2.5")])
+    assert client.post("/v1/videos/sync", content=multipart,
+                       headers={"Content-Type": ctype}).status_code == 200
+    assert asyncio.run(_forwarded_form(backends.seen[-1])) == {  # the client's own value wins
+        "model": HV, "prompt": "a fox", "guidance_scale_2": "2.5", "negative_prompt": "static"}
+    assert client.post("/v1/videos/sync", data={"model": HV, "prompt": "a fox"}).status_code == 200
+    form = asyncio.run(_forwarded_form(backends.seen[-1]))
+    assert (form["negative_prompt"], form["guidance_scale_2"]) == ("static", "3.0")
+
+
 def test_backend_error_passed_through(tmp_path, backends):
     error = {"error": {"message": "queue is full", "type": "server_error", "code": "queue_full"}}
     backends.routes[(8100, "POST", "/v1/chat/completions")] = httpx.Response(429, json=error)
@@ -486,7 +502,7 @@ def test_ui_models_lists_the_page_models_with_live_status(tmp_path, backends):
     assert body["wait"] == {"notice_s": 60, "suggest_s": 120, "reject_s": 300}
     assert body["limits"] == {"client_active": 1, "client_per_hour": 5, "ip_per_hour": 2000}
     flux, hv, ltx = body["models"]
-    assert flux == {"id": FLUX, "label": "FLUX.1-dev", "kind": "image", "device": 0,
+    assert flux == {"id": FLUX, "label": "FLUX.1-dev", "kind": "image", "device": "0",
                     "shapes": [[1024, 1024, None]], "status": "ready", "steps": 28,
                     "guidance": 3.5, "estimate": None}
     assert (hv["id"], hv["status"], hv["shapes"]) == (HV, "loading", [[320, 512, 61], [320, 512, 33]])
