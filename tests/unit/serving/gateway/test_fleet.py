@@ -189,8 +189,9 @@ def test_video_shape_without_frames_rejected(tmp_path):
 
 
 def test_unservable_model_rejected(tmp_path):
-    with pytest.raises(FleetConfigError, match="HunyuanVideo-1.5"):
-        _load(tmp_path, _entry("hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v"))
+    # registered, but served nowhere (the native backend serves the 480p checkpoint only)
+    with pytest.raises(FleetConfigError, match="720p_t2v' is not a servable checkpoint"):
+        _load(tmp_path, _entry("hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-720p_t2v"))
 
 
 def test_entry_lookup_ignores_trailing_slash(tmp_path):
@@ -227,7 +228,9 @@ def test_unknown_field_rejected(tmp_path):
 
 
 @pytest.mark.parametrize("model_id", [FLUX, "Qwen/Qwen-Image", "Wan-AI/Wan2.1-T2V-14B-Diffusers",
-                                      HV, "Lightricks/LTX-2", "MiniMaxAI/MiniMax-H3"])
+                                      HV, "Lightricks/LTX-2", "MiniMaxAI/MiniMax-H3",
+                                      # served only natively, whatever this process's backend
+                                      "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v"])
 def test_serving_output_modality(model_id):
     expected = "image" if model_id in (FLUX, "Qwen/Qwen-Image") else "video"
     assert serving_output_modality(model_id) == expected

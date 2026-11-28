@@ -226,6 +226,13 @@ def serving_output_modality(model_id: str) -> str:
     for metadata in _SERVING_METADATA.values():
         if normalized in metadata.checkpoint_ids:
             return metadata.output_modality
+    # A checkpoint only the native neuron backend serves (HunyuanVideo 1.5) has no registered
+    # metadata; the gateway, which runs on no backend, still has to know what it returns.
+    from difflet.backends.neuron.serving import NATIVE_SERVED_CHECKPOINTS, neuron_serving_metadata
+
+    for name, checkpoint_ids in NATIVE_SERVED_CHECKPOINTS.items():
+        if normalized in checkpoint_ids:
+            return neuron_serving_metadata(name).output_modality
     raise ValueError(f"{model_id!r} is not a servable checkpoint")
 
 
