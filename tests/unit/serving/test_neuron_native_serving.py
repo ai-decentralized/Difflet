@@ -484,12 +484,31 @@ def test_the_parent_writes_the_quantized_dit_from_the_rank_source(
 
     out = native.prepare_native_quant(profile, str(tmp_path / "snap"))
 
-    source, spec, create = calls[0]
+    (source, spec, create), = calls
     expected = str(tmp_path / "snap" / "transformer")
     assert source == (expected + "@bf16-copy" if model_id == WAN21 else expected)
     assert spec == native.native_quant_spec(profile) and create is True
-    assert out == str(tmp_path / "quantized")
+    assert out == {"transformer": str(tmp_path / "quantized")}
     assert native.prepare_native_quant(_profile(model_id), str(tmp_path)) is None
+
+
+def test_every_expert_and_bf16_copy_source_is_quantized(monkeypatch, tmp_path):
+    pytest.importorskip("torch")
+    import difflet.backends.neuron.core.weights_bf16 as weights_bf16
+
+    monkeypatch.setattr(weights_bf16, "resolve_component_dir",
+                        lambda component, dtype: f"{component}@bf16-copy")
+    snap = tmp_path / "snap"
+    (snap / "transformer_2").mkdir(parents=True)  # Wan 2.2 A14B: the low-noise expert
+
+    assert native._quant_source_dirs("wan", str(snap)) == {
+        "transformer": f"{snap}/transformer@bf16-copy",
+        "transformer_2": f"{snap}/transformer_2@bf16-copy"}
+    # HunyuanVideo 1.5's DiT loads (and resolves its quantized directory) from the bf16 copy
+    assert native._quant_source_dirs("hunyuan_video_15", str(tmp_path)) == {
+        "transformer": f"{tmp_path}/transformer@bf16-copy"}
+    # a model that loads the snapshot's own directory, with no second expert to quantize
+    assert native._quant_source_dirs("ltx_2", str(snap)) == {"transformer": f"{snap}/transformer"}
 
 
 def test_a_quantization_failure_is_a_clean_startup_refusal(on_neuron, monkeypatch, tmp_path):

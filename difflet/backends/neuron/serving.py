@@ -238,40 +238,52 @@ def native_quant_kwargs(profile: ServingProfile) -> dict[str, Any]:
     return {} if spec is None else {"quant": spec.to_dict()}
 
 
-def _quant_source_dir(model_type: str, model_dir: str) -> str:
-    """The DiT directory the rank's app quantizes from, so the parent writes the directory
-    ``resolve_quant`` will look up: ``<snapshot>/transformer``; for Wan the directory its app
-    loads in bf16 (``resolve_component_dir``: the bf16 copy `difflet compile` made when there is
-    one, else the hub's fp32 directory), as ``wan/neuron_application.py`` resolves it."""
-    transformer = os.path.join(model_dir, "transformer")
-    if model_type != "wan":
-        return transformer
+#: The models whose apps load their DiT through ``resolve_component_dir`` (the bf16 copy
+#: `difflet compile` made when there is one, else the hub's fp32 directory) and so resolve the
+#: quantized directory from it: ``wan/neuron_application.py``, ``hunyuan_video15/pipeline.py``.
+_BF16_COPY_DIT_MODELS = frozenset({"wan", "hunyuan_video_15"})
+
+
+def _quant_source_dirs(model_type: str, model_dir: str) -> dict[str, str]:
+    """Every DiT directory the rank's app quantizes from, by component, so the parent writes the
+    directories ``resolve_quant`` will look up: ``<snapshot>/transformer``, and Wan 2.2 A14B's
+    low-noise expert ``<snapshot>/transformer_2`` when the snapshot has one (each expert loads
+    its own quantized directory; a launch that quantizes one and not the other cannot be built).
+    For ``_BF16_COPY_DIT_MODELS``, the directories their apps load in bf16."""
+    components = ["transformer"]
+    if model_type == "wan" and os.path.isdir(os.path.join(model_dir, "transformer_2")):
+        components.append("transformer_2")
+    dirs = {name: os.path.join(model_dir, name) for name in components}
+    if model_type not in _BF16_COPY_DIT_MODELS:
+        return dirs
     import torch
 
     from difflet.backends.neuron.core.weights_bf16 import resolve_component_dir
 
-    return resolve_component_dir(transformer, torch.bfloat16)
+    return {name: resolve_component_dir(path, torch.bfloat16) for name, path in dirs.items()}
 
 
-def prepare_native_quant(profile: ServingProfile, model_dir: str) -> str | None:
-    """Write the quantized DiT under the compile cache in the serving parent, before any rank
-    starts (the ranks only read it): a valid directory from an earlier start or a
+def prepare_native_quant(profile: ServingProfile, model_dir: str) -> dict[str, str] | None:
+    """Write the quantized DiT(s) under the compile cache in the serving parent, before any rank
+    starts (the ranks only read them): a valid directory from an earlier start or a
     `difflet compile --quant mxfp8` at the same tp is reused, a missing or stale one written
-    (``ensure_quantized_dir``). Returns its path, None for bf16."""
+    (``ensure_quantized_dir``). Returns ``{component: path}``, None for bf16."""
     spec = native_quant_spec(profile)
     if spec is None:
         return None
     from difflet.quant.checkpoint import prepare_quantized_checkpoint
 
-    source = _quant_source_dir(profile.model_type, model_dir)
-    start = time.monotonic()
-    try:
-        quantized = prepare_quantized_checkpoint(source, spec, create=True)
-    except (ValueError, FileNotFoundError) as exc:
-        raise feature_not_supported(f"--quant mxfp8: transformer: {exc}") from exc
-    print(f"[difflet serve] MXFP8 transformer ({spec.compute}, tp{spec.tp_degree}): {quantized} "
-          f"({time.monotonic() - start:.1f} s)", flush=True)
-    return str(quantized)
+    written = {}
+    for component, source in _quant_source_dirs(profile.model_type, model_dir).items():
+        start = time.monotonic()
+        try:
+            quantized = prepare_quantized_checkpoint(source, spec, create=True)
+        except (ValueError, FileNotFoundError) as exc:
+            raise feature_not_supported(f"--quant mxfp8: {component}: {exc}") from exc
+        print(f"[difflet serve] MXFP8 {component} ({spec.compute}, tp{spec.tp_degree}): "
+              f"{quantized} ({time.monotonic() - start:.1f} s)", flush=True)
+        written[component] = str(quantized)
+    return written
 
 
 def native_pipeline_kwargs(model_type: str, profile: ServingProfile, *, revision: str | None
