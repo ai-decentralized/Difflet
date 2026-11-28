@@ -82,7 +82,7 @@ def up(config: FleetConfig, *, wait_s: float = 3600.0) -> None:
         if _port_open(entry.port):
             raise LauncherError(f"port {entry.port} ({entry.model_id}) is already in use")
         cores = host.devices_to_cores(entry.devices)
-        node = host.topology()["devices"][entry.device].numa_node
+        node = host.topology()["devices"][entry.devices[0]].numa_node
         cpus = host.format_cpu_list(host.numa_cpus()[node])
         env = backend_env(entry, os.environ, visible_cores=cores,
                           cc_dir=host.neuronx_cc_dir(os.environ.get("PATH", "")))
