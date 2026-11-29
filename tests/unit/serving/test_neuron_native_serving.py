@@ -433,7 +433,9 @@ def _quant_profile(model_id: str, **options):
                                               **options)).profile
 
 
-@pytest.mark.parametrize("model_id", NATIVE_IDS)
+# HunyuanVideo-1.5 has no default MXFP8 target set (the CLI needs DIFFLET_QUANT_TARGETS), so
+# serving refuses --quant for it: see test_mxfp8_refusals.
+@pytest.mark.parametrize("model_id", [m for m in NATIVE_IDS if m != HV15])
 def test_mxfp8_is_served_for_every_native_model(on_neuron, model_id):
     assert _quant_profile(model_id).quant == "mxfp8"
     assert _profile(model_id).quant is None
@@ -441,6 +443,7 @@ def test_mxfp8_is_served_for_every_native_model(on_neuron, model_id):
 
 @pytest.mark.parametrize("options,match", [
     ({"model_id": "MiniMaxAI/MiniMax-H3"}, "MXFP8 target layers"),
+    ({"model_id": HV15}, "MXFP8 target layers"),
     ({"model_id": FLUX, "teacache_speedup": 1.5}, "mutually exclusive"),
 ])
 def test_mxfp8_refusals(on_neuron, options, match):
