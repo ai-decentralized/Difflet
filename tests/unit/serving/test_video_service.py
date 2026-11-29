@@ -208,7 +208,9 @@ class _BlockingFailureRepository(InMemoryVideoJobRepository):
         if error.code == "request_timeout" and not self._blocked_once:
             self._blocked_once = True
             self.failure_entered.set()
-            assert self.release_failure.wait(timeout=3.0)
+            # Blocked until the test releases it (its finally always does): a deadline watcher
+            # that waited for this write before cancelling the engine would wait the whole time.
+            assert self.release_failure.wait(timeout=30.0)
         return super().mark_failed(
             video_id,
             error=error,
@@ -1283,10 +1285,11 @@ def test_deadline_cancels_engine_before_blocking_failure_persistence(
             jobs=jobs,
             artifacts=artifacts,
             max_queued_requests=1,
-            queue_timeout_s=2.0,
-            # Must expire in the blocked engine, not before it starts: a deadline that
-            # passes during the staging thread hop fails the item without running it.
-            request_timeout_s=0.5,
+            # Nothing may expire before the engine runs, however slow the runner: a real 0.5 s
+            # deadline that passed during the creation or staging thread hop failed the item
+            # without running it (a CI flake under pytest-xdist: engine.started never set).
+            queue_timeout_s=60.0,
+            request_timeout_s=60.0,
             recovery_timeout_s=1.0,
         )
         await service.start()
@@ -1294,9 +1297,14 @@ def test_deadline_cancels_engine_before_blocking_failure_persistence(
             await service.create_async(_request(request_id))
             await asyncio.wait_for(engine.started[request_id].wait(), timeout=10.0)
             item = service._items[request_id]
-            assert await asyncio.to_thread(jobs.failure_entered.wait, 3.0)
+            # The deadline passes now, while the engine runs: rearm its watch at "now".
+            assert item.deadline_task is not None
+            item.deadline_task.cancel()
+            item.deadline_monotonic = time.monotonic()
+            service._start_deadline_watch(item)
+            assert await asyncio.to_thread(jobs.failure_entered.wait, 10.0)
 
-            deadline = asyncio.get_running_loop().time() + 1.0
+            deadline = asyncio.get_running_loop().time() + 10.0
             while request_id not in engine.cancelled:
                 if asyncio.get_running_loop().time() >= deadline:
                     raise AssertionError(
@@ -1306,7 +1314,7 @@ def test_deadline_cancels_engine_before_blocking_failure_persistence(
 
             assert jobs.release_failure.is_set() is False
             jobs.release_failure.set()
-            await asyncio.wait_for(item.done.wait(), timeout=3.0)
+            await asyncio.wait_for(item.done.wait(), timeout=10.0)
             failed = jobs.require(request_id)
             assert failed.status == "failed"
             assert failed.error is not None
