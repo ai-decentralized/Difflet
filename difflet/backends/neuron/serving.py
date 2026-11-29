@@ -1,5 +1,5 @@
-"""``difflet serve`` for FLUX.1-dev, Qwen-Image, Wan 2.1, HunyuanVideo and LTX-2 on the native
-``neuron`` backend (``DIFFLET_BACKEND=neuron``, torch-neuronx).
+"""``difflet serve`` for FLUX.1-dev, Qwen-Image, Wan 2.1 and 2.2, HunyuanVideo and LTX-2 on the
+native ``neuron`` backend (``DIFFLET_BACKEND=neuron``, torch-neuronx).
 
 Each model stays resident as one ``DiffletPipeline`` per rank: the resident worker spawns one
 process per rank of ``tp * cp`` (``supports_torchrun_mpmd``) with RANK/WORLD_SIZE set, every rank
@@ -67,13 +67,14 @@ _CONSTMAX_ENV = "DIFFLET_EXP_ATTN_CONSTMAX"
 #: (``difflet/cli/quant.py:QUANT_TARGETS_ENV``, an experiment knob, honored as the CLI does).
 _QUANT_TARGETS_ENV = "DIFFLET_QUANT_TARGETS"
 
-#: The checkpoints served natively, by registry entry name. Wan is 2.1 only: the native Wan
-#: app at serving runs one transformer (``enable_transformer_2=False``), so a Wan 2.2 request
-#: would silently lose its low-noise expert.
+#: The checkpoints served natively, by registry entry name. Wan 2.2 A14B loads its low-noise
+#: expert beside the high-noise one (``enable_transformer_2``, from the Wan spec's
+#: ``guidance_scale_2_checkpoint_ids``); the orchestrator switches to it below the checkpoint's
+#: ``boundary_ratio``, with the request's ``guidance_scale_2``.
 NATIVE_SERVED_CHECKPOINTS: dict[str, tuple[str, ...]] = {
     "flux": ("black-forest-labs/FLUX.1-dev",),
     "qwen_image": ("Qwen/Qwen-Image",),
-    "wan": ("Wan-AI/Wan2.1-T2V-14B-Diffusers",),
+    "wan": ("Wan-AI/Wan2.1-T2V-14B-Diffusers", "Wan-AI/Wan2.2-T2V-A14B-Diffusers"),
     "hunyuan_video": ("hunyuanvideo-community/HunyuanVideo",),
     "ltx_2": ("Lightricks/LTX-2",),
 }
@@ -161,10 +162,12 @@ def refuse_unsupported_profile(profile: ServingProfile, spec: ModelSpec) -> None
 # --------------------------------------------------------------------- per model
 
 
-def native_application_kwargs(model_type: str, spec: ModelSpec) -> dict[str, Any]:
+def native_application_kwargs(model_type: str, spec: ModelSpec, model_id: str = ""
+                              ) -> dict[str, Any]:
     """The application kwargs of the CLI's default native generate, with the decoder loaded in
     the same process (``difflet/cli/orchestrators/<model>.py``, ``_torchrun_application_kwargs``).
-    ``text_seq_len`` is the spec's prompt budget, so the validator and the DiT agree."""
+    ``text_seq_len`` is the spec's prompt budget, so the validator and the DiT agree. ``model_id``
+    picks the checkpoint's experts (Wan 2.2's two)."""
     if model_type == "flux":
         # Every rank holds a VAE copy; rank 0 alone decodes (TorchNeuronFluxApplication).
         return {"decode_vae": True}
@@ -181,9 +184,11 @@ def native_application_kwargs(model_type: str, spec: ModelSpec) -> dict[str, Any
                 "enable_vae_decoder": True}
     if model_type == "wan":
         # shortcut: as Qwen-Image — every rank decodes; 81 frames decode in fp32 (~12 GiB).
+        # Wan 2.2 A14B: both experts resident (the CLI's --dual-expert), the checkpoints whose
+        # app takes guidance_scale_2 (the validator's rule, guidance_scale_2_refusal).
         return {**common, "enable_text_encoder": True, "enable_transformer": True,
-                "enable_transformer_2": False, "enable_vae_decoder": True,
-                "text_encoder_device": "neuron"}
+                "enable_transformer_2": _has_low_noise_expert(spec, model_id),
+                "enable_vae_decoder": True, "text_encoder_device": "neuron"}
     if model_type == "hunyuan_video":
         # The CLI default: Llama/CLIP on rank 0's host, the VAE decodes on rank 0's core.
         return {**common, "text_encoder_device": "host", "enable_vae_decoder": True,
@@ -194,6 +199,12 @@ def native_application_kwargs(model_type: str, spec: ModelSpec) -> dict[str, Any
         return {**common, "enable_text_encoder": True, "enable_transformer": True,
                 "enable_decode_components": True, "text_encoder_device": "neuron"}
     raise feature_not_supported(f"{model_type!r} is not served on the native neuron backend")
+
+
+def _has_low_noise_expert(spec: ModelSpec, model_id: str) -> bool:
+    """Wan 2.2 A14B: the checkpoint has a second (low-noise) expert. A trailing slash is ignored,
+    as the serving registry and ``guidance_scale_2_refusal`` ignore it."""
+    return model_id.rstrip("/") in spec.guidance_scale_2_checkpoint_ids
 
 
 def native_teacache_kwargs(profile: ServingProfile) -> dict[str, Any]:
@@ -320,6 +331,9 @@ def native_request_kwargs(model_type: str, request: DiffletGenerateRequest,
                       guidance_scale=float(request.guidance_scale), output_type="pt")
         if video is not None and video.negative_prompt is not None:
             kwargs["negative_prompt"] = video.negative_prompt
+        if video is not None and video.guidance_scale_2 is not None:
+            # Wan 2.2's low-noise stage (the validator refuses it for Wan 2.1)
+            kwargs["guidance_scale_2"] = float(video.guidance_scale_2)
     elif model_type == "hunyuan_video":
         kwargs.update(guidance_scale=float(request.guidance_scale), output_type="pt")
     elif model_type == "ltx_2":
@@ -492,7 +506,7 @@ class NeuronServingArtifactPreparer:
 
 class NeuronServingRequestValidator(GpuServingRequestValidator):
     """The GPU flow's spec-driven contract. It covers what the native resident apps do not
-    take: Wan 2.1's ``guidance_scale_2`` is refused from the Wan spec
+    take: ``guidance_scale_2`` is refused for Wan 2.1 and taken for Wan 2.2 from the Wan spec
     (``guidance_scale_2_checkpoint_ids``)."""
 
     def validate(self, request: DiffletGenerateRequest) -> None:
@@ -567,7 +581,8 @@ class NeuronServingStageAdapter:
             parallel=profile.parallel,
             compile_cache_dir=profile.cache_dir,
             backend="neuron",
-            application_kwargs={**native_application_kwargs(self.model_type, self.spec),
+            application_kwargs={**native_application_kwargs(self.model_type, self.spec,
+                                                            self.model_id),
                                 **native_teacache_kwargs(profile),
                                 **native_quant_kwargs(profile)},
             load=False,

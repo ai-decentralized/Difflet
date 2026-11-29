@@ -318,7 +318,10 @@ and on keyframe servers exactly `DIFFLET_H3_KEYFRAMES` of `first_frame` /
 `boundary_ratio`, and `flow_shift`.
 
 Wan 2.2 uses the current experimental single-transformer Wan adapter, so the
-dual-transformer fields remain rejected. The registered default profiles are:
+dual-transformer fields remain rejected, except on the native neuron backend
+(`DIFFLET_BACKEND=neuron`), which serves Wan 2.2 A14B with both experts and takes
+`guidance_scale_2` for the low-noise stage (`boundary_ratio` stays the checkpoint's). The
+registered default profiles are:
 
 | Model | Default size | Frames / FPS | Default steps | Default guidance |
 | --- | --- | --- | --- | --- |
