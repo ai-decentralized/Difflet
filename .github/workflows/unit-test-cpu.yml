@@ -62,29 +62,21 @@ jobs:
           # The native suite holds ~88% of the CPU time (tests/unit/backends/test_neuron_*),
           # ~21 min on one 4-CPU runner; three shards, each a third of the files by recorded
           # run time (tests/_shard.py, scripts/cpu-gate-durations.txt), run in parallel.
-          # The e2e pins compare sha256 hashes keyed to this exact torch build, so this is
-          # the only stack where they run, and they are stale: the hashes move with the host's
-          # thread count and vector ISA, and the Qwen-Image ones predate c9f4009 (the
-          # padded-prompt mask). Left out until they compare reference tensors instead;
-          # every other torch build skips them anyway, as main's CI always did.
           - stack: trainium-native
             shard: 1
             shards: 3
-            pytest-args: --ignore=tests/unit/backends/test_neuron_e2e_pins.py
             python-version: "3.14"
             torch: "2.14"
             lock: requirements-neuron-native.lock
           - stack: trainium-native
             shard: 2
             shards: 3
-            pytest-args: --ignore=tests/unit/backends/test_neuron_e2e_pins.py
             python-version: "3.14"
             torch: "2.14"
             lock: requirements-neuron-native.lock
           - stack: trainium-native
             shard: 3
             shards: 3
-            pytest-args: --ignore=tests/unit/backends/test_neuron_e2e_pins.py
             python-version: "3.14"
             torch: "2.14"
             lock: requirements-neuron-native.lock
