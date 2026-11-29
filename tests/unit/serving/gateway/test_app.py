@@ -743,3 +743,179 @@ def test_model_busy_names_shorter_waits(tmp_path, backends):
     assert f"over {_duration(int(2.5 * hv_each))}" in message  # the configured threshold
     assert resp.headers["retry-after"] == str(round(hv_each))  # one request ahead must finish
     assert [r.method for r in backends.seen] == ["GET"] * len(backends.seen)  # nothing forwarded
+
+
+IMAGE_ANSWER = {"choices": [{"message": {"content": [
+    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}}]}
+
+
+def _image_jobs_app(tmp_path, answers, release, cancelled, **gateway):
+    """A gateway whose FLUX backend answers each chat completion with the next of ``answers``
+    (status, json) once ``release`` is set, setting ``cancelled`` when the gateway drops one."""
+    seen = []
+
+    async def backend(request: httpx.Request) -> httpx.Response:
+        await request.aread()
+        if request.url.path != "/v1/chat/completions":
+            return httpx.Response(404, json=NOT_FOUND)
+        seen.append(request)
+        try:
+            await release.wait()  # queued or generating
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        status, body = answers.pop(0)
+        return httpx.Response(status, json=body)
+
+    async def ready():
+        return {}
+
+    app = create_gateway_app(_config(tmp_path, **gateway), status_fn=ready,
+                             client=httpx.AsyncClient(transport=httpx.MockTransport(backend)))
+    return app, seen
+
+
+async def _until(check):
+    for _ in range(300):
+        if await check():
+            return True
+        await asyncio.sleep(0.01)
+    return False
+
+
+def test_image_job_is_held_by_the_gateway_and_read_by_its_client_only(tmp_path, clock):
+    async def run():
+        release, cancelled = asyncio.Event(), asyncio.Event()
+        app, seen = _image_jobs_app(tmp_path, [(200, IMAGE_ANSWER)], release, cancelled)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://gw") as client:
+            async def queue():
+                clock[0] += gateway_app._POLL_CACHE_S  # past the shared poll window
+                return (await client.get("/queue")).json()["models"][FLUX]
+
+            async def sent():
+                return bool(seen)
+
+            body = json.dumps(_chat()).encode()
+            made = await client.post("/v1/images/jobs", content=body, headers=_as(
+                "me-123456", **{"Content-Type": "application/json", "Authorization": "Bearer x"}))
+            assert made.status_code == 200
+            job = made.json()
+            assert job["id"].startswith("image_job_") and job["status"] == "pending"
+            assert job["model"] == FLUX and job["object"] == "image.job"
+            assert await _until(sent)
+            assert seen[0].content == body  # the chat completion, forwarded unchanged
+            assert "authorization" not in seen[0].headers
+            assert await queue() == 1  # counted while queued or running
+            path = f"/v1/images/jobs/{job['id']}"
+            assert _code(await client.get(path, headers=_as("you-123456"))) == "image_job_not_found"
+            assert _code(await client.get(path)) == "image_job_not_found"  # no id: not the owner
+            assert (await client.get(path, headers=_as("me-123456"))).json()["status"] == "pending"
+            release.set()
+
+            async def done():
+                state = (await client.get(path, headers=_as("me-123456"))).json()
+                return state["status"] == "completed"
+
+            assert await _until(done)
+            answer = (await client.get(path, headers=_as("me-123456"))).json()
+            assert answer["result"] == IMAGE_ANSWER and "error" not in answer
+            assert await queue() == 0
+            clock[0] += gateway_app._IMAGE_JOB_KEEP_S + 1  # a finished job is kept for a while
+            assert _code(await client.get(path, headers=_as("me-123456"))) == "image_job_not_found"
+            assert not cancelled.is_set()
+
+    asyncio.run(run())
+
+
+def test_image_job_holds_a_slot_until_cancelled_and_cancel_drops_the_backend_request(tmp_path):
+    async def run():
+        release, cancelled = asyncio.Event(), asyncio.Event()
+        app, seen = _image_jobs_app(tmp_path, [(200, IMAGE_ANSWER)], release, cancelled,
+                                    limits=Limits(client_active=1))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://gw") as client:
+            async def sent():
+                return bool(seen)
+
+            me = _as("me-123456")
+            first = (await client.post("/v1/images/jobs", json=_chat(), headers=me)).json()
+            busy = await client.post("/v1/images/jobs", json=_chat(), headers=me)
+            assert busy.status_code == 429 and _code(busy) == "client_busy"
+            assert busy.json()["error"]["message"].startswith("You already have 1 request running")
+            assert _code(await client.post("/v1/chat/completions", json=_chat(),
+                                           headers=me)) == "client_busy"
+            assert await _until(sent)
+            path = f"/v1/images/jobs/{first['id']}"
+            assert _code(await client.delete(path, headers=_as("you-123456"))) == \
+                "image_job_not_found"
+            gone = await client.delete(path, headers=me)
+            assert gone.status_code == 200 and gone.json()["deleted"] is True
+            assert cancelled.is_set()  # the backend request was dropped
+            assert _code(await client.get(path, headers=me)) == "image_job_not_found"
+            again = await client.post("/v1/images/jobs", json=_chat(), headers=me)
+            assert again.status_code == 200  # the slot freed at once
+            release.set()
+
+    asyncio.run(run())
+
+
+def test_image_job_failure_carries_the_backend_error_and_only_success_counts_per_hour(tmp_path):
+    async def run():
+        release, cancelled = asyncio.Event(), asyncio.Event()
+        release.set()
+        full = {"error": {"message": "the queue is full", "type": "rate_limit_error",
+                          "code": "queue_full"}}
+        app, _ = _image_jobs_app(tmp_path, [(429, full), (200, IMAGE_ANSWER)], release, cancelled,
+                                 limits=Limits(client_per_hour=1))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://gw") as client:
+            me = _as("me-123456")
+
+            async def finished(job_id):
+                async def check():
+                    state = (await client.get(f"/v1/images/jobs/{job_id}", headers=me)).json()
+                    return state["status"] != "pending"
+
+                assert await _until(check)
+                return (await client.get(f"/v1/images/jobs/{job_id}", headers=me)).json()
+
+            failed = await finished((await client.post("/v1/images/jobs", json=_chat(),
+                                                       headers=me)).json()["id"])
+            assert failed["status"] == "failed" and "result" not in failed
+            assert failed["error"]["code"] == "queue_full" and failed["error"]["status"] == 429
+            done = await finished((await client.post("/v1/images/jobs", json=_chat(),
+                                                     headers=me)).json()["id"])
+            assert done["status"] == "completed"  # the failed one did not count against the hour
+            over = await client.post("/v1/images/jobs", json=_chat(), headers=me)
+            assert _code(over) == "client_rate_limited"
+
+    asyncio.run(run())
+
+
+def test_image_job_routes_like_a_chat_completion(tmp_path, backends):
+    client = _client(tmp_path, backends)
+    assert _code(client.post("/v1/images/jobs", json=_chat(HV))) == "wrong_endpoint"
+    assert _code(client.post("/v1/images/jobs", json={"messages": []})) == "model_required"
+    backends.down.add(8100)
+
+    async def ready():
+        return {}
+
+    async def run():
+        app = create_gateway_app(_config(tmp_path), status_fn=ready,
+                                 client=httpx.AsyncClient(transport=httpx.MockTransport(backends)))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://gw") as gw:
+            me = _as("me-123456")
+            job = (await gw.post("/v1/images/jobs", json=_chat(), headers=me)).json()
+
+            async def failed():
+                state = (await gw.get(f"/v1/images/jobs/{job['id']}", headers=me)).json()
+                return state["status"] == "failed"
+
+            assert await _until(failed)
+            state = (await gw.get(f"/v1/images/jobs/{job['id']}", headers=me)).json()
+            assert state["error"]["code"] == "model_unavailable"
+
+    asyncio.run(run())

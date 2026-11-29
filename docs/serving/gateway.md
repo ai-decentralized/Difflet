@@ -104,6 +104,9 @@ directory is put first on `PATH` when it is not on it already.
 | Route | Behavior |
 |---|---|
 | `POST /v1/chat/completions` | Routed by the JSON body's `model` (an image model) |
+| `POST /v1/images/jobs` | A chat completion (the same body) as a job, for a client behind a proxy that ends a request early (Cloudflare: ~100 s): admitted like one, answered at once with `{"id": "image_job_...", "object": "image.job", "status": "pending", ...}`; the gateway holds the backend request until it ends. The page uses it |
+| `GET /v1/images/jobs/{id}` | The job, only for the client that created it (as for `DELETE /v1/videos/{id}`), else `404 image_job_not_found`: `status` `pending` (queued or running on its backend), `completed` with `result` (the backend's chat completion), or `failed` with `error` (the backend's error object plus its HTTP `status`). Kept 15 min after it ends; in the gateway's memory, so a gateway restart forgets it |
+| `DELETE /v1/images/jobs/{id}` | Cancels a pending job (the backend drops it while queued; a running one ends unseen) or forgets a finished one, for its client only; its slot frees at once |
 | `POST /v1/videos`, `POST /v1/videos/sync` | Routed by the form's `model` (a video model); the form bytes, keyframe files included, are forwarded unchanged |
 | `GET /v1/videos/{id}`, `GET /v1/videos/{id}/content` | Asked of each video backend in turn; the first answer that is not `404` is returned |
 | `DELETE /v1/videos/{id}` | Cancels a video job, only for the client that created it through this gateway (its `X-Difflet-Client` id, else its IP) while the gateway tracks it; any other id answers `404 video_not_found`, as an unknown one. The backend cancels a queued job and refuses a running one (`409 video_in_progress`); a cancelled job stops counting against `limits.client_active` at once. The page's Cancel uses it; operators can delete any job on the backend's own port |
@@ -126,11 +129,14 @@ own errors use the backends' error format:
 | 400 | `wrong_endpoint` | A video model on chat completions, or an image model on `/v1/videos` |
 | 503 | `model_unavailable` | The backend does not answer: still loading (its process is up) or down. For a video id lookup: no backend owns the id and at least one did not answer |
 | 404 | `video_not_found` | No video backend knows the id |
+| 404 | `image_job_not_found` | No image job with that id for this client (unknown, someone else's, or forgotten) |
 | 413 | `request_too_large` | The body is larger than any backend accepts (40 MiB) |
 | 429 | `ip_rate_limited`, `client_rate_limited`, `client_busy`, `model_busy` | A generation refused by a limit ([Limits for a public page](#limits-for-a-public-page)); with `Retry-After` |
 
 The gateway never times a request out: a backend owns its queue and request timeouts, and a
-video can wait for hours in its queue. When the client disconnects while the backend is still
+video can wait for hours in its queue. An image backend's queue is bounded by its
+`--request-timeout` (its default queue limit since #210): behind the page's image jobs, give it
+one as long as its queue can take (the example fleet: 3600 s, past 100 queued × ~10 s). When the client disconnects while the backend is still
 working, the gateway closes the upstream request and the backend cancels it.
 
 ## Status

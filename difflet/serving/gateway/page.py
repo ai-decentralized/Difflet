@@ -365,16 +365,17 @@ async function api(url, options) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function runImage(m, params, signal) {
+// An image is a job too (POST /v1/images/jobs, the chat completion's body): the gateway holds the
+// request, so a queue longer than a proxy's request timeout (Cloudflare: ~100 s) does not end it.
+async function submitImage(m, params) {
   const extra = { height: m.shapes[0][0], width: m.shapes[0][1], seed: params.seed };
   if (params.steps !== null) extra.num_inference_steps = params.steps;
   if (params.guidance !== null) extra.guidance_scale = params.guidance;
-  const body = await api(API + '/v1/chat/completions', {
+  const job = await api(API + '/v1/images/jobs', {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Difflet-Client': CLIENT },
     body: JSON.stringify({ model: m.id, messages: [{ role: 'user', content: params.prompt }], extra_body: extra }),
-    signal: signal,
   });
-  return body.choices[0].message.content[0].image_url.url;
+  return job.id;
 }
 
 async function submitVideo(m, params) {
@@ -431,14 +432,15 @@ async function saveResult(record) {
   } catch (e) { /* storage full or refused: the card stays for this page */ }
 }
 
-// ---- Video jobs in flight, by id, so a reload resumes them (they keep running on the server).
+// ---- Jobs in flight (image and video), by id, so a reload resumes them: they keep going on the
+// server. (The key keeps its first name, from when only videos were jobs.)
 const PENDING_KEY = 'difflet-pending-videos';
-function pendingVideos() {
+function pendingJobs() {
   try { return JSON.parse(localStorage.getItem(PENDING_KEY) || '[]'); } catch (e) { return []; }
 }
 function setPending(list) { try { localStorage.setItem(PENDING_KEY, JSON.stringify(list)); } catch (e) { /* in memory only */ } }
-function addPending(p) { setPending(pendingVideos().filter((x) => x.id !== p.id).concat([p])); }
-function dropPending(id) { setPending(pendingVideos().filter((x) => x.id !== id)); }
+function addPending(p) { setPending(pendingJobs().filter((x) => x.id !== p.id).concat([p])); }
+function dropPending(id) { setPending(pendingJobs().filter((x) => x.id !== id)); }
 
 function showEmpty() {
   const results = $('results');
@@ -534,8 +536,9 @@ function jobCard(m, prompt, expected) {
   return { card: card, status: status, cancel: cancel, bar: bar, note: note };
 }
 
-async function track(m, params, videoId, startedWall) {
+async function track(m, params, jobId, startedWall) {
   const local = ++jobSeq;
+  const image = m.kind === 'image';
   const expected = estimate(m, params.steps);
   const ui = jobCard(m, params.prompt, expected);
   const job = { phase: 'waiting', cancelled: false, cancel: null };
@@ -555,56 +558,53 @@ async function track(m, params, videoId, startedWall) {
     if (job.cancel) await job.cancel(); else job.cancelled = true;
   };
   try {
-    let blob = null;
-    let type = 'image';
-    if (m.kind === 'image') {
-      const controller = new AbortController();
-      job.cancel = () => { job.cancelled = true; controller.abort(); };
-      job.phase = 'running';
-      const url = await runImage(m, params, controller.signal);
-      blob = await (await fetch(url)).blob();
+    if (!jobId) {
+      job.phase = 'submitting';
+      jobId = await (image ? submitImage : submitVideo)(m, params);
+      addPending({ id: jobId, kind: m.kind, model: m.id, label: m.label, prompt: params.prompt,
+        seed: params.seed, steps: params.steps, guidance: params.guidance, started: started });
+    }
+    const path = API + (image ? '/v1/images/jobs/' : '/v1/videos/') + encodeURIComponent(jobId);
+    const mine = { 'X-Difflet-Client': CLIENT };  // only the creator may read or cancel a job
+    // The gateway drops a pending image job. A video backend cancels a queued job and finishes a
+    // running one (409): that one stays here, and counts against the limit, until it ends.
+    job.cancel = async () => {
+      const response = await fetch(path, { method: 'DELETE', headers: mine });
+      if (response.ok) { job.cancelled = true; return; }
+      let message = 'HTTP ' + response.status;
+      try { message = (await response.json()).error.message; } catch (e) { /* keep the status */ }
+      ui.note.textContent = response.status === 409
+        ? 'Already running on the server: it cannot be stopped now and will finish.' : message;
+    };
+    if (job.cancelled) {  // cancel pressed while it was being submitted: cancel it now
+      job.cancelled = false;  // stays false on a 409: the job runs on, so it stays tracked
+      await job.cancel();
+    }
+    let state;
+    for (;;) {
+      if (job.cancelled) throw new DOMException('cancelled', 'AbortError');
+      state = await api(path, { headers: mine });
+      if (state.status === 'completed') break;
+      if (state.status === 'failed' || state.status === 'cancelled') {
+        throw new Error((state.error && state.error.message) || (m.kind + ' ' + state.status));
+      }
+      // An image job's gateway cannot tell its backend's queue from its run.
+      job.phase = image ? 'waiting or running' : (state.status === 'queued' ? 'waiting' : 'running');
+      await sleep(image ? 2000 : 3000);
+    }
+    job.phase = 'downloading';
+    let blob;
+    if (image) {
+      blob = await (await fetch(state.result.choices[0].message.content[0].image_url.url)).blob();
     } else {
-      type = 'video';
-      if (!videoId) {
-        job.phase = 'submitting';
-        videoId = await submitVideo(m, params);
-        addPending({ id: videoId, model: m.id, label: m.label, prompt: params.prompt, seed: params.seed,
-          steps: params.steps, guidance: params.guidance, started: started });
-      }
-      const path = API + '/v1/videos/' + encodeURIComponent(videoId);
-      // The backend cancels a queued job; a running one it finishes (409): that one stays here,
-      // and counts against the limit, until it ends.
-      job.cancel = async () => {
-        const response = await fetch(path, { method: 'DELETE', headers: { 'X-Difflet-Client': CLIENT } });
-        if (response.ok) { job.cancelled = true; return; }
-        let message = 'HTTP ' + response.status;
-        try { message = (await response.json()).error.message; } catch (e) { /* keep the status */ }
-        ui.note.textContent = response.status === 409
-          ? 'Already running on the server: it cannot be stopped now and will finish.' : message;
-      };
-      if (job.cancelled) {  // cancel pressed while it was being submitted: cancel it now
-        job.cancelled = false;  // stays false on a 409: the job runs on, so it stays tracked
-        await job.cancel();
-      }
-      for (;;) {
-        if (job.cancelled) throw new DOMException('cancelled', 'AbortError');
-        const state = await api(path);
-        if (state.status === 'completed') break;
-        if (state.status === 'failed' || state.status === 'cancelled') {
-          throw new Error((state.error && state.error.message) || ('video ' + state.status));
-        }
-        job.phase = state.status === 'queued' ? 'waiting' : 'running';
-        await sleep(3000);
-      }
-      job.phase = 'downloading';
       const response = await fetch(path + '/content');
       if (!response.ok) throw new Error('could not fetch the video (HTTP ' + response.status + ')');
       blob = await response.blob();
     }
-    // A video another tab of this browser has finished already is shown, not kept twice.
-    const keep = !videoId || pendingVideos().some((x) => x.id === videoId);
-    if (videoId) dropPending(videoId);
-    const record = { type: type, blob: blob, label: m.label, model: m.id, prompt: params.prompt,
+    // A job another tab of this browser has finished already is shown, not kept twice.
+    const keep = pendingJobs().some((x) => x.id === jobId);
+    dropPending(jobId);
+    const record = { type: m.kind, blob: blob, label: m.label, model: m.id, prompt: params.prompt,
       seed: params.seed, steps: params.steps, guidance: params.guidance,
       seconds: (Date.now() - started) / 1000, created: Date.now() };
     const card = resultCard(record, true);
@@ -613,7 +613,7 @@ async function track(m, params, videoId, startedWall) {
     refresh();
   } catch (e) {
     const cancelled = job.cancelled || (e && e.name === 'AbortError');
-    if (videoId && (cancelled || !(e instanceof TypeError))) dropPending(videoId);
+    if (jobId && (cancelled || !(e instanceof TypeError))) dropPending(jobId);
     ui.card.classList.add('failed');
     ui.bar.hidden = true;
     ui.status.textContent = cancelled ? 'cancelled' : 'failed: ' + e.message;
@@ -630,10 +630,10 @@ async function track(m, params, videoId, startedWall) {
 
 function resumePending() {
   const dayMs = 24 * 3600 * 1000;
-  for (const p of pendingVideos()) {
+  for (const p of pendingJobs()) {
     if (Date.now() - p.started > dayMs) { dropPending(p.id); continue; }
     const m = MODELS.find((x) => x.id === p.model)
-      || { id: p.model, label: p.label, kind: 'video', estimate: null, steps: null };
+      || { id: p.model, label: p.label, kind: p.kind || 'video', estimate: null, steps: null };
     track(m, p, p.id, p.started);
   }
 }
