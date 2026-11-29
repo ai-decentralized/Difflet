@@ -70,7 +70,7 @@ def test_gateway_status_prints_rows(monkeypatch, capsys):
     monkeypatch.setattr(gateway_cli, "fleet_status", fake_status)
     main(["gateway", "status", "--config", EXAMPLE])
     lines = capsys.readouterr().out.splitlines()
-    assert lines[0].split() == ["model", "device", "port", "status"]
+    assert lines[0].split() == ["model", "devices", "port", "status"]
     assert lines[1].split() == ["black-forest-labs/FLUX.1-dev", "0", "8100", "loading"]
     assert len(lines) == 7
 
