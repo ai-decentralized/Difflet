@@ -319,10 +319,17 @@ def test_dual_stream_attention_sharded_latent_query(monkeypatch):
     assert torch.allclose(context_out, expected[:, shard:], atol=1e-6, rtol=1e-6)
 
 
+def _trainium_attention():
+    # The trainium implementation itself, not difflet.ops' dispatch: in CI another module's test
+    # in the same xdist worker left difflet.ops returning the cpu attention under
+    # DIFFLET_BACKEND=trainium (shard 3/3), so these tests ran the wrong backend.
+    return pytest.importorskip("difflet.backends.trainium.ops_impl.attention").attention
+
+
 def test_trainium_masked_attention_uses_sdpa_fallback(monkeypatch):
     monkeypatch.setenv("DIFFLET_BACKEND", "trainium")
 
-    from difflet.ops import attention
+    attention = _trainium_attention()
 
     torch.manual_seed(1)
     q = torch.randn(2, 4, 3)
@@ -340,7 +347,7 @@ def test_trainium_masked_attention_uses_sdpa_fallback(monkeypatch):
 def test_trainium_masked_attention_sdpa_fallback_respects_cte_layout_flags(monkeypatch):
     monkeypatch.setenv("DIFFLET_BACKEND", "trainium")
 
-    from difflet.ops import attention
+    attention = _trainium_attention()
 
     torch.manual_seed(2)
     q = torch.randn(2, 3, 4)
@@ -360,7 +367,7 @@ def test_trainium_masked_attention_sdpa_fallback_respects_cte_layout_flags(monke
 def test_trainium_masked_attention_sdpa_fallback_combines_causal_mask(monkeypatch):
     monkeypatch.setenv("DIFFLET_BACKEND", "trainium")
 
-    from difflet.ops import attention
+    attention = _trainium_attention()
 
     torch.manual_seed(3)
     q = torch.randn(1, 4, 3)
@@ -379,7 +386,7 @@ def test_trainium_masked_attention_sdpa_fallback_combines_causal_mask(monkeypatc
 def test_trainium_masked_attention_sdpa_fallback_combines_additive_and_causal_mask(monkeypatch):
     monkeypatch.setenv("DIFFLET_BACKEND", "trainium")
 
-    from difflet.ops import attention
+    attention = _trainium_attention()
 
     torch.manual_seed(4)
     q = torch.randn(1, 4, 3)
