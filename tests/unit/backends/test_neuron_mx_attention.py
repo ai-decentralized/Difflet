@@ -390,9 +390,11 @@ def test_ltx2_cp_processor_passes_mx_false_for_cross_attention(monkeypatch):
     import difflet.ops
     from difflet.backends.neuron.ltx_2 import transformer as ltx2_neuron
 
-    monkeypatch.setattr(difflet.ops, "get_cp_group", lambda: None)
+    # setitem on the module dict: undo deletes the entry, so difflet.ops' lazy __getattr__
+    # resolves again. setattr's undo (pytest < 9.2) writes the resolved CPU op back for good.
+    monkeypatch.setitem(vars(difflet.ops), "get_cp_group", lambda: None)
     seen_attention = []
-    monkeypatch.setattr(difflet.ops, "attention",
+    monkeypatch.setitem(vars(difflet.ops), "attention",
                         lambda q, k, v, **kw: seen_attention.append(kw["mx"]) or q)
     processor = ltx2_neuron._cp_processor_class()(tp_degree=1, rank_util=None, kv_mode=None)
     processor._global_rms_norm = lambda norm, x: x
