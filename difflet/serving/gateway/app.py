@@ -371,9 +371,22 @@ def create_gateway_app(
         raise DiffletServingError(404, "video_not_found", "Video job was not found")
 
     @app.get("/v1/videos/{video_id}")
-    @app.delete("/v1/videos/{video_id}")
     async def video(request: Request, video_id: str):
         return await find_video(request, f"/v1/videos/{quote(video_id, safe='')}")
+
+    @app.delete("/v1/videos/{video_id}")
+    async def delete_video(request: Request, video_id: str):
+        """Cancel a video job: only for the client that created it through this gateway (its
+        ``X-Difflet-Client`` id, else its IP) while the gateway still tracks it, so a public page
+        can offer Cancel without letting anyone cancel anyone's job; any other id answers as an
+        unknown one. The backend cancels a queued job and refuses a running one (409)."""
+        jobs = client_jobs.get(client_key(request), {})
+        if video_id not in jobs:
+            raise DiffletServingError(404, "video_not_found", "Video job was not found")
+        resp = await find_video(request, f"/v1/videos/{quote(video_id, safe='')}")
+        if resp.status_code == 200:
+            jobs.pop(video_id, None)  # its slot frees now, not at the next listing
+        return resp
 
     @app.get("/v1/videos/{video_id}/content")
     async def video_content(request: Request, video_id: str):

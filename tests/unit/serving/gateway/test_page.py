@@ -128,6 +128,20 @@ def test_page_has_a_try_me_tab_and_a_performance_tab():
     assert "selectPage(location.hash.slice(1))" in page  # a #performance link opens that tab
 
 
+def test_page_runs_several_requests_with_cancel_and_keeps_its_results():
+    page = render_page(_config(_flux(), _hv()), {FLUX: "ready"})
+    # the form stays free up to the gateway's limit; each request is a card with Cancel
+    assert "const activeLimit = () => (LIMITS && LIMITS.client_active) || 1;" in page
+    assert "$('run').disabled = full ||" in page and 'id="slots"' in page
+    assert "track(m, { prompt: prompt, seed: seed, steps: steps, guidance: guidance }, null, null);" in page
+    assert "controller.abort()" in page  # an image request: aborted in the browser
+    assert "method: 'DELETE', headers: { 'X-Difflet-Client': CLIENT }" in page  # a video job
+    # finished results kept in this browser; running video jobs resumed after a reload
+    assert "indexedDB.open('difflet', 1)" in page and "const HISTORY_MAX = 60;" in page
+    assert "const PENDING_KEY = 'difflet-pending-videos';" in page and "resumePending();" in page
+    assert 'id="clear-history"' in page and 'id="history-note"' in page
+
+
 def test_page_carries_the_difflet_logo_and_powered_by():
     for page in (render_page(_config(_flux()), {FLUX: "ready"}),
                  render_page(None, {}, api_base="https://api.example"),  # static copy too
@@ -178,7 +192,7 @@ def test_page_shows_the_measured_estimate():
 
     assert _models(page)[FLUX]["estimate"] == {"base": 1.5, "per_step": 0.25}
     assert _models(page)[HV]["estimate"] is None
-    assert 'id="progress"' in page
+    assert "const bar = document.createElement('progress');" in page  # each request's own
     info = render_info(_config(flux, _hv()), {FLUX: "ready"}, base_url=BASE)
     assert "<td>~8 s (28 steps)</td>" in info  # 1.5 + 0.25 * 28 = 8.5, FLUX's default steps
 
