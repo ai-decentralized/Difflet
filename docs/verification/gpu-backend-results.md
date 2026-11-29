@@ -20,7 +20,7 @@ Statuses: **PASS** (ran end to end) / **LIMIT** (works with a documented constra
 | DiT parity vs diffusers | PASS (all-ones and padded prompt) | PASS | PASS (both experts, rounding block) | PASS (rounding block) |
 | e2e vs diffusers | PASS | PASS, gate relative to a recorded noise floor over seeds | PASS, gate relative to a recorded noise floor over seeds | PASS at 9 and 81 frames, gate relative to a recorded noise floor |
 | CLI matrix (download, compile, generate) | PASS | PASS | PASS | PASS, tensor-equal to `difflet run` |
-| `difflet serve` | PASS; LIMIT: one request at a time (429 after the 30 s queue timeout) | PASS, PNG byte-identical to `difflet run` | PASS, frames bit-identical to `difflet run` in-process; the MP4 writer is not byte-deterministic | PASS, served frames equal the Python path's (MP4 compared through the same encoder) |
+| `difflet serve` | PASS; one request at a time, concurrent requests queue in arrival order (queue CPU-tested) | PASS, PNG byte-identical to `difflet run` | PASS, frames bit-identical to `difflet run` in-process; the MP4 writer is not byte-deterministic | PASS, served frames equal the Python path's (MP4 compared through the same encoder) |
 | `--torch-compile` | PASS | PASS | PASS | PASS |
 | `--teacache-cadence N` | PASS | N/A | N/A | N/A |
 | `--dp 2 --requests` | PASS, byte-identical | PASS on 2 × A100, byte-identical; NOT MEASURED on two PRO 6000s | PASS, bit-identical | PASS, bit-identical |

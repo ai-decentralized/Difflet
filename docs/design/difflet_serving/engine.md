@@ -518,7 +518,7 @@ P0 uses serialized model execution:
 ```text
 max_running_requests = 1
 max_queued_requests = 8
-queue_timeout = configurable, default 30s
+queue_timeout = configurable, default request_timeout
 request_timeout = configurable, default 300s
 artifact_store_timeout = configurable, default 60s
 worker_cancel_timeout = configurable, default 10s

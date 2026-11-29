@@ -158,7 +158,7 @@ def test_difflet_serve_operational_controls_have_documented_defaults(monkeypatch
     options = options_from_args(calls[0])
     assert options.max_queued_requests == 8
     assert options.queue_timeout is None
-    assert options.effective_queue_timeout("image") == 30.0
+    assert options.effective_queue_timeout("image") == options.request_timeout
     assert options.effective_queue_timeout("video") == 24 * 60 * 60
     assert options.request_timeout == 300.0
     assert options.artifact_store_timeout == 60.0
@@ -299,6 +299,7 @@ def test_difflet_serve_maps_operational_controls(monkeypatch):
     assert options.replicas == 2
     assert options.max_queued_requests == 0
     assert options.queue_timeout == 12.0
+    assert options.effective_queue_timeout("image") == 12.0
     assert options.request_timeout == 600.0
     assert options.artifact_store_timeout == 45.0
     assert options.worker_cancel_timeout == 15.0
