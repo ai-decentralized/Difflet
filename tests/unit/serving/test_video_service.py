@@ -2025,3 +2025,139 @@ def test_async_job_cap_and_cumulative_storage_reservation_are_enforced(tmp_path,
 
     asyncio.run(_run_job_cap())
     asyncio.run(_run_storage())
+
+
+# --- `serve --dp-degree N` on GPUs: one lane per replica behind the one FIFO ----------------
+
+
+def _replicated_service(tmp_path, replicas, *, request_timeout_s: float = 5.0):
+    from difflet.serving.engines.replicated import ReplicatedServingEngine
+
+    jobs = InMemoryVideoJobRepository()
+    service = VideoGenerationService(
+        engine=ReplicatedServingEngine(replicas),
+        jobs=jobs,
+        artifacts=LocalVideoArtifactStore(tmp_path / "media"),
+        max_queued_requests=1,
+        queue_timeout_s=5.0,
+        request_timeout_s=request_timeout_s,
+        recovery_timeout_s=1.0,
+    )
+    return service, jobs
+
+
+def test_replicas_run_one_job_each_at_once_from_one_fifo(tmp_path, monkeypatch):
+    _patch_media_validation_without_pyav(monkeypatch)
+
+    async def _run() -> None:
+        ids = {"video_a", "video_b", "video_c", "video_d"}
+        replicas = [_FakeVideoEngine(blocked_ids=ids), _FakeVideoEngine(blocked_ids=ids)]
+        service, jobs = _replicated_service(tmp_path, replicas)
+        assert service.capacity == 3  # two running, one queued
+        await service.start()
+        try:
+            for video_id in ("video_a", "video_b", "video_c"):
+                await service.create_async(_request(video_id))
+            await asyncio.wait_for(replicas[0].started["video_a"].wait(), timeout=3.0)
+            await asyncio.wait_for(replicas[1].started["video_b"].wait(), timeout=3.0)
+            # Both run at once; the third waits for whichever replica ends first.
+            assert [r.calls for r in replicas] == [["video_a"], ["video_b"]]
+            assert jobs.require("video_c").status == "queued"
+
+            replicas[1].release.set()
+            await _wait_for_status(service, "video_c", "completed")
+            assert replicas[1].calls == ["video_b", "video_c"]
+            assert jobs.require("video_a").status == "in_progress"
+
+            # Shutdown cancels the job on each replica and waits for each replica's fence.
+            replicas[1].release.clear()
+            await service.create_async(_request("video_d"))
+            await asyncio.wait_for(replicas[1].started["video_d"].wait(), timeout=3.0)
+            await service.shutdown()
+            assert [r.cancelled for r in replicas] == [{"video_a"}, {"video_d"}]
+            assert [r.recovery_waits for r in replicas] == [1, 1]
+        finally:
+            for replica in replicas:
+                replica.release.set()
+            await service.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_one_replica_s_timeout_and_delete_leave_the_other_replica_running(tmp_path, monkeypatch):
+    _patch_media_validation_without_pyav(monkeypatch)
+
+    async def _run() -> None:
+        ids = {"video_short", "video_long"}
+        replicas = [_FakeVideoEngine(blocked_ids=ids), _FakeVideoEngine(blocked_ids=ids)]
+        service, jobs = _replicated_service(tmp_path, replicas)
+        await service.start()
+        try:
+            await service.create_async(_request("video_short"), deadline=time.monotonic() + 0.3)
+            await service.create_async(_request("video_long"))
+            await asyncio.wait_for(replicas[1].started["video_long"].wait(), timeout=3.0)
+            await service.create_async(_request("video_queued"))
+            assert (await service.delete_job("video_queued")).status == "queued"
+            with pytest.raises(DiffletServingError) as running:
+                await service.delete_job("video_long")
+            assert running.value.code == "video_in_progress"
+
+            failed = await _wait_for_status(service, "video_short", "failed")
+            assert failed.error.code == "request_timeout"
+            # The timeout cancelled and fenced its own replica only.
+            assert [r.cancelled for r in replicas] == [{"video_short"}, set()]
+            assert [r.recovery_waits for r in replicas] == [1, 0]
+            assert jobs.require("video_long").status == "in_progress"
+
+            # The fenced replica takes the next job while the other is still busy.
+            await service.create_async(_request("video_next"))
+            await _wait_for_status(service, "video_next", "completed")
+            assert replicas[0].calls == ["video_short", "video_next"]
+            replicas[1].release.set()
+            await _wait_for_status(service, "video_long", "completed")
+        finally:
+            for replica in replicas:
+                replica.release.set()
+            await service.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_a_failing_replica_fails_its_job_and_a_dead_one_takes_none(tmp_path, monkeypatch):
+    _patch_media_validation_without_pyav(monkeypatch)
+
+    async def _run() -> None:
+        replicas = [
+            _FakeVideoEngine(failing_prompts={"boom"}),
+            _FakeVideoEngine(blocked_ids={"video_ok"}),
+        ]
+        service, jobs = _replicated_service(tmp_path, replicas)
+        await service.start()
+        try:
+            await service.create_async(_request("video_fail", prompt="boom"))
+            await service.create_async(_request("video_ok"))
+            failed = await _wait_for_status(service, "video_fail", "failed")
+            assert failed.error.code == "internal_error"
+            assert [r.recovery_waits for r in replicas] == [1, 0]
+            assert jobs.require("video_ok").status == "in_progress"
+
+            # A replica that is down is skipped while another is ready, even a busy one.
+            replicas[0].ready = False
+            await service.create_async(_request("video_after"))
+            await asyncio.sleep(0.05)
+            assert jobs.require("video_after").status == "queued"
+            replicas[1].release.set()
+            await _wait_for_status(service, "video_after", "completed")
+            assert replicas[0].calls == ["video_fail"]
+            assert replicas[1].calls == ["video_ok", "video_after"]
+
+            # With no ready replica the job still reaches one, which answers it itself.
+            replicas[1].ready = False
+            await service.create_async(_request("video_last"))
+            await _wait_for_status(service, "video_last", "completed")
+        finally:
+            for replica in replicas:
+                replica.release.set()
+            await service.shutdown()
+
+    asyncio.run(_run())

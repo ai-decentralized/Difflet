@@ -688,13 +688,16 @@ def test_main_apply_backend_flags_exports_attention(monkeypatch, attention, ambi
 
 @pytest.mark.parametrize("backend, model_id, message", [
     ("trainium", "black-forest-labs/FLUX.1-dev", "neuron backend only"),
-    ("neuron", "MiniMaxAI/MiniMax-H3", "no const-max table"),
+    ("neuron", "Qwen/Qwen-Image", "no const-max table"),
 ])
 def test_main_apply_backend_flags_refuses_const_max(monkeypatch, capsys, backend, model_id,
                                                     message):
-    from difflet.cli.main import _apply_backend_flags
+    cli_main = importlib.import_module("difflet.cli.main")  # difflet.cli.main is also a function
+    _apply_backend_flags = cli_main._apply_backend_flags
 
     _isolate_env(monkeypatch, "DIFFLET_BACKEND", "DIFFLET_EXEC_MODE", "DIFFLET_EXP_ATTN_CONSTMAX")
+    # Every served model has a table now: drop Qwen-Image's so the refusal has a model to refuse.
+    monkeypatch.setattr(cli_main, "CONSTMAX_MODELS", cli_main.CONSTMAX_MODELS - {"Qwen/Qwen-Image"})
 
     with pytest.raises(SystemExit) as exc:
         _apply_backend_flags(SimpleNamespace(backend=backend, exec_mode=None,
