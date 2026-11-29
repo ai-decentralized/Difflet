@@ -82,8 +82,10 @@ EXAMPLE_PROMPTS = {
              "black legs and a bushy white-tipped tail. It moves from left to right with slow, "
              "careful steps, its paws sinking into the powdery snow and leaving a trail of prints, "
              "head low and ears alert. Tall snow-covered pine trees stand in the soft-focus "
-             "background while light snowflakes drift down. Overcast morning light, cool blue "
-             "tones against the warm orange fur. The camera tracks the fox smoothly at eye level "
+             # "cool blue tones" here turned LTX-2's whole frame blue and oversaturated
+             # (2026-11-29, seed 42: blue minus red 90 -> 20, saturation 0.64 -> 0.38)
+             "background while light snowflakes drift down. Soft natural morning daylight, white "
+             "snow and true-to-life colors. The camera tracks the fox smoothly at eye level "
              "with a shallow depth of field."),
             ("Waves on a rocky coast",
              "A cinematic slow-motion shot of powerful ocean waves crashing against dark, jagged "
