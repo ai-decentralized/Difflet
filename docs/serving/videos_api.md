@@ -19,8 +19,10 @@ tradeoffs, and Trn2 acceptance evidence live separately under
   [MiniMax-H3](#minimax-h3-native-neuron-backend)): its MP4s carry a generated
   stereo audio track, and a server started for keyframes takes `first_frame` /
   `last_frame` image uploads (first/last-frame conditioning).
-- Synchronous and asynchronous generation share one bounded FIFO and one
-  resident worker. The MVP runs one generation at a time.
+- Synchronous and asynchronous generation share one bounded FIFO. Each resident
+  worker runs one generation at a time; on CUDA, `--dp-degree N` starts N
+  workers, one GPU each, so N generations run at once and the FIFO admits N
+  plus `--max-queued-requests` jobs.
 - Async job metadata is in memory. Restarting the server removes all job IDs and
   starts with an empty list.
 - Wan 2.1 and HunyuanVideo 1.0 default to their accepted fixed-profile Neuron
