@@ -6,7 +6,12 @@ own (a video can wait hours in its backend's queue); a client that goes away whi
 still working closes the upstream request, so the backend cancels it.
 
 Generation submissions pass the fleet's limits first (``submit``): per client IP and per client
-per hour, one request at a time per client, and no model whose estimated wait is too long.
+per hour, ``limits.client_active`` requests at a time per client, and no model whose estimated wait
+is too long.
+
+An image job (``POST /v1/images/jobs``) is a chat completion the gateway holds itself: the client
+gets a job id at once and polls it, so a page behind a proxy that ends a request after ~100 s
+(Cloudflare) can wait as long as its image backend's queue does.
 """
 
 from __future__ import annotations
@@ -16,6 +21,8 @@ import ipaddress
 import json
 import math
 import re
+import time
+import uuid
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -53,6 +60,8 @@ _HOUR_S = 3600.0
 _JOB_MEMORY_S = 24 * 3600.0
 #: How long the answers every open page polls (/queue, the backend statuses) are shared.
 _POLL_CACHE_S = 2.0
+#: How long a finished image job (its result, ~1-2 MB) stays for its client to fetch.
+_IMAGE_JOB_KEEP_S = 15 * 60.0
 
 
 def _shared(seconds: float, fetch: Callable[[], Awaitable]) -> Callable[[], Awaitable]:
@@ -76,6 +85,30 @@ class RateLimited(DiffletServingError):
     """A 429 the gateway answers itself, with ``Retry-After: retry_after`` (seconds)."""
 
     retry_after: float = 60.0
+
+
+@dataclass
+class _ImageJob:
+    """A chat completion the gateway sends its backend itself, for ``key`` to poll."""
+
+    id: str
+    key: str  # the client that created it: only it may read or cancel the job
+    model: str
+    created_at: int  # unix seconds
+    status: str = "pending"  # queued or running on its backend: the gateway cannot tell which
+    result: dict | None = None  # the backend's chat completion, once completed
+    error: dict | None = None  # the backend's (or the gateway's) error object, once failed
+    finished: float | None = None  # monotonic
+    task: asyncio.Task | None = None
+
+    def view(self) -> dict:
+        out = {"id": self.id, "object": "image.job", "model": self.model,
+               "status": self.status, "created_at": self.created_at}
+        if self.result is not None:
+            out["result"] = self.result
+        if self.error is not None:
+            out["error"] = self.error
+        return out
 
 
 def client_ip(request: Request) -> str:
@@ -135,6 +168,8 @@ def create_gateway_app(
     client_held: dict[str, list[str]] = {}
     #: Async video jobs each client created: job id -> (model id, when).
     client_jobs: dict[str, dict[str, tuple[str, float]]] = {}
+    #: Image jobs by id, kept until _IMAGE_JOB_KEEP_S after they finish.
+    image_jobs: dict[str, _ImageJob] = {}
     app = FastAPI(title="Difflet gateway", lifespan=lifespan)
     if api_key:
         app.add_middleware(ApiKeyAuthenticationMiddleware, api_key=api_key)
@@ -195,6 +230,100 @@ def create_gateway_app(
         entry = route(payload.get("model") if isinstance(payload, dict) else None, "image")
         return await submit(request, entry, "/v1/chat/completions", body, hold=True)
 
+    @app.post("/v1/images/jobs")
+    async def create_image_job(request: Request):
+        """A chat completion (the same body) as a job: admitted as one, answered at once with the
+        job; the gateway holds the backend request until it ends."""
+        body = await _read_body(request)
+        try:
+            payload = json.loads(body)
+        except ValueError:
+            payload = None
+        entry = route(payload.get("model") if isinstance(payload, dict) else None, "image")
+        return await submit(request, entry, "/v1/chat/completions", body, hold=True, job=True)
+
+    def own_image_job(request: Request, job_id: str) -> _ImageJob:
+        """``job_id`` if the asking client created it; any other id answers as an unknown one."""
+        now = monotonic()
+        for jid, j in list(image_jobs.items()):
+            if j.finished is not None and now - j.finished > _IMAGE_JOB_KEEP_S:
+                del image_jobs[jid]
+        job = image_jobs.get(job_id)
+        if job is None or job.key != client_key(request):
+            raise DiffletServingError(404, "image_job_not_found", "Image job was not found")
+        return job
+
+    @app.get("/v1/images/jobs/{job_id}")
+    async def image_job(request: Request, job_id: str):
+        return own_image_job(request, job_id).view()
+
+    @app.delete("/v1/images/jobs/{job_id}")
+    async def delete_image_job(request: Request, job_id: str):
+        """Cancel a pending image job (its backend drops it if still queued; a running one ends
+        unseen), or forget a finished one. Its slot frees at once."""
+        job = own_image_job(request, job_id)
+        if (task := job.task) is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        image_jobs.pop(job.id, None)
+        return {"id": job.id, "object": "image.job.deleted", "deleted": True}
+
+    def start_image_job(request: Request, entry: FleetEntry, path: str, body: bytes, ip: str,
+                        key: str) -> JSONResponse:
+        """Create the job and send its request in the background; the job holds the client's
+        slot (``client_held``) and the model's ``inflight`` count until it ends."""
+        job = _ImageJob(id=f"image_job_{uuid.uuid4().hex}", key=key, model=entry.model_id,
+                        created_at=int(time.time()))
+        headers = [(k, v) for k, v in request.headers.raw if k.lower() not in _DROP_REQUEST]
+        image_jobs[job.id] = job
+        inflight[entry.model_id] += 1
+        job.task = asyncio.create_task(run_image_job(job, entry, path, headers, body, ip))
+        return JSONResponse(job.view())
+
+    async def run_image_job(job: _ImageJob, entry: FleetEntry, path: str, headers, body: bytes,
+                            ip: str) -> None:
+        try:
+            try:
+                resp = await http.post(entry.base_url + path, headers=headers, content=body)
+            except httpx.TransportError:
+                job.status, job.error = "failed", {
+                    "message": f"{entry.model_id} is not answering", "type": "server_error",
+                    "code": "model_unavailable"}
+                return
+            try:
+                answer = resp.json()
+            except ValueError:
+                answer = None
+            if resp.status_code == 200 and isinstance(answer, dict):
+                now = monotonic()
+                ip_accepted.setdefault(ip, deque()).append(now)
+                client_accepted.setdefault(job.key, deque()).append(now)
+                job.status, job.result = "completed", answer
+            else:
+                error = answer.get("error") if isinstance(answer, dict) else None
+                job.status = "failed"
+                job.error = error if isinstance(error, dict) else {
+                    "message": f"the backend answered HTTP {resp.status_code}",
+                    "type": "server_error", "code": "backend_error"}
+                job.error.setdefault("status", resp.status_code)
+        except asyncio.CancelledError:
+            job.status = "cancelled"
+            raise
+        finally:
+            job.finished, job.task = monotonic(), None
+            inflight[entry.model_id] -= 1
+            release(job.key, entry.model_id)
+
+    def release(key: str, model_id: str) -> None:
+        held = client_held.get(key)
+        if held is not None:
+            held.remove(model_id)
+            if not held:
+                del client_held[key]
+
     @app.post("/v1/videos")
     @app.post("/v1/videos/sync")
     async def create_video(request: Request):
@@ -209,11 +338,12 @@ def create_gateway_app(
                             hold=request.url.path.endswith("/sync"))
 
     async def submit(request: Request, entry: FleetEntry, path: str, body: bytes, *,
-                     hold: bool) -> StreamingResponse:
+                     hold: bool, job: bool = False) -> StreamingResponse | JSONResponse:
         """Forward a generation once the limits let it through, in this order: the client IP's
         and the client's submissions in the last hour, the client's requests running or waiting,
         the model's estimated wait. ``hold``: the backend answers when the generation ends, so the
-        request counts in ``inflight`` until then; otherwise it answers with an async job."""
+        request counts in ``inflight`` until then; otherwise it answers with an async job.
+        ``job``: an image job, which holds the request in the background (``start_image_job``)."""
         ip, key = client_ip(request), client_key(request)
         check_rate(ip_accepted, ip, config.limits.ip_per_hour, "ip_rate_limited",
                    "This network has")
@@ -223,15 +353,21 @@ def create_gateway_app(
         ahead = list(mine)
         mine.append(entry.model_id)  # before any await, so a parallel submission sees this one
         raw = None
+        handed_over = False  # to an image job, which releases the slot when it ends
         try:
             ahead += await running_jobs(key)
             if len(ahead) >= config.limits.client_active:
+                n = len(ahead)
                 raise RateLimited(
                     429, "client_busy",
-                    "You already have a request running or waiting; it must finish first",
+                    f"You already have {n} {'request' if n == 1 else 'requests'} running or "
+                    f"waiting, the most allowed at once; one must finish first",
                     retry_after=max((s for m in ahead if (s := each(config.entry(m))) is not None),
                                     default=60.0))
             await check_wait(entry)
+            if job:
+                handed_over = True
+                return start_image_job(request, entry, path, body, ip, key)
             if hold:
                 inflight[entry.model_id] += 1
             try:
@@ -248,9 +384,8 @@ def create_gateway_app(
                     if (job_id := _job_id(raw)) is not None:
                         client_jobs.setdefault(key, {})[job_id] = (entry.model_id, now)
         finally:
-            mine.remove(entry.model_id)
-            if not mine:
-                del client_held[key]
+            if not handed_over:
+                release(key, entry.model_id)
         return _relay(resp, raw)
 
     def check_rate(windows: dict[str, deque[float]], key: str, limit: int, code: str,

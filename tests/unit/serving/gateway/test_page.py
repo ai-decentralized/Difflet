@@ -134,8 +134,11 @@ def test_page_runs_several_requests_with_cancel_and_keeps_its_results():
     assert "const activeLimit = () => (LIMITS && LIMITS.client_active) || 1;" in page
     assert "$('run').disabled = full ||" in page and 'id="slots"' in page
     assert "track(m, { prompt: prompt, seed: seed, steps: steps, guidance: guidance }, null, null);" in page
-    assert "controller.abort()" in page  # an image request: aborted in the browser
-    assert "method: 'DELETE', headers: { 'X-Difflet-Client': CLIENT }" in page  # a video job
+    # an image is a job too, so a long queue outlasts the proxy's ~100 s request limit
+    assert "API + '/v1/images/jobs'" in page and "/v1/chat/completions'" not in page
+    assert "(image ? submitImage : submitVideo)(m, params)" in page
+    assert "fetch(path, { method: 'DELETE', headers: mine })" in page  # cancel: either kind
+    assert "kind: p.kind || 'video'" in page  # a pending job from before images were jobs
     # finished results kept in this browser; running video jobs resumed after a reload
     assert "indexedDB.open('difflet', 1)" in page and "const HISTORY_MAX = 60;" in page
     assert "const PENDING_KEY = 'difflet-pending-videos';" in page and "resumePending();" in page

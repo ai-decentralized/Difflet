@@ -6,8 +6,9 @@
 # through the gateway on 2026-11-22, from two step counts each (Wan: 10 and 30 steps). When
 # several models run at once they share the host CPUs, and requests ran up to ~40% slower.
 #
-# --queue-timeout 30 on the image models: a queued image gets 429 after 30 s instead of waiting
-# up to its request timeout, past the 100 s at which Cloudflare ends a proxied request.
+# --request-timeout 3600 on the image models: the page sends images as gateway jobs
+# (POST /v1/images/jobs), so a queued image waits in its backend's queue, bounded by its request
+# timeout (#210), not by a proxy's ~100 s; 100 queued at ~10 s each fit well inside it.
 gateway:
   host: 127.0.0.1   # behind Caddy on this host, page same-origin; docs/serving/gateway-setup.md
   port: 8000
@@ -22,8 +23,8 @@ models:
     port: 8100
     cache_dir: /mnt/nvme/difflet-fleet/cache/flux
     env: {HF_HUB_CACHE: /mnt/nvme/difflet-quant-bench-hub}
-    serve_args: [--tp-degree, "4", --height, "1024", --width, "1024", --worker-restart-timeout, "7200",
-                 --queue-timeout, "30"]
+    serve_args: [--tp-degree, "4", --height, "1024", --width, "1024", --max-queued-requests, "100", --worker-restart-timeout, "7200",
+                 --request-timeout, "3600"]
     estimate: {base_s: 0.7, per_step_s: 0.278}   # 10 steps 3.5 s, 28 steps 8.5 s
   - model_id: Qwen/Qwen-Image
     slug: qwen
@@ -31,8 +32,8 @@ models:
     port: 8101
     cache_dir: /mnt/nvme/difflet-fleet/cache/qwen
     env: {HF_HUB_CACHE: /mnt/nvme/difflet-quant-bench-hub}
-    serve_args: [--tp-degree, "4", --height, "1024", --width, "1024", --worker-restart-timeout, "7200",
-                 --queue-timeout, "30"]
+    serve_args: [--tp-degree, "4", --height, "1024", --width, "1024", --max-queued-requests, "100", --worker-restart-timeout, "7200",
+                 --request-timeout, "3600"]
     estimate: {base_s: 1.2, per_step_s: 0.343}   # 10 steps 4.6 s, 50 steps 18.3 s
   # The page lists each kind's models in this order: HunyuanVideo first, Wan (the slowest) last.
   - model_id: hunyuanvideo-community/HunyuanVideo
