@@ -1154,6 +1154,7 @@ def joint_ulysses_attention(q_img, q_txt, image_k, image_v, text_k, text_v, *, s
 __all__ = [
     "attention",
     "cross_attention",
+    "gather_kv_attention",
     "ring_attention",
     "joint_ring_attention",
     "ulysses_attention",
