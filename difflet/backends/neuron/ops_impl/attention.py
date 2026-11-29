@@ -87,6 +87,11 @@ _JOINT_RING_TEXT_SPLIT = os.environ.get(JOINT_RING_TEXT_SPLIT_ENV, "1").strip() 
 #: bounds (bound_min 0, bound_max equal along queries: Qwen-Image, HunyuanVideo, HV1.5) go to
 #: Difflet's bounded fork of it (``attention_const_max_kernel.py``). Read once at import.
 _CONSTMAX = os.environ.get("DIFFLET_EXP_ATTN_CONSTMAX") == "1"
+#: ``DIFFLET_NEURON_GATHER_KV_KERNEL=0`` keeps gather_kv CP on the graph path (all-gather, then the
+#: const-max attention op) where the gather-KV kernel would apply: const-max layers (above), bf16,
+#: d = 128, compiled, CP > 1. The kernel issues the all-gather itself, then attends.
+GATHER_KV_KERNEL_ENV = "DIFFLET_NEURON_GATHER_KV_KERNEL"
+_GATHER_KV_KERNEL = os.environ.get(GATHER_KV_KERNEL_ENV, "1").strip() != "0"
 
 #: ``DIFFLET_ATTN_QUANT=mxfp8`` (``--attention mx_attention``) sends the self/joint attention
 #: calls (non-causal, unmasked or key-bounded, bf16, head dim 128, ``mx=True``) to
@@ -693,11 +698,16 @@ def prepare_ring_kernel(spec) -> None:
     registration, so it happens at mesh initialization, before any compilation, and
     ``ring_attention`` only reads the result. ``None`` without CP, when switched off, or when
     the kernel is unavailable."""
-    global _RING_KERNEL_OP, _RING_CONSTMAX_OP, _JOINT_RING_OP
-    if not _RING_KERNEL or spec.axis_size("cp") == 1:
-        _RING_KERNEL_OP = _RING_CONSTMAX_OP = _JOINT_RING_OP = None
+    global _RING_KERNEL_OP, _RING_CONSTMAX_OP, _JOINT_RING_OP, _GATHER_KV_OP, _GATHER_KV_CP
+    _RING_KERNEL_OP = _RING_CONSTMAX_OP = _JOINT_RING_OP = _GATHER_KV_OP = None
+    _GATHER_KV_CP = 1
+    if spec.axis_size("cp") == 1:
         return
     rings = tuple(tuple(g) for g in spec.axis_groups("cp"))
+    if _GATHER_KV_KERNEL and _CONSTMAX:  # the gather-KV kernel, independent of the ring switches
+        _GATHER_KV_OP, _GATHER_KV_CP = _gather_kv_op(rings), len(rings[0])
+    if not _RING_KERNEL:
+        return
     _RING_KERNEL_OP = _ring_kernel_op(rings)
     _RING_CONSTMAX_OP = _ring_const_max_op(rings) if _RING_CONSTMAX else None
     _JOINT_RING_OP = _joint_ring_op(rings) if _JOINT_RING_KERNEL else None
@@ -735,6 +745,66 @@ def _ring_kernel_op(rings: tuple):
                                                 tp_q=True, tp_k=True)
     _RING_KERNEL_OPS[rings] = op
     return op
+
+
+_GATHER_KV_OPS: dict = {}
+#: The gather-KV const-max kernel op for the mesh's CP groups and their size, set by
+#: ``prepare_ring_kernel``.
+_GATHER_KV_OP = None
+_GATHER_KV_CP = 1
+
+
+def _gather_kv_op(rings: tuple):
+    """``(q, k, v, scale, softmax_max) -> out`` on ``[N, S/cp, 128]`` per head: the gather-KV
+    const-max kernel (``gather_const_max_kernel.py``), which all-gathers K and V over its CP group
+    and attends to every block with one per-layer shift. One op per CP group set, as
+    ``_ring_kernel_op``; ``None`` when the kernel or ``nki_op`` is unavailable."""
+    if rings in _GATHER_KV_OPS:
+        return _GATHER_KV_OPS[rings]
+    import hashlib
+
+    name = "gather_kv_const_max_" + hashlib.sha1(repr(rings).encode()).hexdigest()[:12]
+    try:
+        op = getattr(torch.ops.difflet_neuron, name)  # already registered (module reload)
+    except (AttributeError, RuntimeError):
+        try:
+            from difflet.backends.neuron.ops_impl.gather_const_max_kernel import (
+                gather_attention_const_max,
+            )
+            from torch_neuronx.neuron_dynamo_backend.decompositions import get_logical_neuron_cores
+            from torch_neuronx.nki_hop import nki_op
+        except ImportError:
+            _GATHER_KV_OPS[rings] = None
+            return None
+        num_workers = len(rings[0])
+
+        @nki_op(f"difflet_neuron::{name}", mutates_args={})
+        def op(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float,
+               softmax_max: torch.Tensor) -> torch.Tensor:
+            lnc = int(get_logical_neuron_cores())
+            return gather_attention_const_max[lnc](q, k, v, softmax_max, softmax_scale=scale,
+                                                   replica_groups=rings, num_workers=num_workers)
+    _GATHER_KV_OPS[rings] = op
+    return op
+
+
+def gather_kv_attention(q, k, v, *, scale: float, constmax_sigma=None):
+    """gather_kv CP self-attention through the gather-KV kernel, or ``None`` where it does not
+    apply (the caller then all-gathers K/V and calls ``attention``).
+
+    ``q, k, v``: ``[B, H, S/cp, d]``, this rank's sequence block; returns ``[B, H, S/cp, d]``. It
+    applies exactly where the graph path would run const-max attention, compiled and with CP > 1:
+    ``DIFFLET_EXP_ATTN_CONSTMAX=1``, the layer's ``constmax_sigma``, bf16, d = 128. The shift is
+    the graph path's, 0.88 sigma sqrt(2 ln Sk), at the gathered key length Sk = cp · S/cp.
+    """
+    if (_GATHER_KV_OP is None or constmax_sigma is None or not torch.compiler.is_compiling()
+            or q.dim() != 4 or not (q.shape == k.shape == v.shape)
+            or not _const_max_shape_ok(q, k, v, None)):
+        return None
+    b, h, s, d = q.shape
+    softmax_max = constmax_sigma.float() * (0.88 * math.sqrt(2 * math.log(_GATHER_KV_CP * s)))
+    q3, k3, v3 = (t.reshape(b * h, s, d).contiguous() for t in (q, k, v))
+    return _GATHER_KV_OP(q3, k3, v3, float(scale), softmax_max.contiguous()).reshape(b, h, s, d)
 
 
 def _ring_const_max_op(rings: tuple):
