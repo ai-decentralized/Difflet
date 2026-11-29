@@ -57,6 +57,7 @@ from difflet.ops import (
     attention,
     gather_from_sequence_parallel_region,
     gather_from_tensor_model_parallel_region_with_dim,
+    gather_kv_attention,
     get_cfg_group,
     get_cfg_rank_spmd,
     get_cp_group,
@@ -709,15 +710,20 @@ class WanAttention(nn.Module):
                 out = ulysses_attention(q, k, v, scale=1.0 / math.sqrt(self.head_dim),
                                         causal=False)
             else:
-                if cp_self_attn:
-                    # K and V all-gathered separately: stacking them for one collective
-                    # copies both, before and after it.
-                    k, v = (gather_from_tensor_model_parallel_region_with_dim(
-                        t, gather_dim=2, process_group=self.cp_group) for t in (k, v)
-                    )  # [B, heads, S, head_dim]
-                out = _attn_kernel(q, k, v, head_dim=self.head_dim,
-                                   mx=not self.is_cross_attention,
-                                   constmax_sigma=getattr(self, "constmax_sigma", None))
+                out = None
+                if cp_self_attn:  # the gather-KV kernel (all-gather and attention), where it applies
+                    out = gather_kv_attention(q, k, v, scale=1.0 / math.sqrt(self.head_dim),
+                                              constmax_sigma=getattr(self, "constmax_sigma", None))
+                if out is None:
+                    if cp_self_attn:
+                        # K and V all-gathered separately: stacking them for one collective
+                        # copies both, before and after it.
+                        k, v = (gather_from_tensor_model_parallel_region_with_dim(
+                            t, gather_dim=2, process_group=self.cp_group) for t in (k, v)
+                        )  # [B, heads, S, head_dim]
+                    out = _attn_kernel(q, k, v, head_dim=self.head_dim,
+                                       mx=not self.is_cross_attention,
+                                       constmax_sigma=getattr(self, "constmax_sigma", None))
 
         # (B, local_heads, S, dim) → (B, S, local_heads * dim); RowParallelLinear then
         # all-reduces each rank's partial output projection back to the full model dim.

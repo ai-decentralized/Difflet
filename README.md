@@ -121,13 +121,13 @@ see the per-model limits below.
 | Model | CLI generation | Serving | `--torch-compile` | TeaCache (fixed cadence) | DP | CFG-parallel | TP / CP / SP | Multi-shape |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
 | FLUX.1-dev | ✅ image | ✅ image | ✅ | ❌ | ✅ ² | — ¹ | ❌ | ❌ |
-| Qwen-Image | ✅ image | ⚠️ image ³ | ✅ | ✅ | ✅ | — ⁴ | ❌ | ❌ |
-| Wan 2.2 | ✅ video | ✅ video | ✅ | ❌ | ⚠️ ⁵ | ✅ ⁶ | ❌ | ❌ |
-| Wan 2.1 ¹¹ | ✅ video | ✅ video | ✅ | ❌ | ⚠️ ⁵ | ✅ ⁶ | ❌ | ❌ |
-| HunyuanVideo (original) | ⚠️ experimental ⁷ | ⚠️ experimental ⁷ | ⚠️ execution observed ⁷ | ❌ | Not measured | — ¹ | ❌ | ❌ |
-| LTX-2 | ⚠️ video, CPU checks ⁸ | ⚠️ video, CPU checks ⁸ | ⚠️ Python qualified ⁸ | ❌ | Not measured | ❌ | ❌ | ❌ |
-| HunyuanVideo 1.5 | ⚠️ experimental ⁹ | ⚠️ experimental ⁹ | ✅ ⁹ | ❌ | Not measured | ❌ | ❌ | ❌ |
-| MiniMax-H3 | ✅ video + audio ¹⁰ | ✅ video + audio ¹⁰ | ✅ | ❌ | Not measured | — ¹⁰ | ❌ | ❌ |
+| Qwen-Image | ✅ image | ✅ image ³ | ✅ | ✅ | ✅ | — ⁴ | ❌ | ❌ |
+| Wan 2.2 | ✅ video | ✅ video | ✅ | ❌ | ✅ ⁵ | ✅ ⁶ | ❌ | ❌ |
+| Wan 2.1 ¹¹ | ✅ video | ✅ video | ✅ | ❌ | ✅ ⁵ | ✅ ⁶ | ❌ | ❌ |
+| HunyuanVideo (original) | ⚠️ experimental ⁷ | ⚠️ experimental ⁷ | ⚠️ execution observed ⁷ | ❌ | ✅ ⁵ | — ¹ | ❌ | ❌ |
+| LTX-2 | ⚠️ video, CPU checks ⁸ | ⚠️ video, CPU checks ⁸ | ⚠️ Python qualified ⁸ | ❌ | ✅ ⁵ | ❌ | ❌ | ❌ |
+| HunyuanVideo 1.5 | ⚠️ experimental ⁹ | ⚠️ experimental ⁹ | ✅ ⁹ | ❌ | ✅ ⁵ | ❌ | ❌ | ❌ |
+| MiniMax-H3 | ✅ video + audio ¹⁰ | ✅ video + audio ¹⁰ | ✅ | ❌ | ✅ ⁵ | — ¹⁰ | ❌ | ❌ |
 
 An option the GPU backend does not support is refused with a message naming it, not ignored.
 TeaCache (adaptive), TAEF1, and `--host-vae` are refused on GPUs for these models.
@@ -136,11 +136,14 @@ TeaCache (adaptive), TAEF1, and `--host-vae` are refused on GPUs for these model
    is no second CFG branch to split.
 2. Two replicas verified on 2 × A100 (`--dp 2 --requests` and `serve --dp-degree 2`), with
    output byte-identical to one card.
-3. `difflet serve` handles one request at a time. A second concurrent request gets `429`
-   after the 30 s queue timeout. Use `serve --dp-degree N` for concurrency.
+3. `difflet serve` runs one request at a time. Concurrent requests queue in arrival order, up
+   to `--max-queued-requests` (default 8; beyond that `429`), and each is bounded, wait
+   included, by `--request-timeout` (default 300 s). Use `serve --dp-degree N` to run N at once.
 4. Qwen-Image runs one transformer pass per step, so there is no CFG branch to split.
-5. `--dp N --requests` works, with output bit-identical to one GPU. `serve --dp-degree` does
-   not apply, because the video service runs one job at a time.
+5. `--dp N --requests` and `serve --dp-degree N` work, with frames bit-identical to one GPU.
+   `serve --dp-degree N` runs N video jobs at once, one per GPU: with two replicas on two H200
+   141 GB (MiniMax-H3: two B200 180 GB), four concurrent requests finished 1.91–1.99× faster
+   than on one card.
 6. Two GPUs under `torchrun`, `difflet run` only. Output is bit-identical to one GPU.
 7. Experimental single-GPU BF16 support for `hunyuanvideo-community/HunyuanVideo`.
    Eager and compiled Python, CLI and HTTP generation were verified at 320×512×61,
@@ -192,7 +195,7 @@ Measured timings against stock diffusers, and the full pass/limit matrix, are in
 | Qwen-Image | ✅ image | ✅ | ✅ | ✅ | ✅ image | ✅ |
 | Wan 2.2 / 2.1 | ✅ video | ✅ | ✅ | ✅ | ✅ video ¹² | ✅ |
 | HunyuanVideo | ✅ video | ✅ | ✅ | ✅ | ✅ video | ✅ |
-| HunyuanVideo 1.5 | ⚠️ video ¹⁶ | ❌ | ⚠️ ¹⁷ | ✅ | ❌ | ✅ |
+| HunyuanVideo 1.5 | ⚠️ video ¹⁶ | ❌ | ⚠️ ¹⁷ | ✅ | ✅ video ¹⁸ | ✅ |
 | LTX-2 | ✅ video | ❌ | ✅ | ✅ | ✅ video | ✅ |
 | MiniMax-H3 | ✅ video + stereo audio | ❌ | ❌ | ❌ | ❌ | ❌ |
 
@@ -290,12 +293,13 @@ reference for all seven models).
 9. Guidance-distilled model (single forward pass with the guidance scale baked into the timestep embedding) — there is no second CFG branch to split.
 10. `tp2 cp2` with gather-KV hits a `neuronx-cc` internal error (`NCC_INLA001` / `NCC_IBIR243`) on the CP-degree-2 DiT graph; ulysses CP and `tp4 --sp` are the working multi-core paths. See [DEVELOPER.md](DEVELOPER.md).
 11. DP works, but on a 4-core `trn2.3xlarge` each 2-core replica runs out of HBM loading the compiled VAE at the default 320×512×61 shape. Use a smaller shape or a host with more cores per replica.
-12. Wan 2.1 is the qualified serving checkpoint. Wan 2.2 can be started for experiments but its dual-transformer path has not passed resident-serving acceptance.
+12. On the native backend (`DIFFLET_BACKEND=neuron`) Wan 2.2 A14B serves with both experts resident: the low-noise expert takes over below the checkpoint's `boundary_ratio`, with the request's `guidance_scale_2`. At 480×832×81 the two experts do not fit one trn3 device (four cores), even in MXFP8, so serve it on eight cores of two directly linked devices (for example `NEURON_RT_VISIBLE_CORES=40-47`, devices 10 and 11) with `--tp-degree 8 --sp`; MXFP8 is limited to `--tp-degree` 4 or less there (the FFN's K, 13824, must split into multiples of 128). On the other backends Wan 2.1 is the qualified serving checkpoint.
 13. MiniMax-H3 supports the Trainium four-stage CLI at TP4 and CP1: text and DiT use four cores, and each VAE uses one core. The verified end-to-end shape is **256×448×124**; pass `--height 256 --width 448 --num-frames 124`. The registry default **768×1344×124** is not qualified on `trn2.3xlarge`: the standard DiT graph exceeds device memory, and compilation with precomputed AdaLN exceeded host memory. The 640×1152×124 DiT compiled successfully but has not been verified end to end. Python API generation, resident serving, DP, JSONL batching, multi-shape compilation, and TeaCache are not supported for H3. See the [verification](docs/design/minimax_h3/01_e2e_reverification_2026-09-30.md) and [bring-up handoff](docs/design/minimax_h3/00_trainium_bringup_handoff.md).
 14. Native backend (`--backend neuron`) only. The model always carries a padded-text attention mask, which the joint const-max ring kernel applies at run time; the Trainium (AoT) backend's ring kernel has no text-mask path, so it refuses `--cp-mode ring` (for HunyuanVideo 1.5 before any stage launches). Layers whose const-max calibration exceeds its gap limit run the running-max ring instead of the const-max kernel.
 15. `--tp-degree 4 --sp` needs the image token count divisible by 4. It works at 320×512×61; at the default 480×848×121 it is refused before compile, so use the default `--tp-degree 2 --cfg-parallel` there.
 16. The DiT runs on the NeuronCores; the VAE decodes on the host by default (diffusers' tiled decoder in fp32), because the compiled decoder does not build on neuronx-cc 2.26 (`--device-vae` opts into it). The host decode takes about 7 minutes at 320×512×61 and about 45 minutes at 480×848×121. Verified on device: TP2, TP2 × CFG2, TP4, TP4 + SP, TP2 × CP2 (ulysses and gather_kv), DP, JSONL batches and the default shape; see [docs/verification/hv15-aot-evidence.md](docs/verification/hv15-aot-evidence.md).
 17. Available but not recommended for HunyuanVideo 1.5: the calibration signal is weak and the output is visibly degraded, and the probe loads a second copy of the DiT weights, so it does not fit at the default shape. Use `--teacache-cadence 2` (20 of 50 steps skipped, about 40% less denoise time).
+18. Native backend (`DIFFLET_BACKEND=neuron`) only. `difflet serve` runs the CLI's encode, transformer and vae stages in one resident process per rank: the Qwen2.5-VL/ByT5 encoders on rank 0's host, the DiT on every rank, the VAE's tiles decoded across all the ranks (bit-identical to one core; on a cold cache rank 0 first builds the decoder's kernels on its own core). Default `--tp-degree 2 --cfg-parallel` at 480×848×121 on one trn3 device; `--attention const-max` and `--teacache-cadence 2` are served, `--quant mxfp8` is not (no default MXFP8 target table).
 
 Context parallelism (`--cp-degree > 1`) and CFG-parallel both consume the data-parallel lanes, so they are mutually exclusive, except for HunyuanVideo-1.5 on the native `--backend neuron` path, which runs `--tp-degree 2 --cfg-parallel --cp-degree 2` on 8 cores; each is mutually exclusive with `--sp`. `world_size = dp × (2 if cfg-parallel else 1) × cp_degree × tp_degree`; `--sp` leaves it unchanged. `difflet plan --model-id <id>` lists the combinations your host can run.
 
@@ -489,7 +493,8 @@ serving profile owns all four cores on a `trn2.3xlarge`, so you cannot run two s
 server and a CLI generation, at the same time.
 
 On the PyTorch-native `neuron` backend (`DIFFLET_BACKEND=neuron`, e.g. trn3), FLUX.1-dev,
-Qwen-Image, Wan 2.1, HunyuanVideo and LTX-2 serve through `difflet/backends/neuron/serving.py`:
+Qwen-Image, Wan 2.1 and 2.2, HunyuanVideo 1.0 and 1.5 and LTX-2 serve through
+`difflet/backends/neuron/serving.py`:
 one resident pipeline per rank, the VAE decode in the same process, the primary rank writing the
 PNG or MP4 (LTX-2 without its audio track). Nothing is compiled ahead of time: the first start
 compiles at load into `--cache-dir`, later starts reuse it. Pin one server per device with

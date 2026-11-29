@@ -1,5 +1,6 @@
-"""Native neuron serving for FLUX, Qwen-Image, Wan 2.1, HunyuanVideo and LTX-2: routing, the
-per-model call contract, the runtime plan, and the rank-0-only output. No device."""
+"""Native neuron serving for FLUX, Qwen-Image, Wan 2.1 and 2.2, HunyuanVideo 1.0 and 1.5 and
+LTX-2: routing, the per-model call contract, the runtime plan, and the rank-0-only output.
+No device."""
 
 from __future__ import annotations
 
@@ -23,9 +24,11 @@ from difflet.serving.types import DiffletGenerateRequest, VideoGenerateOptions
 FLUX = "black-forest-labs/FLUX.1-dev"
 QWEN = "Qwen/Qwen-Image"
 WAN21 = "Wan-AI/Wan2.1-T2V-14B-Diffusers"
+WAN22 = "Wan-AI/Wan2.2-T2V-A14B-Diffusers"
 HV = "hunyuanvideo-community/HunyuanVideo"
+HV15 = "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v"
 LTX2 = "Lightricks/LTX-2"
-NATIVE_IDS = (FLUX, QWEN, WAN21, HV, LTX2)
+NATIVE_IDS = (FLUX, QWEN, WAN21, WAN22, HV, HV15, LTX2)
 ADAPTER = "difflet.backends.neuron.serving:NeuronServingStageAdapter"
 
 
@@ -69,9 +72,16 @@ def test_minimax_h3_keeps_its_own_adapter_on_neuron(on_neuron):
     assert resolved.metadata.orchestrator_factory.endswith(":MiniMaxH3ServingStageAdapter")
 
 
-def test_wan22_is_not_served_natively(on_neuron):
-    with pytest.raises(ValueError, match="Wan2.1-T2V-14B"):
-        resolve_serving_model(ServeOptions(model_id="Wan-AI/Wan2.2-T2V-A14B-Diffusers"))
+def test_wan22_is_served_natively_with_both_experts(on_neuron):
+    resolved = resolve_serving_model(ServeOptions(model_id=WAN22, tp_degree=4))
+    spec = native._spec("wan")
+
+    assert resolved.metadata.orchestrator_factory == ADAPTER
+    assert native.native_application_kwargs("wan", spec, WAN22)["enable_transformer_2"] is True
+    assert native.native_application_kwargs("wan", spec, WAN22 + "/")["enable_transformer_2"]
+    assert native.native_application_kwargs("wan", spec, WAN21)["enable_transformer_2"] is False
+    # Wan 2.2's request defaults are the spec's (the WanPipeline defaults for Wan 2.2)
+    assert (spec.default_steps, spec.default_guidance_scale) == (40, 4.0)
 
 
 def test_other_backends_keep_their_adapters(monkeypatch):
@@ -109,6 +119,8 @@ def test_application_kwargs_load_the_decoder_in_process():
     assert kwargs["hunyuan_video"]["enable_vae_decoder"] is True
     assert kwargs["ltx_2"]["enable_decode_components"] is True
     assert kwargs["ltx_2"]["text_encoder_device"] == "neuron"
+    # The CLI's stages in one app; no prompt budget to pass (the spec has none).
+    assert kwargs["hunyuan_video_15"] == {"encoder_threads": 12}
 
 
 def test_request_kwargs_per_model(on_neuron):
@@ -128,10 +140,25 @@ def test_request_kwargs_per_model(on_neuron):
     assert got["num_frames"] == wan.num_frames
     assert got["negative_prompt"] == "blur"
     assert got["output_type"] == "pt"
+    assert "guidance_scale_2" not in got
+
+    wan22 = _profile(WAN22)
+    got = native.native_request_kwargs("wan", _request(WAN22, wan22, guidance_scale_2=3.0), wan22,
+                                       primary=True)
+    assert got["guidance_scale"] == 3.0 and got["guidance_scale_2"] == 3.0
 
     hv = _profile(HV)
     got = native.native_request_kwargs("hunyuan_video", _request(HV, hv), hv, primary=True)
     assert set(got) == {"prompt", "num_inference_steps", "guidance_scale", "output_type"}
+
+    hv15 = _profile(HV15)
+    assert (hv15.height, hv15.width, hv15.num_frames) == (480, 848, 121)
+    got = native.native_request_kwargs("hunyuan_video_15", _request(HV15, hv15, negative_prompt="blur"),
+                                       hv15, primary=False)
+    assert got == {"prompt": "a red fox", "num_inference_steps": 7, "guidance_scale": 3.0,
+                   "output_type": "pt", "negative_prompt": "blur"}
+    got = native.native_request_kwargs("hunyuan_video_15", _request(HV15, hv15), hv15, primary=True)
+    assert "negative_prompt" not in got  # the app encodes "" for the unconditional branch
 
 
 def test_ltx2_decodes_on_the_primary_replica_only(on_neuron):
@@ -242,7 +269,7 @@ def _cfg_profile(model_id: str):
     return resolve_serving_model(options).profile
 
 
-@pytest.mark.parametrize("model_id", [WAN21, LTX2])
+@pytest.mark.parametrize("model_id", [WAN21, HV15, LTX2])
 def test_cfg_parallel_is_served_natively_for_true_cfg_models(on_neuron, model_id):
     profile = _cfg_profile(model_id)
 
@@ -295,13 +322,14 @@ def _validator(profile, monkeypatch):
     return validator
 
 
-def test_ltx2_under_cfg_parallel_refuses_a_request_without_cfg(on_neuron, monkeypatch):
-    profile = _cfg_profile(LTX2)
+@pytest.mark.parametrize("model_id,name", [(LTX2, "LTX-2"), (HV15, "HunyuanVideo 1.5")])
+def test_cfg_parallel_refuses_a_request_without_cfg(on_neuron, monkeypatch, model_id, name):
+    profile = _cfg_profile(model_id)
     validator = _validator(profile, monkeypatch)
 
-    validator.validate(_request(LTX2, profile))  # guidance 3.0
-    no_cfg = dataclasses.replace(_request(LTX2, profile), guidance_scale=1.0)
-    with pytest.raises(DiffletServingError, match="guidance_scale must be > 1"):
+    validator.validate(_request(model_id, profile))  # guidance 3.0
+    no_cfg = dataclasses.replace(_request(model_id, profile), guidance_scale=1.0)
+    with pytest.raises(DiffletServingError, match=f"this {name} server.*guidance_scale must be > 1"):
         validator.validate(no_cfg)
 
 
@@ -405,7 +433,9 @@ def _quant_profile(model_id: str, **options):
                                               **options)).profile
 
 
-@pytest.mark.parametrize("model_id", NATIVE_IDS)
+# HunyuanVideo-1.5 has no default MXFP8 target set (the CLI needs DIFFLET_QUANT_TARGETS), so
+# serving refuses --quant for it: see test_mxfp8_refusals.
+@pytest.mark.parametrize("model_id", [m for m in NATIVE_IDS if m != HV15])
 def test_mxfp8_is_served_for_every_native_model(on_neuron, model_id):
     assert _quant_profile(model_id).quant == "mxfp8"
     assert _profile(model_id).quant is None
@@ -413,6 +443,7 @@ def test_mxfp8_is_served_for_every_native_model(on_neuron, model_id):
 
 @pytest.mark.parametrize("options,match", [
     ({"model_id": "MiniMaxAI/MiniMax-H3"}, "MXFP8 target layers"),
+    ({"model_id": HV15}, "MXFP8 target layers"),
     ({"model_id": FLUX, "teacache_speedup": 1.5}, "mutually exclusive"),
 ])
 def test_mxfp8_refusals(on_neuron, options, match):
@@ -619,3 +650,9 @@ def test_module_does_not_import_torch():
     subprocess.run([sys.executable, "-c", code], check=True,
                    env={"TORCH_DEVICE_BACKEND_AUTOLOAD": "0", "DIFFLET_BACKEND": "cpu",
                         "PATH": "/usr/bin:/bin", "PYTHONPATH": ":".join(sys.path)})
+
+
+def test_validator_takes_guidance_scale_2_for_wan22(on_neuron, monkeypatch):
+    profile = _profile(WAN22)
+
+    _validator(profile, monkeypatch).validate(_request(WAN22, profile, guidance_scale_2=3.0))

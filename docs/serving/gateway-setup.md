@@ -292,8 +292,8 @@ settings make the pieces fit:
   IP the per-IP limit counts.) Never open the ports the backends' ranks listen on: each backend's
   torch.distributed store binds `0.0.0.0` on a random high port, without authentication.
 - **Cloudflare ends a proxied request at 100 s** (`524`). The page stays within it: images take
-  seconds and wait at most 30 s in their queue, and videos are async jobs the page polls. API
-  calls to `/v1/videos/sync` for a video longer than that fail.
+  seconds, the example fleet caps their queue wait at 30 s (`--queue-timeout 30`), and videos are
+  async jobs the page polls. API calls to `/v1/videos/sync` for a video longer than that fail.
 
 With the record **DNS only (grey cloud)** instead, remove the `header_up` line: without Cloudflare
 the header is absent, the gateway would see every client as `127.0.0.1`, and the per-IP limit

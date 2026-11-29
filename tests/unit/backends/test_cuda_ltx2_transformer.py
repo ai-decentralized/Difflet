@@ -419,6 +419,8 @@ def test_cuda_dispatch_with_cpu_tensors_isolated(tmp_path):
         **os.environ,
         "DIFFLET_BACKEND": "cuda",
         "PYTHONPATH": str(Path(__file__).resolve().parents[3]),
+        # Where torch_neuronx is installed, `import torch` autoloads it; check Difflet's imports.
+        "TORCH_DEVICE_BACKEND_AUTOLOAD": "0",
     }
     result = subprocess.run(
         [sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=120

@@ -239,7 +239,8 @@ Every threshold the page and the messages show is the configured value, not a fi
 
 - Each model runs one request at a time; others wait in its backend's queue
   (`--max-queued-requests`, default 8) and get `429` when the queue is full or the queue timeout
-  passes (30 s for images, 24 h for videos). Different models run in parallel.
+  passes (24 h for videos). An image has no queue timeout unless `--queue-timeout` sets one: it
+  waits until its `--request-timeout` (300 s) ends it with `504`. Different models run in parallel.
 - A backend serves only the shapes it was started with; any other gets `profile_mismatch`.
 - One backend per model, and no queue in the gateway.
 - A `difflet serve` process that dies stays down until `up` is run again (`difflet serve` does

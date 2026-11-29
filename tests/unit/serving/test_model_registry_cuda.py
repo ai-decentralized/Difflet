@@ -8,7 +8,6 @@ from difflet.backends.gpu.serving import gpu_serving_metadata
 from difflet.common.registry import flux, qwen_image, wan
 from difflet.models.spec import gpu_model_specs
 from difflet.models.wan.spec import SPEC as wan_spec
-from difflet.serving import model_registry
 from difflet.serving.errors import DiffletServingError
 from difflet.serving.model_registry import resolve_serving_model
 from difflet.serving.options import ServeOptions
@@ -68,19 +67,6 @@ def test_wan21_is_served_on_cuda_through_the_wan_spec(monkeypatch):
         _WAN21,
         _WAN22,
     )
-
-
-def test_video_serving_on_cuda_refuses_replicas_and_image_serving_keeps_them(monkeypatch):
-    # The video reason wins over the GPU count: on a one-GPU host the user learns why Wan
-    # cannot use replicas at all, not that the host is short of GPUs.
-    for gpus in (1, 2):
-        monkeypatch.setattr(model_registry, "_visible_gpu_count", lambda platform, gpus=gpus: gpus)
-        with pytest.raises(DiffletServingError) as exc:
-            _resolve_model(monkeypatch, _WAN22, replicas=2)
-        assert exc.value.code == "feature_not_supported"
-        assert "one video job at a time" in exc.value.message
-    monkeypatch.setattr(model_registry, "_visible_gpu_count", lambda platform: 2)
-    assert _resolve_model(monkeypatch, _FLUX, replicas=2).metadata.model_type == "flux"
 
 
 def test_models_without_a_gpu_spec_name_supported_checkpoints(monkeypatch):

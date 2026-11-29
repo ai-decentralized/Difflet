@@ -208,7 +208,8 @@ def test_application_quantizes_through_the_checkpoint_key(tiny, capsys):
     # were; the modulation tables are parameters in the module's dtype.
     for linear in (block.attn1.to_q, block.attn1.to_k, block.attn1.to_v, block.attn1.to_out[0],
                    block.attn2.to_out[0], app.module.proj_out):
-        assert isinstance(linear, torch.nn.Linear) and not isinstance(linear, _FP8LinearBase)
+        # Not nn.Linear itself: the neuron backend's TP linears are plain modules.
+        assert not isinstance(linear, _FP8LinearBase) and linear.weight is not None
     assert not any(isinstance(m, _FP8LinearBase) for m in app.module.condition_embedder.modules())
     assert block.scale_shift_table.dtype == app.module.scale_shift_table.dtype == torch.float32
     out = app(*tiny_wan_inputs(config=TINY_FP8_WAN))
