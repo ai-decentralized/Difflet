@@ -105,7 +105,8 @@ directory is put first on `PATH` when it is not on it already.
 |---|---|
 | `POST /v1/chat/completions` | Routed by the JSON body's `model` (an image model) |
 | `POST /v1/videos`, `POST /v1/videos/sync` | Routed by the form's `model` (a video model); the form bytes, keyframe files included, are forwarded unchanged |
-| `GET /v1/videos/{id}`, `GET /v1/videos/{id}/content`, `DELETE /v1/videos/{id}` | Asked of each video backend in turn; the first answer that is not `404` is returned |
+| `GET /v1/videos/{id}`, `GET /v1/videos/{id}/content` | Asked of each video backend in turn; the first answer that is not `404` is returned |
+| `DELETE /v1/videos/{id}` | Cancels a video job, only for the client that created it through this gateway (its `X-Difflet-Client` id, else its IP) while the gateway tracks it; any other id answers `404 video_not_found`, as an unknown one. The backend cancels a queued job and refuses a running one (`409 video_in_progress`); a cancelled job stops counting against `limits.client_active` at once. The page's Cancel uses it; operators can delete any job on the backend's own port |
 | `GET /v1/videos?model=...` | That model's job list; `model` is required and removed before forwarding (`limit`, `after` pass through) |
 | `GET /v1/models` | Every configured model with `difflet_kind`, `difflet_devices` (a list), `difflet_shapes` (`HxW` or `HxWxF`) and `difflet_status` |
 | `GET /ready` | `200` when every model is ready, else `503`; the body lists each model's status |

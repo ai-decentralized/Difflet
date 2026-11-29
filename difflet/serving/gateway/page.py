@@ -152,10 +152,20 @@ details.advanced { margin-top: .75rem; } details summary { cursor: pointer; colo
   cursor: pointer; }
 #run:disabled { opacity: .55; cursor: progress; }
 #state { min-height: 1.5rem; margin-top: .6rem; font-size: .9rem; color: var(--muted); }
-#progress { width: 100%; height: .5rem; margin-top: .75rem; accent-color: var(--accent); }
+#slots { min-height: 1.1rem; margin-top: .4rem; font-size: .8rem; color: var(--muted); }
 .estimate { color: var(--fg); font-weight: 600; }
 #state.error { color: var(--down); }
+.results-col { display: grid; gap: .5rem; align-content: start; }
+.results-head { display: flex; justify-content: flex-end; gap: .75rem; min-height: 1.2rem;
+  font-size: .8rem; color: var(--muted); }
 .results { display: grid; gap: 1rem; }
+button.link { padding: 0; border: 0; background: none; color: var(--accent); font: inherit;
+  text-decoration: underline; cursor: pointer; }
+button.link:disabled { color: var(--muted); text-decoration: none; cursor: default; }
+.card.job .meta progress { display: block; width: 100%; height: .4rem; margin: .5rem 0;
+  accent-color: var(--accent); }
+.card.job .note { color: var(--loading); }
+.card.failed .status { color: var(--down); }
 .empty { color: var(--muted); border: 1px dashed var(--line); border-radius: 10px; padding: 3rem 1rem;
   text-align: center; }
 .card { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--panel); }
@@ -191,7 +201,10 @@ let MODELS = UI.models;
 let WAIT = UI.wait;
 let LIMITS = UI.limits;
 let kind = 'image';
-let running = false;
+// This browser's requests in flight, by a local id: each has its card and its cancel().
+const ACTIVE = new Map();
+let jobSeq = 0;
+const activeLimit = () => (LIMITS && LIMITS.client_active) || 1;
 let QUEUE = {};  // model id -> requests running or waiting (GET /queue)
 // This browser's id for the gateway's per-client limits; in memory when storage is blocked.
 const CLIENT = (() => {
@@ -269,7 +282,11 @@ function renderModelInfo() {
   $('guidance-box').hidden = !m || m.guidance === null;
   $('steps').placeholder = m && m.steps ? String(m.steps) : 'default';
   $('guidance').placeholder = m && m.guidance !== null ? String(m.guidance) : '';
-  $('run').disabled = running || !m || m.status !== 'ready' || tooBusy;
+  const full = ACTIVE.size >= activeLimit();
+  $('run').disabled = full || !m || m.status !== 'ready' || tooBusy;
+  $('slots').textContent = ACTIVE.size === 0 ? ''
+    : ACTIVE.size + ' of ' + activeLimit() + ' running or waiting'
+      + (full ? ': wait for one to finish, or cancel one' : '; you can start another');
 }
 
 // Seconds before a new request on m starts, as the gateway estimates it: the requests ahead at
@@ -346,65 +363,276 @@ async function api(url, options) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function runImage(m, prompt, seed, steps, guidance) {
-  const extra = { height: m.shapes[0][0], width: m.shapes[0][1], seed: seed };
-  if (steps !== null) extra.num_inference_steps = steps;
-  if (guidance !== null) extra.guidance_scale = guidance;
+async function runImage(m, params, signal) {
+  const extra = { height: m.shapes[0][0], width: m.shapes[0][1], seed: params.seed };
+  if (params.steps !== null) extra.num_inference_steps = params.steps;
+  if (params.guidance !== null) extra.guidance_scale = params.guidance;
   const body = await api(API + '/v1/chat/completions', {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Difflet-Client': CLIENT },
-    body: JSON.stringify({ model: m.id, messages: [{ role: 'user', content: prompt }], extra_body: extra }),
+    body: JSON.stringify({ model: m.id, messages: [{ role: 'user', content: params.prompt }], extra_body: extra }),
+    signal: signal,
   });
-  return { type: 'image', url: body.choices[0].message.content[0].image_url.url };
+  return body.choices[0].message.content[0].image_url.url;
 }
 
-async function runVideo(m, prompt, seed, steps, guidance, onStatus) {
+async function submitVideo(m, params) {
   const [height, width, frames] = m.shapes[0];
   const form = new FormData();
   form.append('model', m.id);
-  form.append('prompt', prompt);
+  form.append('prompt', params.prompt);
   form.append('size', width + 'x' + height);
   form.append('num_frames', String(frames));
-  form.append('seed', String(seed));
-  if (steps !== null) form.append('num_inference_steps', String(steps));
-  if (guidance !== null) form.append('guidance_scale', String(guidance));
+  form.append('seed', String(params.seed));
+  if (params.steps !== null) form.append('num_inference_steps', String(params.steps));
+  if (params.guidance !== null) form.append('guidance_scale', String(params.guidance));
   const job = await api(API + '/v1/videos', {
     method: 'POST', headers: { 'X-Difflet-Client': CLIENT }, body: form });
-  const path = API + '/v1/videos/' + encodeURIComponent(job.id);
-  for (;;) {
-    await sleep(3000);
-    const state = await api(path);
-    if (state.status === 'completed') break;
-    if (state.status === 'failed' || state.status === 'cancelled') {
-      throw new Error((state.error && state.error.message) || ('video ' + state.status));
-    }
-    onStatus(state.status);
-  }
-  return { type: 'video', url: path + '/content' };
+  return job.id;
 }
 
-function addResult(m, prompt, seed, steps, seconds, media) {
+// ---- History: finished results kept in this browser (IndexedDB), the newest HISTORY_MAX, so a
+// reload keeps them. A private window may refuse storage: the results then last as long as the page.
+const HISTORY_MAX = 60;
+let historyDb = null;
+function openHistory() {
+  return new Promise((resolve) => {
+    let req;
+    try { req = indexedDB.open('difflet', 1); } catch (e) { resolve(null); return; }
+    req.onupgradeneeded = () => req.result.createObjectStore('results', { keyPath: 'id', autoIncrement: true });
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => resolve(null);
+    req.onblocked = () => resolve(null);
+  });
+}
+function store(mode, fn) {
+  return new Promise((resolve, reject) => {
+    if (!historyDb) { resolve(null); return; }
+    const tx = historyDb.transaction('results', mode);
+    const req = fn(tx.objectStore('results'));
+    tx.oncomplete = () => resolve(req ? req.result : null);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+async function saveResult(record) {
+  try {
+    record.id = await store('readwrite', (st) => st.add(record));
+    const keys = (await store('readonly', (st) => st.getAllKeys())) || [];
+    const drop = keys.slice(0, Math.max(0, keys.length - HISTORY_MAX));  // ascending: the oldest
+    if (drop.length) {
+      await store('readwrite', (st) => { for (const k of drop) st.delete(k); return null; });
+      for (const k of drop) {
+        const old = document.querySelector('#results .card[data-id="' + k + '"]');
+        if (old) old.remove();
+      }
+    }
+  } catch (e) { /* storage full or refused: the card stays for this page */ }
+}
+
+// ---- Video jobs in flight, by id, so a reload resumes them (they keep running on the server).
+const PENDING_KEY = 'difflet-pending-videos';
+function pendingVideos() {
+  try { return JSON.parse(localStorage.getItem(PENDING_KEY) || '[]'); } catch (e) { return []; }
+}
+function setPending(list) { try { localStorage.setItem(PENDING_KEY, JSON.stringify(list)); } catch (e) { /* in memory only */ } }
+function addPending(p) { setPending(pendingVideos().filter((x) => x.id !== p.id).concat([p])); }
+function dropPending(id) { setPending(pendingVideos().filter((x) => x.id !== id)); }
+
+function showEmpty() {
+  const results = $('results');
+  const cards = results.querySelectorAll('.card').length;
+  let empty = results.querySelector('.empty');
+  if (cards && empty) empty.remove();
+  if (!cards && !empty) {
+    empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.textContent = 'Results appear here.';
+    results.append(empty);
+  }
+  $('clear-history').hidden = !results.querySelector('.card:not(.job)');
+}
+
+function resultCard(record, fresh) {
   const card = document.createElement('div');
   card.className = 'card';
-  const el = document.createElement(media.type === 'image' ? 'img' : 'video');
-  el.src = media.url;
-  if (media.type === 'video') { el.controls = true; el.autoplay = true; el.loop = true; el.muted = true; el.playsInline = true; }
-  else el.alt = prompt;
+  if (record.id !== undefined) card.dataset.id = record.id;
+  const url = URL.createObjectURL(record.blob);
+  const el = document.createElement(record.type === 'image' ? 'img' : 'video');
+  el.src = url;
+  if (record.type === 'video') {
+    el.controls = true; el.loop = true; el.muted = true; el.playsInline = true; el.autoplay = fresh;
+  } else el.alt = record.prompt;
+  const meta = document.createElement('div');
+  meta.className = 'meta';
+  const head = document.createElement('b');
+  head.textContent = record.label;
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = record.type === 'image' ? 'difflet.png' : 'difflet.mp4';
+  link.textContent = 'download';
+  const remove = document.createElement('button');
+  remove.type = 'button';
+  remove.className = 'link';
+  remove.textContent = 'remove';
+  remove.onclick = async () => {
+    card.remove();
+    URL.revokeObjectURL(url);
+    showEmpty();
+    if (record.id !== undefined) {
+      try { await store('readwrite', (st) => st.delete(record.id)); } catch (e) { /* gone anyway */ }
+    }
+  };
+  meta.append(head, ' · ' + record.seconds.toFixed(1) + ' s · seed ' + record.seed + ' · '
+    + (record.steps === null ? 'default' : record.steps) + ' steps · '
+    + new Date(record.created).toLocaleString() + ' · ', link, ' · ', remove,
+    document.createElement('br'), record.prompt);
+  card.append(el, meta);
+  return card;
+}
+
+async function loadHistory() {
+  let records = [];
+  try { records = (await store('readonly', (st) => st.getAll())) || []; } catch (e) { records = []; }
+  records.sort((a, b) => b.created - a.created);
+  const results = $('results');
+  for (const record of records) results.append(resultCard(record, false));
+  $('history-note').textContent = historyDb ? 'Results are kept in this browser'
+    : 'This browser does not keep results: they last as long as the page';
+  showEmpty();
+}
+
+// ---- One request: its card shows the phase, the time against the estimate and Cancel; the form
+// stays free, so the browser can run up to limits.client_active requests at once.
+function jobCard(m, prompt, expected) {
+  const card = document.createElement('div');
+  card.className = 'card job';
   const meta = document.createElement('div');
   meta.className = 'meta';
   const head = document.createElement('b');
   head.textContent = m.label;
-  const link = document.createElement('a');
-  link.href = media.url;
-  link.download = media.type === 'image' ? 'difflet.png' : 'difflet.mp4';
-  link.textContent = 'download';
-  meta.append(head, ' · ' + seconds.toFixed(1) + ' s · seed ' + seed
-    + ' · ' + (steps === null ? 'default' : steps) + ' steps · ', link,
-    document.createElement('br'), prompt);
-  card.append(el, meta);
-  const results = $('results');
-  const empty = results.querySelector('.empty');
-  if (empty) empty.remove();
-  results.prepend(card);
+  const status = document.createElement('span');
+  status.className = 'status';
+  const cancel = document.createElement('button');
+  cancel.type = 'button';
+  cancel.className = 'link';
+  cancel.textContent = 'cancel';
+  const bar = document.createElement('progress');
+  bar.max = 1;
+  bar.value = 0;
+  bar.hidden = expected === null;
+  const note = document.createElement('div');
+  note.className = 'note';
+  const text = document.createElement('div');
+  text.textContent = prompt;
+  meta.append(head, ' · ', status, ' · ', cancel, bar, note, text);
+  card.append(meta);
+  $('results').prepend(card);
+  showEmpty();
+  return { card: card, status: status, cancel: cancel, bar: bar, note: note };
+}
+
+async function track(m, params, videoId, startedWall) {
+  const local = ++jobSeq;
+  const expected = estimate(m, params.steps);
+  const ui = jobCard(m, params.prompt, expected);
+  const job = { phase: 'waiting', cancelled: false, cancel: null };
+  const started = startedWall || Date.now();
+  ACTIVE.set(local, job);
+  renderModelInfo();
+  const tick = () => {
+    const elapsed = (Date.now() - started) / 1000;
+    if (expected !== null) ui.bar.value = Math.min(elapsed / expected, 0.99);
+    ui.status.textContent = job.phase + ' · ' + duration(elapsed)
+      + (expected === null ? '' : ' of ~' + duration(expected));
+  };
+  tick();
+  const timer = setInterval(tick, 500);
+  ui.cancel.onclick = async () => {
+    ui.cancel.disabled = true;
+    if (job.cancel) await job.cancel(); else job.cancelled = true;
+  };
+  try {
+    let blob = null;
+    let type = 'image';
+    if (m.kind === 'image') {
+      const controller = new AbortController();
+      job.cancel = () => { job.cancelled = true; controller.abort(); };
+      job.phase = 'running';
+      const url = await runImage(m, params, controller.signal);
+      blob = await (await fetch(url)).blob();
+    } else {
+      type = 'video';
+      if (!videoId) {
+        job.phase = 'submitting';
+        videoId = await submitVideo(m, params);
+        addPending({ id: videoId, model: m.id, label: m.label, prompt: params.prompt, seed: params.seed,
+          steps: params.steps, guidance: params.guidance, started: started });
+      }
+      const path = API + '/v1/videos/' + encodeURIComponent(videoId);
+      // The backend cancels a queued job; a running one it finishes (409): that one stays here,
+      // and counts against the limit, until it ends.
+      job.cancel = async () => {
+        const response = await fetch(path, { method: 'DELETE', headers: { 'X-Difflet-Client': CLIENT } });
+        if (response.ok) { job.cancelled = true; return; }
+        let message = 'HTTP ' + response.status;
+        try { message = (await response.json()).error.message; } catch (e) { /* keep the status */ }
+        ui.note.textContent = response.status === 409
+          ? 'Already running on the server: it cannot be stopped now and will finish.' : message;
+      };
+      if (job.cancelled) {  // cancel pressed while it was being submitted: cancel it now
+        job.cancelled = false;  // stays false on a 409: the job runs on, so it stays tracked
+        await job.cancel();
+      }
+      for (;;) {
+        if (job.cancelled) throw new DOMException('cancelled', 'AbortError');
+        const state = await api(path);
+        if (state.status === 'completed') break;
+        if (state.status === 'failed' || state.status === 'cancelled') {
+          throw new Error((state.error && state.error.message) || ('video ' + state.status));
+        }
+        job.phase = state.status === 'queued' ? 'waiting' : 'running';
+        await sleep(3000);
+      }
+      job.phase = 'downloading';
+      const response = await fetch(path + '/content');
+      if (!response.ok) throw new Error('could not fetch the video (HTTP ' + response.status + ')');
+      blob = await response.blob();
+    }
+    // A video another tab of this browser has finished already is shown, not kept twice.
+    const keep = !videoId || pendingVideos().some((x) => x.id === videoId);
+    if (videoId) dropPending(videoId);
+    const record = { type: type, blob: blob, label: m.label, model: m.id, prompt: params.prompt,
+      seed: params.seed, steps: params.steps, guidance: params.guidance,
+      seconds: (Date.now() - started) / 1000, created: Date.now() };
+    const card = resultCard(record, true);
+    ui.card.replaceWith(card);
+    if (keep) saveResult(record).then(() => { if (record.id !== undefined) card.dataset.id = record.id; });
+    refresh();
+  } catch (e) {
+    const cancelled = job.cancelled || (e && e.name === 'AbortError');
+    if (videoId && (cancelled || !(e instanceof TypeError))) dropPending(videoId);
+    ui.card.classList.add('failed');
+    ui.bar.hidden = true;
+    ui.status.textContent = cancelled ? 'cancelled' : 'failed: ' + e.message;
+    ui.cancel.textContent = 'dismiss';
+    ui.cancel.disabled = false;
+    ui.cancel.onclick = () => { ui.card.remove(); showEmpty(); };
+    if (cancelled) setTimeout(() => { ui.card.remove(); showEmpty(); }, 4000);
+  } finally {
+    clearInterval(timer);
+    ACTIVE.delete(local);
+    renderModelInfo();
+  }
+}
+
+function resumePending() {
+  const dayMs = 24 * 3600 * 1000;
+  for (const p of pendingVideos()) {
+    if (Date.now() - p.started > dayMs) { dropPending(p.id); continue; }
+    const m = MODELS.find((x) => x.id === p.model)
+      || { id: p.model, label: p.label, kind: 'video', estimate: null, steps: null };
+    track(m, p, p.id, p.started);
+  }
 }
 
 function readNumber(id) {
@@ -412,11 +640,15 @@ function readNumber(id) {
   return raw === '' ? null : Number(raw);
 }
 
-async function run() {
+function run() {
   const m = current();
   const prompt = $('prompt').value.trim();
   if (!m) return;
   if (!prompt) { setState('Enter a prompt first.', true); return; }
+  if (ACTIVE.size >= activeLimit()) {
+    setState('You already have ' + ACTIVE.size + ' requests running or waiting.', true);
+    return;
+  }
   const seedValue = readNumber('seed');
   const seed = seedValue === null ? DEFAULT_SEED : seedValue;
   // An empty field sends the fleet's default (m.steps, m.guidance: the entry's `defaults`, else
@@ -426,38 +658,8 @@ async function run() {
   const guidanceValue = m.guidance === null ? null : readNumber('guidance');
   const guidance = m.guidance === null ? null
     : (guidanceValue === null ? m.guidance : guidanceValue);
-  running = true;
-  renderModelInfo();
-  const started = performance.now();
-  const expected = estimate(m, steps);
-  const bar = $('progress');
-  bar.hidden = expected === null;
-  bar.value = 0;
-  let phase = 'running';
-  const tick = () => {
-    const elapsed = (performance.now() - started) / 1000;
-    if (expected !== null) bar.value = Math.min(elapsed / expected, 0.99);
-    setState(m.label + ': ' + phase + ' · ' + duration(elapsed)
-      + (expected === null ? '' : ' of ~' + duration(expected)));
-  };
-  tick();
-  const timer = setInterval(tick, 500);
-  try {
-    const media = m.kind === 'image'
-      ? await runImage(m, prompt, seed, steps, guidance)
-      : await runVideo(m, prompt, seed, steps, guidance, (s) => { phase = s.replace('_', ' '); });
-    const seconds = (performance.now() - started) / 1000;
-    addResult(m, prompt, seed, steps, seconds, media);
-    setState('Done in ' + seconds.toFixed(1) + ' s.');
-    refresh();
-  } catch (e) {
-    setState(e.message, true);
-  } finally {
-    clearInterval(timer);
-    bar.hidden = true;
-    running = false;
-    renderModelInfo();
-  }
+  setState('');
+  track(m, { prompt: prompt, seed: seed, steps: steps, guidance: guidance }, null, null);
 }
 
 async function refreshQueue() {
@@ -510,6 +712,17 @@ $('prompt').addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.met
 selectTab(MODELS.length && !MODELS.some((m) => m.kind === 'image') ? 'video' : 'image');
 renderLimits();
 if (STATIC) refresh();
+$('clear-history').onclick = async () => {
+  if (!confirm('Remove every result kept in this browser?')) return;
+  try { await store('readwrite', (st) => { st.clear(); return null; }); } catch (e) { /* the page clears anyway */ }
+  for (const card of [...document.querySelectorAll('#results .card:not(.job)')]) card.remove();
+  showEmpty();
+};
+(async () => {
+  historyDb = await openHistory();
+  await loadHistory();
+  resumePending();
+})();
 setInterval(refresh, 15000);
 refreshQueue();
 setInterval(refreshQueue, 5000);
@@ -574,14 +787,18 @@ def render_page(config: FleetConfig | None, statuses: Mapping[str, str], *,
 <div class="hint">Empty fields use the model's defaults; an empty seed is {DEFAULT_SEED}.</div>
 </details>
 <button id="run" type="button">Run</button>
-<progress id="progress" max="1" value="0" hidden></progress>
+<div id="slots" aria-live="polite"></div>
 <div id="state" aria-live="polite"></div>
 <p class="notice">{escape(QUEUE_LINE)} Estimated times were measured on this server with one
 model busy at a time; the wait counts the requests ahead at their model's default steps. A request
 must use one of its model's shapes: H×W for images, H×W×F (frames) for videos.
 <span id="limits"></span></p>
 </div>
+<div class="results-col">
+<div class="results-head"><span id="history-note"></span><button type="button" class="link"
+id="clear-history" hidden>clear history</button></div>
 <div class="results" id="results"><div class="empty">Results appear here.</div></div>
+</div>
 </div>
 </section>
 <section data-page="performance" id="page-performance" hidden>

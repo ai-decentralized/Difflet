@@ -278,12 +278,46 @@ def test_video_content_streams_from_owner(tmp_path, backends):
     assert backends.ports() == [8103]
 
 
-def test_video_delete_fan_out(tmp_path, backends):
+def test_video_delete_only_by_the_client_that_created_the_job(tmp_path, backends):
+    backends.routes[(8104, "POST", "/v1/videos")] = httpx.Response(200, json={"id": "video_gen_3"})
     backends.routes[(8104, "DELETE", "/v1/videos/video_gen_3")] = httpx.Response(
         200, json={"id": "video_gen_3", "deleted": True})
-    resp = _client(tmp_path, backends).delete("/v1/videos/video_gen_3")
+    backends.routes[(8104, "GET", "/v1/videos")] = httpx.Response(
+        200, json={"data": [{"id": "video_gen_3", "status": "queued"}]})
+    client = _client(tmp_path, backends)
+    form, ctype = _multipart([("model", LTX), ("prompt", "x")])
+    me, you = _as("me-123456", **{"Content-Type": ctype}), _as("you-123456")
+    assert client.post("/v1/videos", content=form, headers=me).status_code == 200
+
+    seen = len(backends.seen)
+    other = client.delete("/v1/videos/video_gen_3", headers=you)
+    assert other.status_code == 404 and _code(other) == "video_not_found"  # as an unknown id
+    assert client.delete("/v1/videos/video_gen_3").status_code == 404  # no client id: the IP's
+    assert len(backends.seen) == seen  # never reached a backend
+
+    resp = client.delete("/v1/videos/video_gen_3", headers=_as("me-123456"))
     assert resp.status_code == 200 and resp.json()["deleted"] is True
-    assert [r.method for r in backends.seen] == ["DELETE", "DELETE"]
+    assert [r.method for r in backends.seen[seen:]] == ["DELETE", "DELETE"]  # HV's 404, LTX-2's
+    # cancelled: no longer tracked, so a second cancel answers as an unknown id
+    assert client.delete("/v1/videos/video_gen_3", headers=_as("me-123456")).status_code == 404
+
+
+def test_video_delete_of_a_running_job_keeps_it_counted(tmp_path, backends):
+    backends.routes[(8104, "POST", "/v1/videos")] = httpx.Response(200, json={"id": "video_gen_4"})
+    conflict = {"error": {"message": "Video generation is already in progress",
+                          "type": "invalid_request_error", "code": "video_in_progress"}}
+    backends.routes[(8104, "DELETE", "/v1/videos/video_gen_4")] = httpx.Response(409, json=conflict)
+    backends.routes[(8104, "GET", "/v1/videos")] = httpx.Response(
+        200, json={"data": [{"id": "video_gen_4", "status": "in_progress"}]})
+    config = _config(tmp_path, limits=Limits(client_active=1, client_per_hour=20, ip_per_hour=2000))
+    client = _client(tmp_path, backends, config=config)
+    form, ctype = _multipart([("model", LTX), ("prompt", "x")])
+    me = _as("me-123456", **{"Content-Type": ctype})
+    assert client.post("/v1/videos", content=form, headers=me).status_code == 200
+    resp = client.delete("/v1/videos/video_gen_4", headers=_as("me-123456"))
+    assert resp.status_code == 409 and _code(resp) == "video_in_progress"
+    busy = client.post("/v1/videos", content=form, headers=me)
+    assert busy.status_code == 429 and _code(busy) == "client_busy"  # still running, still counted
 
 
 def test_unknown_video_id_404(tmp_path, backends):

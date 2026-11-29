@@ -254,18 +254,14 @@ sudo apt update && sudo apt install -y caddy
 
 ```caddyfile
 difflet.yottalabs.ai {
-	# The page never lists or deletes video jobs. Open, these let anyone read every user's
-	# prompts (GET /v1/videos?model=...) and cancel anyone's job (DELETE /v1/videos/{id}).
+	# The page never lists video jobs. Open, the listing lets anyone read every user's prompts
+	# (GET /v1/videos?model=...). DELETE /v1/videos/{id} (the page's Cancel) stays open: the
+	# gateway lets only the client that created a job cancel it.
 	@job_list {
 		method GET
 		path /v1/videos
 	}
-	@job_delete {
-		method DELETE
-		path /v1/videos/*
-	}
 	respond @job_list 403
-	respond @job_delete 403
 
 	reverse_proxy 127.0.0.1:8000 {
 		# behind Cloudflare (proxied): the gateway counts the real client, not the edge node;
