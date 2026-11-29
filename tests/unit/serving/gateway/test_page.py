@@ -116,6 +116,18 @@ def test_page_is_a_generation_form_that_never_reloads():
     assert models[HV]["shapes"][0] == [320, 512, 61]
 
 
+def test_page_has_a_try_me_tab_and_a_performance_tab():
+    page = render_page(_config(_flux(), _hv()), {FLUX: "ready"})
+    nav = page.split('<nav class="pages" role="tablist">', 1)[1].split("</nav>", 1)[0]
+    assert 'data-page="try" aria-selected="true">Try me</button>' in nav
+    assert 'data-page="performance" aria-selected="false">Performance</button>' in nav
+    try_me = page.split('<section data-page="try" id="page-try">', 1)[1].split("</section>", 1)[0]
+    assert 'id="run"' in try_me and 'id="results"' in try_me  # the generation page, unchanged
+    assert ('<section data-page="performance" id="page-performance" hidden>\n'
+            '<div class="empty">Under construction.</div>\n</section>') in page
+    assert "selectPage(location.hash.slice(1))" in page  # a #performance link opens that tab
+
+
 def test_page_carries_the_difflet_logo_and_powered_by():
     for page in (render_page(_config(_flux()), {FLUX: "ready"}),
                  render_page(None, {}, api_base="https://api.example"),  # static copy too
