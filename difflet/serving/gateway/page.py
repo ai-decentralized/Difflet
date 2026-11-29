@@ -59,15 +59,14 @@ EXAMPLE_PROMPTS = {
         "hint": ("Video models do much better with a long, detailed prompt: the subject and how it "
                  "looks, what it does in order, the scene, the lighting and the camera."),
         "prompts": (
-            ("Red fox in fresh snow",
-             "A cinematic, photorealistic wildlife shot of a red fox walking through fresh, deep "
-             "snow in a quiet pine forest. The fox has a thick russet-orange coat, a white chest, "
-             "black legs and a bushy white-tipped tail. It moves from left to right with slow, "
-             "careful steps, its paws sinking into the powdery snow and leaving a trail of prints, "
-             "head low and ears alert. Tall snow-covered pine trees stand in the soft-focus "
-             "background while light snowflakes drift down. Overcast morning light, cool blue "
-             "tones against the warm orange fur. The camera tracks the fox smoothly at eye level "
-             "with a shallow depth of field."),
+            ("Cat in a sunlit garden",
+             "A photorealistic, cinematic shot of an orange tabby cat walking along a low stone "
+             "edge in a sunlit garden. The cat has a soft striped orange coat, white paws and "
+             "green eyes; its tail is raised as it steps forward calmly and glances around. "
+             "Around it are blooming lavender, yellow daisies and green leafy plants, with a "
+             "gravel path and a wooden fence softly blurred in the background. Bright "
+             "late-morning sunlight casts dappled shadows through the leaves. The camera follows "
+             "the cat slowly at its eye level, with a shallow depth of field and natural colors."),
             ("Golden retriever at sunset",
              "A cinematic slow-motion shot of a happy golden retriever running along a sandy "
              "beach at sunset. The dog has a fluffy golden coat that ripples with each stride, "
@@ -77,14 +76,15 @@ EXAMPLE_PROMPTS = {
              "and a glowing rim of light around the fur; the sky fades from orange to soft pink. "
              "The camera tracks backward at a low angle with a shallow depth of field, "
              "photorealistic."),
-            ("Cat in a sunlit garden",
-             "A photorealistic, cinematic shot of an orange tabby cat walking along a low stone "
-             "edge in a sunlit garden. The cat has a soft striped orange coat, white paws and "
-             "green eyes; its tail is raised as it steps forward calmly and glances around. "
-             "Around it are blooming lavender, yellow daisies and green leafy plants, with a "
-             "gravel path and a wooden fence softly blurred in the background. Bright "
-             "late-morning sunlight casts dappled shadows through the leaves. The camera follows "
-             "the cat slowly at its eye level, with a shallow depth of field and natural colors."),
+            ("Red fox in fresh snow",
+             "A cinematic, photorealistic wildlife shot of a red fox walking through fresh, deep "
+             "snow in a quiet pine forest. The fox has a thick russet-orange coat, a white chest, "
+             "black legs and a bushy white-tipped tail. It moves from left to right with slow, "
+             "careful steps, its paws sinking into the powdery snow and leaving a trail of prints, "
+             "head low and ears alert. Tall snow-covered pine trees stand in the soft-focus "
+             "background while light snowflakes drift down. Overcast morning light, cool blue "
+             "tones against the warm orange fur. The camera tracks the fox smoothly at eye level "
+             "with a shallow depth of field."),
             ("Waves on a rocky coast",
              "A cinematic slow-motion shot of powerful ocean waves crashing against dark, jagged "
              "volcanic rocks on a rugged coastline. Turquoise water surges forward, rises and "
