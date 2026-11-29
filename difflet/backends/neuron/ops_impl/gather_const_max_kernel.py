@@ -131,7 +131,13 @@ def gather_attention_const_max(
         _, _, k_j, v_j, _ = _shard_inputs(q, k_all[rows], v_all[rows], o, q_layout=_SEQ)
         blocks.append((k_j, v_j, None))
     if has_txt:  # the text segment: local, masked past txt_bound per head when given
-        _, _, k_t, v_t, bound_t = _shard_inputs(q, k_txt, v_txt, o, q_layout=_SEQ, key_bound=txt_bound)
+        # Streamed from kernel-owned HBM copies, like the gathered blocks: streaming a text input over
+        # more than one K/V block (S_txt > 1024) fails in neuronx-cc 2.28 (NCC_IBIR829, TensorCopy).
+        k_txt_buf = nl.ndarray(shape=(N, S_txt, d), dtype=k_txt.dtype, buffer=nl.shared_hbm, name="gkv_k_txt")
+        v_txt_buf = nl.ndarray(shape=(N, S_txt, d), dtype=v_txt.dtype, buffer=nl.shared_hbm, name="gkv_v_txt")
+        nisa.dma_copy(dst=k_txt_buf, src=k_txt)
+        nisa.dma_copy(dst=v_txt_buf, src=v_txt)
+        _, _, k_t, v_t, bound_t = _shard_inputs(q, k_txt_buf, v_txt_buf, o, q_layout=_SEQ, key_bound=txt_bound)
         blocks.append((k_t, v_t, bound_t))
         if txt_bound != None:
             txt_key_index = nl.ndarray(shape=(128, div_ceil(S_txt, 128)), dtype=nl.float32, buffer=nl.sbuf)
