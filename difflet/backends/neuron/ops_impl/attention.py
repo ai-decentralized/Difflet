@@ -698,14 +698,15 @@ def prepare_ring_kernel(spec) -> None:
     registration, so it happens at mesh initialization, before any compilation, and
     ``ring_attention`` only reads the result. ``None`` without CP, when switched off, or when
     the kernel is unavailable."""
-    global _RING_KERNEL_OP, _RING_CONSTMAX_OP, _JOINT_RING_OP, _GATHER_KV_OP, _GATHER_KV_CP
-    _RING_KERNEL_OP = _RING_CONSTMAX_OP = _JOINT_RING_OP = _GATHER_KV_OP = None
+    global _RING_KERNEL_OP, _RING_CONSTMAX_OP, _JOINT_RING_OP, _GATHER_KV_OP, _GATHER_KV_CP, _JOINT_GATHER_KV_OPS
+    _RING_KERNEL_OP = _RING_CONSTMAX_OP = _JOINT_RING_OP = _GATHER_KV_OP = _JOINT_GATHER_KV_OPS = None
     _GATHER_KV_CP = 1
     if spec.axis_size("cp") == 1:
         return
     rings = tuple(tuple(g) for g in spec.axis_groups("cp"))
     if _GATHER_KV_KERNEL and _CONSTMAX:  # the gather-KV kernel, independent of the ring switches
         _GATHER_KV_OP, _GATHER_KV_CP = _gather_kv_op(rings), len(rings[0])
+        _JOINT_GATHER_KV_OPS = _joint_gather_kv_ops(rings)
     if not _RING_KERNEL:
         return
     _RING_KERNEL_OP = _ring_kernel_op(rings)
@@ -786,6 +787,90 @@ def _gather_kv_op(rings: tuple):
                                                    replica_groups=rings, num_workers=num_workers)
     _GATHER_KV_OPS[rings] = op
     return op
+
+
+_JOINT_GATHER_KV_OP_CACHE: dict = {}
+#: The joint gather-KV ops (unmasked, masked) for the mesh's CP groups, set by ``prepare_ring_kernel``.
+_JOINT_GATHER_KV_OPS = None
+
+
+def _joint_gather_kv_ops(rings: tuple):
+    """``(unmasked, masked)`` joint gather-KV ops for ``rings``: the gather-KV kernel with the
+    replicated text K/V as one more segment, ``(q, k, v, kt, vt, scale, softmax_max) -> out`` and the
+    same plus ``bound`` (int32 ``[N, S_q, 1]``, the valid text length), on ``[N, S, 128]`` per
+    head. ``None`` when the kernel or ``nki_op`` is unavailable."""
+    if rings in _JOINT_GATHER_KV_OP_CACHE:
+        return _JOINT_GATHER_KV_OP_CACHE[rings]
+    import hashlib
+
+    tag = hashlib.sha1(repr(rings).encode()).hexdigest()[:12]
+    try:
+        ops = (getattr(torch.ops.difflet_neuron, "joint_gather_kv_" + tag),
+               getattr(torch.ops.difflet_neuron, "joint_gather_kv_masked_" + tag))
+    except (AttributeError, RuntimeError):
+        try:
+            from difflet.backends.neuron.ops_impl.gather_const_max_kernel import (
+                gather_attention_const_max,
+            )
+            from torch_neuronx.neuron_dynamo_backend.decompositions import get_logical_neuron_cores
+            from torch_neuronx.nki_hop import nki_op
+        except ImportError:
+            _JOINT_GATHER_KV_OP_CACHE[rings] = None
+            return None
+        num_workers = len(rings[0])
+
+        @nki_op(f"difflet_neuron::joint_gather_kv_{tag}", mutates_args={})
+        def unmasked(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, kt: torch.Tensor,
+                     vt: torch.Tensor, scale: float, softmax_max: torch.Tensor) -> torch.Tensor:
+            lnc = int(get_logical_neuron_cores())
+            return gather_attention_const_max[lnc](q, k, v, softmax_max, softmax_scale=scale,
+                                                   replica_groups=rings, num_workers=num_workers,
+                                                   k_txt=kt, v_txt=vt)
+
+        @nki_op(f"difflet_neuron::joint_gather_kv_masked_{tag}", mutates_args={})
+        def masked(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, kt: torch.Tensor,
+                   vt: torch.Tensor, scale: float, softmax_max: torch.Tensor,
+                   bound: torch.Tensor) -> torch.Tensor:
+            lnc = int(get_logical_neuron_cores())
+            return gather_attention_const_max[lnc](q, k, v, softmax_max, softmax_scale=scale,
+                                                   replica_groups=rings, num_workers=num_workers,
+                                                   k_txt=kt, v_txt=vt, txt_bound=bound)
+        ops = (unmasked, masked)
+    _JOINT_GATHER_KV_OP_CACHE[rings] = ops
+    return ops
+
+
+def joint_gather_kv_attention(q, image_k, image_v, text_k, text_v, *, scale: float,
+                              constmax_sigma=None, text_valid_len=None):
+    """Joint gather_kv CP attention through the gather-KV kernel, or ``None`` where it does not
+    apply (the caller then all-gathers the image K/V and calls ``attention``).
+
+    ``q``: ``[B, H, S_q, d]``, this rank's image queries and the text queries in the caller's order
+    (queries are independent: the output keeps it). ``image_k/v``: ``[B, H, S_img/cp, d]``, this
+    rank's block, all-gathered in the kernel. ``text_k/v``: ``[B, H, S_txt, d]``, replicated.
+    ``text_valid_len`` (``[B]`` int): text keys at index ``>=`` it are masked. Applies where the
+    graph path runs const-max attention, compiled and with CP > 1, as ``gather_kv_attention``;
+    the shift is 0.88 sigma sqrt(2 ln Sk) at Sk = cp · S_img/cp + S_txt, the graph path's key length.
+    """
+    if (_JOINT_GATHER_KV_OPS is None or constmax_sigma is None or not torch.compiler.is_compiling()
+            or q.dim() != 4 or image_k.shape != image_v.shape or text_k.shape != text_v.shape
+            or not _const_max_shape_ok(q, image_k, image_v, None)
+            or not _const_max_shape_ok(q, text_k, text_v, None)
+            or (text_valid_len is not None and q.shape[2] < 128)):
+        return None
+    b, h, s_q, d = q.shape
+    s_img, s_txt = image_k.shape[2], text_k.shape[2]
+    softmax_max = constmax_sigma.float() * (0.88 * math.sqrt(2 * math.log(_GATHER_KV_CP * s_img + s_txt)))
+    flat = lambda t: t.reshape(b * h, t.shape[2], d).contiguous()  # noqa: E731
+    args = (flat(q), flat(image_k), flat(image_v), flat(text_k), flat(text_v), float(scale),
+            softmax_max.contiguous())
+    unmasked, masked = _JOINT_GATHER_KV_OPS
+    if text_valid_len is None:
+        out = unmasked(*args)
+    else:
+        bound = text_valid_len.to(torch.int32).reshape(b, 1, 1, 1).expand(b, h, s_q, 1)
+        out = masked(*args, bound.reshape(b * h, s_q, 1).contiguous())
+    return out.reshape(b, h, s_q, d)
 
 
 def gather_kv_attention(q, k, v, *, scale: float, constmax_sigma=None):
@@ -1155,6 +1240,7 @@ __all__ = [
     "attention",
     "cross_attention",
     "gather_kv_attention",
+    "joint_gather_kv_attention",
     "ring_attention",
     "joint_ring_attention",
     "ulysses_attention",
