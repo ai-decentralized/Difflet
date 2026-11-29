@@ -87,6 +87,7 @@
 42.7 tests/unit/backends/test_neuron_wan_vae_regions_app.py
 493.4 tests/unit/backends/test_neuron_wan_w1.py
 132.1 tests/unit/backends/test_neuron_weight_store.py
+106.4 tests/unit/backends/test_neuron_weight_store_e2e.py
 0.0 tests/unit/backends/test_neuron_weights_bf16.py
 0.0 tests/unit/backends/test_rms_norm_fp32_op.py
 0.1 tests/unit/backends/test_shared_weights.py
