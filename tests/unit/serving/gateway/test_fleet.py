@@ -41,7 +41,7 @@ def test_load_example_fleet():
     assert (config.host, config.port) == ("127.0.0.1", 8000)  # behind a TLS proxy on the host
     assert config.cors_origins == ("https://difflet.yottalabs.ai",)
     assert config.limits == Limits(client_active=3, client_per_hour=20, ip_per_hour=2000)
-    assert config.wait == Wait(notice_s=1800, suggest_s=1800, reject_s=7200)
+    assert config.wait == Wait(notice_s=1800, suggest_s=1800, reject_s=10800)
 
 
 def test_gateway_section_defaults(tmp_path):

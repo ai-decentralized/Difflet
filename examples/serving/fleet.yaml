@@ -14,7 +14,8 @@ gateway:
   port: 8000
   cors_origins: ["https://difflet.yottalabs.ai"]   # only for a page hosted on another origin; harmless same-origin
   limits: {client_active: 3, client_per_hour: 20, ip_per_hour: 2000}   # 3 at once: e.g. an image beside two videos
-  wait: {notice_s: 1800, suggest_s: 1800, reject_s: 7200}
+  # reject_s 3 h (the default is 2 h): at an event a visitor would rather queue than be turned away
+  wait: {notice_s: 1800, suggest_s: 1800, reject_s: 10800}
 runs_dir: /mnt/nvme/difflet-fleet/runs   # <runs_dir>/<slug>/: cwd, serve.pid, serve.out, logs/
 models:
   - model_id: black-forest-labs/FLUX.1-dev
