@@ -93,6 +93,12 @@ def cross_attention(q, k, v, *, scale: float | None = None, attention_mask=None,
     return attention(q, k, v, scale=scale, causal=False, attention_mask=attention_mask, **kwargs)
 
 
+def gather_kv_attention(q, k, v, *, scale: float, constmax_sigma=None):
+    """No gather-KV kernel on this backend: the caller all-gathers K/V and calls ``attention``."""
+    del q, k, v, scale, constmax_sigma
+    return None
+
+
 def ring_attention(*args, **kwargs):
     raise NotImplementedError(f"ring_attention: {_CP_DEFERRED}")
 
@@ -114,6 +120,7 @@ __all__ = [
     "cross_attention",
     "joint_ring_attention",
     "joint_ulysses_attention",
+    "gather_kv_attention",
     "ring_attention",
     "ulysses_attention",
 ]
