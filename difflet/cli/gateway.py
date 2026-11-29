@@ -77,8 +77,8 @@ def _print_status(config: FleetConfig) -> None:
             return await fleet_status(config, client)
 
     found = asyncio.run(probe())
-    rows = [("model", "device", "port", "status")] + [
-        (e.model_id, str(e.device), str(e.port), found[e.model_id]) for e in config.models]
+    rows = [("model", "devices", "port", "status")] + [
+        (e.model_id, e.device_label, str(e.port), found[e.model_id]) for e in config.models]
     widths = [max(len(row[i]) for row in rows) for i in range(4)]
     for row in rows:
         print("  ".join(cell.ljust(w) for cell, w in zip(row, widths)).rstrip())
