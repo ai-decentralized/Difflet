@@ -496,7 +496,8 @@ async function loadHistory() {
   records.sort((a, b) => b.created - a.created);
   const results = $('results');
   for (const record of records) results.append(resultCard(record, false));
-  $('history-note').textContent = historyDb ? 'Results are kept in this browser'
+  // Said only when storage is refused (a private window may): a reload then loses the results.
+  $('history-note').textContent = historyDb ? ''
     : 'This browser does not keep results: they last as long as the page';
   showEmpty();
 }
