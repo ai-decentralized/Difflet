@@ -368,18 +368,40 @@ def _add_serve_profile_flags(p: argparse.ArgumentParser) -> None:
         help="HunyuanVideo CLIP placement for this immutable serving profile",
     )
     p.add_argument(
+        "--attention",
+        choices=ATTENTION_CHOICES,
+        default=None,
+        help="DiT attention kernel of this serving profile on the native neuron backend "
+        "(default: cte). 'const-max': nkilib attention_const_max with each layer's committed "
+        "score bound for the layers its table allows (the rest stay on cte); FLUX.1-dev, "
+        "Qwen-Image, Wan 2.1, HunyuanVideo, LTX-2 and MiniMax-H3. Set for every rank before it loads; "
+        f"do not export {CONSTMAX_ENV} yourself.",
+    )
+    p.add_argument(
+        "--quant",
+        dest="quant",
+        choices=["mxfp8"],
+        default=None,
+        help="Native neuron backend on Trainium3: run the DiT's target linears in OCP MXFP8 "
+        "(the `difflet compile --quant mxfp8` recipe, at this profile's tp). The quantized "
+        "checkpoint is written under --cache-dir at the first start and reused after. "
+        "FLUX.1-dev, Qwen-Image, Wan 2.1, HunyuanVideo and LTX-2.",
+    )
+    p.add_argument(
         "--teacache-cadence",
         type=int,
         default=None,
         metavar="N",
-        help="Request fixed-cadence TeaCache (not supported by serving)",
+        help="Fixed-cadence TeaCache: skip every N-th DiT step (N >= 2). Served on the TPU and "
+        "native neuron backends for FLUX, Qwen-Image, Wan 2.1, HunyuanVideo and LTX-2",
     )
     p.add_argument(
         "--teacache-online-delta",
         type=float,
         default=None,
         metavar="ALPHA",
-        help="Request online-delta TeaCache (not supported by serving)",
+        help="Online-delta TeaCache: skip a step whose output delta is below ALPHA times the "
+        "first post-warmup delta. Served where --teacache-cadence is",
     )
     p.add_argument(
         "--teacache-speedup",
@@ -532,6 +554,7 @@ CONSTMAX_MODELS = frozenset({
     "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
     "hunyuanvideo-community/HunyuanVideo",
     "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v",
+    "MiniMaxAI/MiniMax-H3",
 })
 
 

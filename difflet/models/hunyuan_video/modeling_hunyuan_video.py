@@ -539,11 +539,11 @@ class HunyuanVideoAttention(nn.Module):
             # length before running joint dual_stream_attention. Text K,V are already
             # replicated and left untouched.
             if self.context_parallel_enabled:
-                stacked_kv = torch.stack([latent_k, latent_v], dim=0)  # [2, B, S/cp, H, d]
-                stacked_kv = gather_from_tensor_model_parallel_region_with_dim(
-                    stacked_kv, gather_dim=2, process_group=self.cp_group
-                )  # [2, B, S, H, d]
-                latent_k, latent_v = torch.unbind(stacked_kv, dim=0)
+                # K and V all-gathered separately: stacking them for one collective
+                # copies both, before and after it.
+                latent_k, latent_v = (gather_from_tensor_model_parallel_region_with_dim(
+                    t, gather_dim=1, process_group=self.cp_group) for t in (latent_k, latent_v)
+                )  # [B, S, H, d]
 
             hidden_states, encoder_hidden_states = dual_stream_attention(
                 latent_q,

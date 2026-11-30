@@ -20,6 +20,12 @@ from tests.unit.backends.test_cuda_hunyuan15_transformer import TINY, _component
 MODEL = "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v"
 
 
+@pytest.fixture(autouse=True)
+def _cpu_ops_unless_set(monkeypatch):
+    # With no backend set, bind difflet.ops to the CPU ops (a Neuron host would bind Neuron's).
+    monkeypatch.setenv("DIFFLET_BACKEND", os.environ.get("DIFFLET_BACKEND") or "cpu")
+
+
 def _application(tmp_path):
     from difflet.backends.cuda.hunyuan_video_15.application import CudaHunyuanVideo15Application
     from difflet.pipeline.parallel_config import DiffletParallelConfig

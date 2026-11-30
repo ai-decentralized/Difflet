@@ -7,7 +7,8 @@ from pathlib import Path
 import pytest
 
 from difflet.serving.gateway.fleet import FleetConfig, FleetEntry, Limits, Wait
-from difflet.serving.gateway.page import _duration, _json, render_info, render_page
+from difflet.serving.gateway.page import (EXAMPLE_PROMPTS, _duration, _json, render_info,
+                                          render_page)
 
 FLUX = "black-forest-labs/FLUX.1-dev"
 HV = "hunyuanvideo-community/HunyuanVideo"
@@ -66,6 +67,20 @@ def test_page_leaves_the_model_table_and_api_examples_to_info():
     assert "Models, status and API examples" not in page
 
 
+def test_video_examples_are_long_labelled_prompts():
+    video = EXAMPLE_PROMPTS["video"]
+    assert video["hint"]
+    for label, prompt in video["prompts"]:
+        assert len(label.split()) <= 5
+        assert 60 <= len(prompt.split()) <= 150  # detailed, inside every video prompt budget
+    assert not EXAMPLE_PROMPTS["image"]["hint"]
+    assert all(label == prompt for label, prompt in EXAMPLE_PROMPTS["image"]["prompts"])
+    page = render_page(_config(_flux(), _hv()), {FLUX: "ready"})
+    embedded = page.split('id="example-prompts">', 1)[1].split("</script>", 1)[0]
+    assert json.loads(embedded) == json.loads(json.dumps(EXAMPLE_PROMPTS))
+    assert '<div class="hint" id="prompt-hint"></div>' in page
+
+
 def test_page_shows_the_queue_line():
     page = render_page(_config(_flux(), _hv()), {FLUX: "loading"})
     assert ("Each model runs one request at a time; others wait in its queue (HTTP 429 when the "
@@ -121,6 +136,27 @@ def test_page_models_carry_the_backend_defaults():
     assert (models[FLUX]["steps"], models[FLUX]["guidance"]) == (28, 3.5)
     assert (models[QWEN]["steps"], models[QWEN]["guidance"]) == (50, None)  # takes no guidance
     assert (models[H3]["steps"], models[H3]["guidance"]) == (30, None)  # its serving metadata's
+
+
+def test_fleet_defaults_override_the_backend_defaults_on_the_page_and_info():
+    import dataclasses
+
+    flux = dataclasses.replace(_flux(), default_steps=50, default_guidance=4.0,
+                               estimate=(1.0, 0.5))
+    models = _models(render_page(_config(flux), {FLUX: "ready"}))
+    info = render_info(_config(flux), {FLUX: "ready"}, base_url=BASE)
+
+    assert (models[FLUX]["steps"], models[FLUX]["guidance"]) == (50, 4.0)
+    assert "<td>~26 s (50 steps)</td>" in info  # 1.0 + 0.5 * 50, at the fleet's steps
+    only_steps = dataclasses.replace(_flux(), default_steps=50)
+    assert _models(render_page(_config(only_steps), {}))[FLUX]["guidance"] == 3.5  # backend's
+
+
+def test_an_empty_steps_or_guidance_field_sends_the_default():
+    page = render_page(_config(_flux()), {FLUX: "ready"})
+
+    assert "const steps = stepsValue === null ? (m.steps || null) : stepsValue;" in page
+    assert "(guidanceValue === null ? m.guidance : guidanceValue)" in page
 
 
 def test_page_shows_the_measured_estimate():

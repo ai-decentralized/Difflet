@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -65,6 +66,10 @@ class ServeOptions:
     cache_dir: str | None = None
     host_vae: bool = False
     clip_placement: ServingPlacement | None = None
+    # Native neuron backend: the DiT attention kernel ("cte", the default, or "const-max").
+    attention: str | None = None
+    # Native neuron backend: "mxfp8" runs the DiT's target linears in MXFP8.
+    quant: str | None = None
     teacache_cadence: int | None = None
     teacache_online_delta: float | None = None
     teacache_speedup: float | None = None
@@ -148,11 +153,35 @@ class ServeOptions:
 
 # Serving adapters that wire the probe-free TeaCache controller
 # (--teacache-cadence / --teacache-online-delta) into their denoise loop, on the
-# TPU backend. Every other backend refuses both modes in serving (see
-# _validate_probe_free_teacache).
+# TPU backend and on the native neuron backend (difflet.backends.neuron.serving,
+# which hands the flags to the same pipelines `difflet generate` runs). Every other
+# backend refuses both modes in serving (see _validate_probe_free_teacache).
 _PROBE_FREE_TEACACHE_SERVING_MODELS = frozenset(
-    {"flux", "qwen_image", "wan", "hunyuan_video", "ltx_2"}
+    {"flux", "qwen_image", "wan", "hunyuan_video", "hunyuan_video_15", "ltx_2"}
 )
+_PROBE_FREE_TEACACHE_SERVING_BACKENDS = frozenset({"tpu", "neuron"})
+
+# --cfg-parallel splits the two classifier-free-guidance branches (uncond, cond) over two rank
+# groups. Served on the native neuron backend (difflet.backends.neuron.serving) for the models
+# whose resident app runs both branches on the request path: Wan 2.1, HunyuanVideo 1.5 and
+# LTX-2 take the request's guidance_scale and negative prompt and, under CFG parallel, make one
+# batch-2 DiT call per step (TP2 x CFG2 is the trn3 eval's best layout for Wan 2.1 and LTX-2 and
+# HunyuanVideo 1.5's registry default).
+_NATIVE_CFG_PARALLEL_SERVING_MODELS = frozenset({"wan", "hunyuan_video_15", "ltx_2"})
+# Guidance-distilled DiTs: one forward per step, so there is no second branch to split.
+_GUIDANCE_DISTILLED_MODELS = frozenset({"flux", "hunyuan_video", "minimax_h3"})
+
+# --attention const-max: the models served natively (difflet.backends.neuron.serving) that
+# have a committed const-max table (difflet/models/<model>/attn_constmax.json; the CLI's
+# CONSTMAX_MODELS), and MiniMax-H3, whose own adapter (difflet.serving.models.minimax_h3) exports the
+# variable the same way.
+_CONSTMAX_SERVING_MODELS = frozenset(
+    {"flux", "qwen_image", "wan", "hunyuan_video", "hunyuan_video_15", "ltx_2", "minimax_h3"}
+)
+
+# --quant mxfp8: the models served natively (difflet.backends.neuron.serving) that have MXFP8
+# target layers (difflet.quant.targets; the CLI's QUANT_MODELS). MiniMax-H3 has none yet.
+_MXFP8_SERVING_MODELS = frozenset({"flux", "qwen_image", "wan", "hunyuan_video", "ltx_2"})
 
 
 # The --cp-mode values `difflet serve` accepts. Every model keeps the two modes serving has
@@ -209,8 +238,17 @@ def build_serving_profile(
     teacache_speedup: float | None,
     teacache_calibration: str | None,
     torch_compile: bool = False,
+    attention: str | None = None,
+    quant: str | None = None,
 ) -> ServingProfile:
     """Resolve registry defaults plus `difflet serve` overrides."""
+
+    resolved_attention = _resolve_attention(
+        model_id=model_id, model_type=model_type, attention=attention
+    )
+    resolved_quant = _resolve_quant(
+        model_id=model_id, model_type=model_type, quant=quant, teacache_speedup=teacache_speedup
+    )
 
     if output_modality == "image" and num_frames is not None:
         raise invalid_extra_body(
@@ -228,10 +266,7 @@ def build_serving_profile(
             f"{model_id} does not support --clip-placement; it is HunyuanVideo-only."
         )
     if cfg_parallel:
-        raise invalid_extra_body(
-            f"{model_id} serving does not expose the true-CFG request path required "
-            "by --cfg-parallel."
-        )
+        _validate_cfg_parallel(model_id=model_id, model_type=model_type)
     if sp_enabled and not entry.require_capabilities().supports_sp:
         raise invalid_extra_body(f"{model_id} does not support --sp serving.")
     _validate_probe_free_teacache(
@@ -355,7 +390,95 @@ def build_serving_profile(
         clip_placement=resolved_clip_placement,
         shapes=canonical_shapes,
         torch_compile=bool(torch_compile),
+        attention=resolved_attention,
+        quant=resolved_quant,
     )
+
+
+def _validate_cfg_parallel(*, model_id: str, model_type: str) -> None:
+    """Accept --cfg-parallel where a served app runs both CFG branches per request: Wan 2.1,
+    HunyuanVideo 1.5 and LTX-2 on the native neuron backend. Everything else is refused at option resolution,
+    before a worker loads any weights, with the reason."""
+    from difflet.backends.registry import current_backend
+
+    if current_backend() == "neuron" and model_type in _NATIVE_CFG_PARALLEL_SERVING_MODELS:
+        return
+    if model_type in _GUIDANCE_DISTILLED_MODELS:
+        raise invalid_extra_body(
+            f"{model_id} is guidance-distilled: it runs one DiT forward per step, so there is "
+            "no second CFG branch for --cfg-parallel to split."
+        )
+    if model_type == "qwen_image":
+        # TODO(cfg-parallel): Qwen-Image's true CFG (true_cfg_scale with a negative prompt)
+        # is not on the serving request path yet, so a served request runs one branch. Once
+        # serving passes it, add "qwen_image" to _NATIVE_CFG_PARALLEL_SERVING_MODELS: a later
+        # optimization, deliberately left out of the first CFG-parallel serving change.
+        raise invalid_extra_body(
+            f"{model_id} serving does not run true CFG yet, so --cfg-parallel has no second "
+            "branch to split (planned)."
+        )
+    raise invalid_extra_body(
+        f"{model_id} serving does not expose the true-CFG request path required by "
+        "--cfg-parallel on this backend (served on the native neuron backend for: "
+        f"{', '.join(sorted(_NATIVE_CFG_PARALLEL_SERVING_MODELS))})."
+    )
+
+
+def _resolve_attention(*, model_id: str, model_type: str, attention: str | None) -> str | None:
+    """``--attention``: None for the default kernel (cte, so a default profile keeps its
+    identity), "const-max" where the native neuron backend serves the model and its const-max
+    table is committed. Refused everywhere else, before a worker loads any weights."""
+    if attention in (None, "cte"):
+        return None
+    if attention != "const-max":
+        raise invalid_extra_body(f"--attention must be 'cte' or 'const-max', got {attention!r}.")
+    from difflet.backends.registry import current_backend
+
+    if current_backend() != "neuron":
+        raise invalid_extra_body(
+            "--attention const-max runs on the native neuron backend only (DIFFLET_BACKEND=neuron)."
+        )
+    if model_type not in _CONSTMAX_SERVING_MODELS:
+        served = ", ".join(sorted(_CONSTMAX_SERVING_MODELS))
+        raise invalid_extra_body(
+            f"--attention const-max needs a committed const-max table; {model_id} has none "
+            f"(served for: {served})."
+        )
+    return "const-max"
+
+
+def _resolve_quant(
+    *, model_id: str, model_type: str, quant: str | None, teacache_speedup: float | None
+) -> str | None:
+    """``--quant``: None (bf16) or "mxfp8" where the native neuron backend serves a model with
+    MXFP8 target layers. The CLI's refusals (``difflet/cli/quant.py``) apply, at option
+    resolution, before a worker loads any weights."""
+    if quant is None:
+        return None
+    if quant != "mxfp8":
+        raise invalid_extra_body(f"--quant must be 'mxfp8', got {quant!r}.")
+    from difflet.backends.registry import current_backend
+
+    if current_backend() != "neuron":
+        raise invalid_extra_body(
+            "--quant mxfp8 runs on the native neuron backend only (DIFFLET_BACKEND=neuron)."
+        )
+    if model_type not in _MXFP8_SERVING_MODELS:
+        served = ", ".join(sorted(_MXFP8_SERVING_MODELS))
+        raise invalid_extra_body(
+            f"--quant mxfp8 needs MXFP8 target layers; {model_id} has none (served for: {served})."
+        )
+    if teacache_speedup is not None:
+        raise invalid_extra_body(
+            "--quant and adaptive TeaCache (--teacache-speedup) are mutually exclusive; use "
+            "--teacache-cadence instead."
+        )
+    if os.environ.get("UNSAFE_FP8FNCAST"):
+        raise invalid_extra_body(
+            "--quant: unset UNSAFE_FP8FNCAST; it makes neuronx-cc mix the legacy fp8 type "
+            "with OCP float8_e4m3fn (NCC_EOCP001)."
+        )
+    return "mxfp8"
 
 
 def _validate_probe_free_teacache(
@@ -373,18 +496,20 @@ def _validate_probe_free_teacache(
     controller are accepted here, so a misconfigured profile fails at option
     resolution instead of after a worker has loaded 20B of weights.
 
-    TPU only for now: they were measured on TPU, not on Trainium, so every other
-    backend keeps refusing them as it did.
+    TPU and the native neuron backend only: the native neuron resident pipelines are
+    the ones `difflet generate` runs with these flags (measured on trn3). The AoT
+    Trainium adapters and the GPU flow keep refusing them as they did.
     """
     from difflet.backends.registry import current_backend
 
     if (teacache_cadence is not None or teacache_online_delta is not None) and (
-        current_backend() != "tpu"
+        current_backend() not in _PROBE_FREE_TEACACHE_SERVING_BACKENDS
     ):
         raise invalid_extra_body(
             "resident serving does not yet implement --teacache-cadence or "
-            "--teacache-online-delta; use adaptive --teacache-speedup with a "
-            "calibration file."
+            "--teacache-online-delta on this backend (served on: "
+            f"{', '.join(sorted(_PROBE_FREE_TEACACHE_SERVING_BACKENDS))}); use adaptive "
+            "--teacache-speedup with a calibration file."
         )
     active = [
         name

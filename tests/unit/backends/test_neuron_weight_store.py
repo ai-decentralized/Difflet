@@ -5,8 +5,8 @@ store round trip loads the same bits as the checkpoint; the entry key separates 
 count, TP degree, checkpoint revision and store format; a corrupted, partial or mismatched
 entry falls back to the checkpoint and is rewritten; concurrent writers of one entry leave one
 valid copy; the off switch and the disk-space check skip the store. The composed applications
-of the three models are pinned in ``test_neuron_e2e_pins.py``; ``test_e2e_pins_with_the_store``
-there runs some of those pins again through a written and then a read store.
+of the three models run through a written and then a read store in
+``test_neuron_weight_store_e2e.py``.
 """
 
 import fcntl

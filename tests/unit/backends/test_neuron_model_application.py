@@ -1,6 +1,6 @@
 """The composed neuron application's shared plumbing on one CPU rank
 (``difflet/backends/neuron/core/model_application.py``). The three models' own tests (W1, Q2,
-Q4, Q5, L2) run it end to end on gloo; ``test_neuron_e2e_pins.py`` pins their outputs."""
+Q4, Q5, L2) run it end to end on gloo."""
 
 import pytest
 

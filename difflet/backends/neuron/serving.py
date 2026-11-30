@@ -1,5 +1,5 @@
-"""``difflet serve`` for FLUX.1-dev, Qwen-Image, Wan 2.1, HunyuanVideo and LTX-2 on the native
-``neuron`` backend (``DIFFLET_BACKEND=neuron``, torch-neuronx).
+"""``difflet serve`` for FLUX.1-dev, Qwen-Image, Wan 2.1 and 2.2, HunyuanVideo 1.0 and 1.5 and
+LTX-2 on the native ``neuron`` backend (``DIFFLET_BACKEND=neuron``, torch-neuronx).
 
 Each model stays resident as one ``DiffletPipeline`` per rank: the resident worker spawns one
 process per rank of ``tp * cp`` (``supports_torchrun_mpmd``) with RANK/WORLD_SIZE set, every rank
@@ -35,7 +35,7 @@ from difflet.serving.engines.stage_pipeline import (
     require_exact_payload,
     stage_result,
 )
-from difflet.serving.errors import feature_not_supported
+from difflet.serving.errors import feature_not_supported, profile_mismatch
 from difflet.serving.options import CompilePolicy, DownloadPolicy
 from difflet.serving.orchestrators.base import resolve_hf_model_source
 from difflet.serving.types import (
@@ -60,24 +60,35 @@ from difflet.serving.types import (
 
 STAGE_ID = "pipeline"
 _MODULE = "difflet.backends.neuron.serving"
+#: Read once, at import, by ``ops_impl/attention.py`` and the models' const-max tables
+#: (``--attention const-max`` on the CLI exports the same variable to its stages).
+_CONSTMAX_ENV = "DIFFLET_EXP_ATTN_CONSTMAX"
+#: Semicolon-separated regexes replacing a model's default MXFP8 target layers
+#: (``difflet/cli/quant.py:QUANT_TARGETS_ENV``, an experiment knob, honored as the CLI does).
+_QUANT_TARGETS_ENV = "DIFFLET_QUANT_TARGETS"
 
-#: The checkpoints served natively, by registry entry name. Wan is 2.1 only: the native Wan
-#: app at serving runs one transformer (``enable_transformer_2=False``), so a Wan 2.2 request
-#: would silently lose its low-noise expert.
+#: The checkpoints served natively, by registry entry name. Wan 2.2 A14B loads its low-noise
+#: expert beside the high-noise one (``enable_transformer_2``, from the Wan spec's
+#: ``guidance_scale_2_checkpoint_ids``); the orchestrator switches to it below the checkpoint's
+#: ``boundary_ratio``, with the request's ``guidance_scale_2``.
 NATIVE_SERVED_CHECKPOINTS: dict[str, tuple[str, ...]] = {
     "flux": ("black-forest-labs/FLUX.1-dev",),
     "qwen_image": ("Qwen/Qwen-Image",),
-    "wan": ("Wan-AI/Wan2.1-T2V-14B-Diffusers",),
+    "wan": ("Wan-AI/Wan2.1-T2V-14B-Diffusers", "Wan-AI/Wan2.2-T2V-A14B-Diffusers"),
     "hunyuan_video": ("hunyuanvideo-community/HunyuanVideo",),
+    # 480p text-to-video: the resident app is the CLI's encode, transformer and vae stages in one
+    # process per rank (difflet.backends.neuron.hunyuan_video15.application).
+    "hunyuan_video_15": ("hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v",),
     "ltx_2": ("Lightricks/LTX-2",),
 }
 
-#: Profile options the native resident path does not run: (profile attribute, flag).
+#: Profile options the native resident path does not run: (profile attribute, flag). The
+#: probe-free TeaCache modes (--teacache-cadence, --teacache-online-delta) are served
+#: (``native_teacache_kwargs``); the calibrated-adaptive one needs a probe graph the resident
+#: apps do not build.
 _REFUSED_PROFILE_OPTIONS = (
     ("shapes", "--shapes (bucketed request shapes)"),
-    ("teacache_cadence", "--teacache-cadence (a `difflet generate` option on this backend)"),
-    ("teacache_online_delta", "--teacache-online-delta"),
-    ("teacache_speedup", "--teacache-speedup"),
+    ("teacache_speedup", "--teacache-speedup (adaptive TeaCache; use --teacache-cadence)"),
     ("host_vae", "--host-vae (the decoder placement is fixed per model)"),
     ("torch_compile", "--torch-compile (CUDA only)"),
 )
@@ -154,13 +165,20 @@ def refuse_unsupported_profile(profile: ServingProfile, spec: ModelSpec) -> None
 # --------------------------------------------------------------------- per model
 
 
-def native_application_kwargs(model_type: str, spec: ModelSpec) -> dict[str, Any]:
+def native_application_kwargs(model_type: str, spec: ModelSpec, model_id: str = ""
+                              ) -> dict[str, Any]:
     """The application kwargs of the CLI's default native generate, with the decoder loaded in
     the same process (``difflet/cli/orchestrators/<model>.py``, ``_torchrun_application_kwargs``).
-    ``text_seq_len`` is the spec's prompt budget, so the validator and the DiT agree."""
+    ``text_seq_len`` is the spec's prompt budget, so the validator and the DiT agree. ``model_id``
+    picks the checkpoint's experts (Wan 2.2's two)."""
     if model_type == "flux":
         # Every rank holds a VAE copy; rank 0 alone decodes (TorchNeuronFluxApplication).
         return {"decode_vae": True}
+    if model_type == "hunyuan_video_15":
+        # The CLI's stages: Qwen2.5-VL/ByT5 on rank 0's host, the DiT on every rank, the VAE's
+        # tiles decoded across all ranks (bit-identical to one core). No prompt budget: diffusers
+        # crops its own chat template, so there is no text_seq_len to agree on.
+        return {"encoder_threads": 12}
     common = {
         "text_seq_len": spec.prompt_budgets[0].max_tokens,
         "batch_size": 1,
@@ -174,9 +192,11 @@ def native_application_kwargs(model_type: str, spec: ModelSpec) -> dict[str, Any
                 "enable_vae_decoder": True}
     if model_type == "wan":
         # shortcut: as Qwen-Image — every rank decodes; 81 frames decode in fp32 (~12 GiB).
+        # Wan 2.2 A14B: both experts resident (the CLI's --dual-expert), the checkpoints whose
+        # app takes guidance_scale_2 (the validator's rule, guidance_scale_2_refusal).
         return {**common, "enable_text_encoder": True, "enable_transformer": True,
-                "enable_transformer_2": False, "enable_vae_decoder": True,
-                "text_encoder_device": "neuron"}
+                "enable_transformer_2": _has_low_noise_expert(spec, model_id),
+                "enable_vae_decoder": True, "text_encoder_device": "neuron"}
     if model_type == "hunyuan_video":
         # The CLI default: Llama/CLIP on rank 0's host, the VAE decodes on rank 0's core.
         return {**common, "text_encoder_device": "host", "enable_vae_decoder": True,
@@ -187,6 +207,102 @@ def native_application_kwargs(model_type: str, spec: ModelSpec) -> dict[str, Any
         return {**common, "enable_text_encoder": True, "enable_transformer": True,
                 "enable_decode_components": True, "text_encoder_device": "neuron"}
     raise feature_not_supported(f"{model_type!r} is not served on the native neuron backend")
+
+
+def _has_low_noise_expert(spec: ModelSpec, model_id: str) -> bool:
+    """Wan 2.2 A14B: the checkpoint has a second (low-noise) expert. A trailing slash is ignored,
+    as the serving registry and ``guidance_scale_2_refusal`` ignore it."""
+    return model_id.rstrip("/") in spec.guidance_scale_2_checkpoint_ids
+
+
+def native_teacache_kwargs(profile: ServingProfile) -> dict[str, Any]:
+    """The probe-free TeaCache mode the profile asks for, under the application keys the CLI's
+    native generate passes (``_torchrun_application_kwargs``): ``teacache_cadence`` or
+    ``teacache_online_delta_alpha``; empty when TeaCache is off. Each pipeline resets its
+    controller at the start of every denoise call, so one resident app serves many requests
+    with the same skip schedule. Option resolution has already refused a model or backend
+    without the controller (``difflet.serving.options._validate_probe_free_teacache``)."""
+    kwargs: dict[str, Any] = {}
+    if profile.teacache_cadence is not None:
+        kwargs["teacache_cadence"] = int(profile.teacache_cadence)
+    if profile.teacache_online_delta is not None:
+        kwargs["teacache_online_delta_alpha"] = float(profile.teacache_online_delta)
+    return kwargs
+
+
+def native_quant_spec(profile: ServingProfile):
+    """The profile's MXFP8 spec, or None for bf16: the recipe `difflet compile --quant mxfp8`
+    uses (``difflet/cli/quant.py:quant_spec``), at the profile's tp, because a row-parallel
+    weight is quantized per rank K range (tp2 x CFG2 and tp4 are different directories), and
+    with ``DIFFLET_QUANT_TARGETS`` when set. The serving parent (which writes the directory)
+    and every rank (which reads it) build it with this one function."""
+    if profile.quant is None:
+        return None
+    from difflet.quant.spec import DEFAULT_COMPUTE
+    from difflet.quant.targets import default_spec
+
+    overrides = {}
+    targets = os.environ.get(_QUANT_TARGETS_ENV)
+    if targets:
+        overrides["targets"] = tuple(t for t in targets.split(";") if t)
+    return default_spec(profile.model_type, compute=DEFAULT_COMPUTE,
+                        tp_degree=int(profile.parallel.tp_degree), **overrides)
+
+
+def native_quant_kwargs(profile: ServingProfile) -> dict[str, Any]:
+    """``{"quant": spec dict}`` for the resident app (every native app's ``quant`` option,
+    resolved by ``backends/neuron/core/quant.py:resolve_quant`` from the compile cache, read
+    only), or empty for bf16."""
+    spec = native_quant_spec(profile)
+    return {} if spec is None else {"quant": spec.to_dict()}
+
+
+#: The models whose apps load their DiT through ``resolve_component_dir`` (the bf16 copy
+#: `difflet compile` made when there is one, else the hub's fp32 directory) and so resolve the
+#: quantized directory from it: ``wan/neuron_application.py``, ``hunyuan_video15/pipeline.py``.
+_BF16_COPY_DIT_MODELS = frozenset({"wan", "hunyuan_video_15"})
+
+
+def _quant_source_dirs(model_type: str, model_dir: str) -> dict[str, str]:
+    """Every DiT directory the rank's app quantizes from, by component, so the parent writes the
+    directories ``resolve_quant`` will look up: ``<snapshot>/transformer``, and Wan 2.2 A14B's
+    low-noise expert ``<snapshot>/transformer_2`` when the snapshot has one (each expert loads
+    its own quantized directory; a launch that quantizes one and not the other cannot be built).
+    For ``_BF16_COPY_DIT_MODELS``, the directories their apps load in bf16."""
+    components = ["transformer"]
+    if model_type == "wan" and os.path.isdir(os.path.join(model_dir, "transformer_2")):
+        components.append("transformer_2")
+    dirs = {name: os.path.join(model_dir, name) for name in components}
+    if model_type not in _BF16_COPY_DIT_MODELS:
+        return dirs
+    import torch
+
+    from difflet.backends.neuron.core.weights_bf16 import resolve_component_dir
+
+    return {name: resolve_component_dir(path, torch.bfloat16) for name, path in dirs.items()}
+
+
+def prepare_native_quant(profile: ServingProfile, model_dir: str) -> dict[str, str] | None:
+    """Write the quantized DiT(s) under the compile cache in the serving parent, before any rank
+    starts (the ranks only read them): a valid directory from an earlier start or a
+    `difflet compile --quant mxfp8` at the same tp is reused, a missing or stale one written
+    (``ensure_quantized_dir``). Returns ``{component: path}``, None for bf16."""
+    spec = native_quant_spec(profile)
+    if spec is None:
+        return None
+    from difflet.quant.checkpoint import prepare_quantized_checkpoint
+
+    written = {}
+    for component, source in _quant_source_dirs(profile.model_type, model_dir).items():
+        start = time.monotonic()
+        try:
+            quantized = prepare_quantized_checkpoint(source, spec, create=True)
+        except (ValueError, FileNotFoundError) as exc:
+            raise feature_not_supported(f"--quant mxfp8: {component}: {exc}") from exc
+        print(f"[difflet serve] MXFP8 {component} ({spec.compute}, tp{spec.tp_degree}): "
+              f"{quantized} ({time.monotonic() - start:.1f} s)", flush=True)
+        written[component] = str(quantized)
+    return written
 
 
 def native_pipeline_kwargs(model_type: str, profile: ServingProfile, *, revision: str | None
@@ -223,8 +339,15 @@ def native_request_kwargs(model_type: str, request: DiffletGenerateRequest,
                       guidance_scale=float(request.guidance_scale), output_type="pt")
         if video is not None and video.negative_prompt is not None:
             kwargs["negative_prompt"] = video.negative_prompt
+        if video is not None and video.guidance_scale_2 is not None:
+            # Wan 2.2's low-noise stage (the validator refuses it for Wan 2.1)
+            kwargs["guidance_scale_2"] = float(video.guidance_scale_2)
     elif model_type == "hunyuan_video":
         kwargs.update(guidance_scale=float(request.guidance_scale), output_type="pt")
+    elif model_type == "hunyuan_video_15":
+        kwargs.update(guidance_scale=float(request.guidance_scale), output_type="pt")
+        if video is not None and video.negative_prompt is not None:
+            kwargs["negative_prompt"] = video.negative_prompt
     elif model_type == "ltx_2":
         # Only rank 0 holds the decoders; "pt" raises on the others.
         kwargs.update(guidance_scale=float(request.guidance_scale),
@@ -248,7 +371,7 @@ def encode_output(model_type: str, out: Any, request: DiffletGenerateRequest):
     if model_type == "ltx_2":  # (B, F, C, H, W) in [0, 1]; the audio track is not served
         return encode_video_tensor(frames.clamp(0.0, 1.0), request, layout="BFCHW",
                                    value_range="zero_to_one")
-    # Wan, HunyuanVideo: (B, C, F, H, W) in [-1, 1]
+    # Wan, HunyuanVideo 1.0 and 1.5: (B, C, F, H, W) in [-1, 1]
     return encode_video_tensor(frames.clamp(-1.0, 1.0), request, layout="BCTHW",
                                value_range="minus_one_to_one")
 
@@ -301,6 +424,20 @@ def native_runtime_plan(profile: ServingProfile, spec: ModelSpec, source_id: str
     }
     if profile.num_frames is not None:
         inputs["num_frames"] = int(profile.num_frames)
+    # Additive only: a default layout keeps the identity it had before these axes were served.
+    if parallel.cfg_parallel_enabled:
+        inputs["cfg_parallel"] = True
+    if parallel.sp_enabled:
+        inputs["sp"] = True
+    if parallel.cp_mode != "gather_kv":
+        inputs["cp_mode"] = str(parallel.cp_mode)
+    if profile.attention is not None:  # additive: the default kernel keeps the old identity
+        inputs["attention"] = str(profile.attention)
+    if profile.quant is not None:  # additive: a bf16 profile keeps its identity
+        inputs["quant"] = str(profile.quant)
+        targets = os.environ.get(_QUANT_TARGETS_ENV)
+        if targets:
+            inputs["quant_targets"] = targets
     distributed = DistributedProcessEnvironment(1, 1, 0, 0)
     allocation = WorkerAllocationSpec(
         allocation_id=f"{spec.short_name}-neuron-resident",
@@ -351,6 +488,8 @@ class NeuronServingArtifactPreparer:
         del compile_policy  # the NEFF cache is content-keyed; there is nothing to force
         _require_neuron_backend()
         refuse_unsupported_profile(profile, self.spec)
+        # Parent-side, before the engine spawns the ranks: they inherit it at start().
+        export_attention_environment(profile)
         from difflet.registry import resolve_model
 
         entry = resolve_model(self.model_id)
@@ -358,6 +497,11 @@ class NeuronServingArtifactPreparer:
         source = resolve_hf_model_source(self.model_id, revision=self.revision,
                                          download_policy=download_policy,
                                          allow_patterns=entry.download_patterns)
+        if profile.quant is not None:
+            # The compile root the ranks will use (they inherit it), then the quantized DiT
+            # under it, once, here: no rank ever writes one (resolve_quant only reads).
+            _export_rank_environment(profile)
+            prepare_native_quant(profile, source.pinned_model_path)
         print("[difflet serve] neuron backend: resident pipeline per rank, NEFFs at load")
         return ResolvedRuntimeBundle(
             profile=profile,
@@ -374,8 +518,23 @@ class NeuronServingArtifactPreparer:
 
 class NeuronServingRequestValidator(GpuServingRequestValidator):
     """The GPU flow's spec-driven contract. It covers what the native resident apps do not
-    take: Wan 2.1's ``guidance_scale_2`` is refused from the Wan spec
+    take: ``guidance_scale_2`` is refused for Wan 2.1 and taken for Wan 2.2 from the Wan spec
     (``guidance_scale_2_checkpoint_ids``)."""
+
+    def validate(self, request: DiffletGenerateRequest) -> None:
+        super().validate(request)
+        if (self.model_type in ("ltx_2", "hunyuan_video_15")
+                and self.runtime.profile.parallel.cfg_parallel_enabled
+                and float(request.guidance_scale) <= 1.0):
+            # The LTX-2 and HunyuanVideo 1.5 apps refuse a call without CFG under CFG parallel
+            # (their DiT takes only the batch-2 pair); refuse the request here rather than fail
+            # it on the ranks. The audio guidance the LTX-2 app also checks defaults to
+            # guidance_scale, which serving does not override. Wan runs batch 2 either way, so
+            # guidance 1 stays valid there.
+            name = "LTX-2" if self.model_type == "ltx_2" else "HunyuanVideo 1.5"
+            raise profile_mismatch(
+                f"this {name} server runs --cfg-parallel, which needs classifier-free guidance: "
+                "guidance_scale must be > 1")
 
 
 # --------------------------------------------------------------------- adapter
@@ -400,7 +559,7 @@ class NeuronPipelineRunner:
 
 
 class NeuronServingStageAdapter:
-    """``ServingStageAdapter`` for the five models on the native neuron backend."""
+    """``ServingStageAdapter`` for the six models on the native neuron backend."""
 
     def __init__(self, model_id: str) -> None:
         self.model_id = model_id
@@ -437,7 +596,10 @@ class NeuronServingStageAdapter:
             parallel=profile.parallel,
             compile_cache_dir=profile.cache_dir,
             backend="neuron",
-            application_kwargs=native_application_kwargs(self.model_type, self.spec),
+            application_kwargs={**native_application_kwargs(self.model_type, self.spec,
+                                                            self.model_id),
+                                **native_teacache_kwargs(profile),
+                                **native_quant_kwargs(profile)},
             load=False,
             # The commit the parent pinned, so a worker restart loads the snapshot the bundle
             # and the validator's tokenizer describe.
@@ -445,6 +607,7 @@ class NeuronServingStageAdapter:
                                      revision=runtime.source.resolved_source_id),
         )
         self.pipe.load(skip_warmup=False)
+        check_attention_kernel(profile)
         print(f"[difflet serve] {self.spec.display_name} pipeline resident", flush=True)
         runner = ValidatedStageRunner(NeuronPipelineRunner(self), NeuronInitialPayload,
                                       self._final_payload)
@@ -533,6 +696,33 @@ class NeuronServingStageAdapter:
         smoke, self._smoke = self._smoke, None
         if smoke is not None:
             smoke.cleanup()
+
+
+def export_attention_environment(profile: ServingProfile) -> None:
+    """Set ``DIFFLET_EXP_ATTN_CONSTMAX`` for ``--attention const-max`` in the serving parent,
+    before the ranks are spawned: the attention module reads it once, at import, so a rank
+    cannot pick it up later. A variable already exported without the flag is refused: the
+    ranks would run const-max under a profile (and identity) that says cte."""
+    if profile.attention == "const-max":
+        os.environ[_CONSTMAX_ENV] = "1"
+    elif os.environ.get(_CONSTMAX_ENV) == "1":
+        raise feature_not_supported(
+            f"{_CONSTMAX_ENV}=1 is set but the profile's attention is cte: pass "
+            f"--attention const-max (the profile records it) or unset {_CONSTMAX_ENV}")
+
+
+def check_attention_kernel(profile: ServingProfile) -> None:
+    """After a rank has loaded, refuse a const-max mismatch between the profile and the
+    attention module, which read the variable at import: a rank that imported it before the
+    variable was set would otherwise run cte silently under a const-max profile."""
+    from difflet.backends.neuron.ops_impl import attention
+
+    want = profile.attention == "const-max"
+    if bool(attention._CONSTMAX) != want:
+        raise RuntimeError(
+            f"the neuron attention module runs {'const-max' if attention._CONSTMAX else 'cte'} "
+            f"but the serving profile asks for {'const-max' if want else 'cte'}: "
+            f"{_CONSTMAX_ENV} must be set before the rank imports it")
 
 
 def _export_rank_environment(profile: ServingProfile) -> None:

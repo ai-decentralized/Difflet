@@ -6,9 +6,8 @@ run. Hardware: NVIDIA RTX PRO 6000 Blackwell (Server and Workstation editions, 9
 NVLink), torch 2.11.0+cu128; Flux with two replicas on 2 × A100 80 GB. Wan 2.1's six-seed accuracy
 against diffusers and its speed are from one A100 80 GB (SXM4); its DiT parity, its Python, CLI,
 staged-CLI, `--dp 2`, `--cfg-parallel` and HTTP cells, its fused-against-unfused comparison and
-Wan 2.2's checks with the fused eager blocks are from H200s. The `--dp 2` table for
-HunyuanVideo (original), HunyuanVideo 1.5 and LTX-2 is from two H200 141 GB, and for MiniMax-H3
-from two B200 180 GB.
+Wan 2.2's checks with the fused eager blocks are from H200s. The video models' `--dp 2` and
+`serve --dp-degree 2` tables are from two H200 141 GB, and from two B200 180 GB for MiniMax-H3.
 
 Statuses: **PASS** (ran end to end) / **LIMIT** (works with a documented constraint) / **N/A**
 (refused by design) / **NOT MEASURED** (not refused, not run).
@@ -25,7 +24,7 @@ Statuses: **PASS** (ran end to end) / **LIMIT** (works with a documented constra
 | `--torch-compile` | PASS | PASS | PASS | PASS |
 | `--teacache-cadence N` | PASS | N/A | N/A | N/A |
 | `--dp 2 --requests` | PASS, byte-identical | PASS on 2 × A100, byte-identical; NOT MEASURED on two PRO 6000s | PASS, bit-identical | PASS, bit-identical |
-| `serve --dp-degree 2` | PASS | PASS on 2 × A100 | N/A: the video service runs one job at a time | N/A: the video service runs one job at a time |
+| `serve --dp-degree 2` | PASS | PASS on 2 × A100 | PASS on 2 × H200, frames bit-identical, 1.97× | PASS on 2 × H200, frames bit-identical, 1.99× |
 | `--cfg-parallel` (2 GPUs) | N/A: one pass per step | N/A: guidance-distilled | PASS, bit-identical | PASS, bit-identical |
 | `--dp` × `--cfg-parallel` | N/A | N/A | NOT MEASURED (needs 4 GPUs) | NOT MEASURED |
 | CP, TP, `--sp` | N/A: refused | N/A: refused | N/A: refused | N/A: refused |
@@ -116,8 +115,29 @@ on one card against the slower of the two replicas.
 | LTX-2 | 2 × H200 141 GB | 512×768×121, 40 | 159.5 s | 81.6 s | 1.95× |
 | MiniMax-H3 | 2 × B200 180 GB | 256×448×124, 50 | 45.0 s | 23.8 s | 1.89× |
 
-`serve --dp-degree` is refused for video models, because the video service runs one job at a
-time.
+## `serve --dp-degree 2` for the video models
+
+`difflet serve --dp-degree N` runs one video job on each replica, so N at once. Four requests (four
+prompts, seeds 0–3, a negative prompt on one where the model takes one) were sent at once as
+Videos API jobs to a one-card server on each card, then to a two-replica server (eager, BF16, torch
+2.11.0+cu128). The two-replica server had two jobs in progress at once, its replicas ran on
+different GPUs and served two requests each, and every served request's frames were `torch.equal`
+to the same request served by one card on that GPU. Frames are compared before the MP4 writer,
+which is not byte-deterministic. Times run from the first request sent to the last one completed,
+model load excluded.
+
+| Model | GPUs | Shape, steps | One card | `--dp-degree 2` | Speedup |
+|---|---|---|---|---|---|
+| Wan 2.2 | 2 × H200 141 GB | 480×832×9, 40 | 83.9 s | 42.6 s | 1.97× |
+| Wan 2.1 | 2 × H200 141 GB | 480×832×9, 50 | 102.3 s | 51.4 s | 1.99× |
+| HunyuanVideo (original) | 2 × H200 141 GB | 320×512×61, 50 | 207.3 s | 104.1 s | 1.99× |
+| HunyuanVideo 1.5 | 2 × H200 141 GB | 480×832×33, 50 | 155.3 s | 78.4 s | 1.98× |
+| LTX-2 | 2 × H200 141 GB | 512×768×121, 40 | 169.7 s | 85.7 s | 1.98× |
+| MiniMax-H3 | 2 × B200 180 GB | 256×448×124, 50 | 45.5 s | 23.8 s | 1.91× |
+
+MiniMax-H3's frames, audio and sample rate were all compared. Its requests take about 11 s each,
+so the fixed per-job cost (writing the MP4 with its audio track, and the client polling) weighs
+more and its speedup is the lowest of the six.
 
 ## Remaining qualification
 

@@ -103,7 +103,7 @@ Which features each model supports today. ✅ = supported · ⚠️ = supported 
 - **CP — ring** — context parallelism with ring attention (`--cp-degree N --cp-mode ring`). Lower memory than all-gather for long sequences. Within one instance at CP ≤ 4, gather-KV with const-max attention measured faster for Qwen-Image and HunyuanVideo 1.5 (by ~9% on Trn3); ring was within 2% for Wan 2.2.
 - **CP — ulysses** — context parallelism with head-sharded attention (`--cp-mode ulysses`). Needs the model's head count divisible by `tp_degree × cp_degree`.
 - **SP** — Megatron-style sequence parallelism (`--sp`). Shards the norm/modulation/residual regions along the sequence axis across the existing tensor-parallel group; `world_size` is unchanged. Mutually exclusive with `--cp-degree > 1`.
-- **CFG-parallel** — splits the conditional/unconditional CFG passes across 2 data-parallel ranks (`--cfg-parallel`). Only meaningful for true two-pass classifier-free guidance, not working for distilled guidance.
+- **CFG-parallel** — splits the conditional/unconditional CFG passes across 2 data-parallel ranks (`--cfg-parallel`). Only meaningful for true two-pass classifier-free guidance, not working for distilled guidance. `difflet serve` runs it on the native neuron backend for Wan 2.1 and LTX-2 (e.g. `--tp-degree 2 --cfg-parallel`, one device).
 - **DP** — data-parallel replicas (`--dp N`). A router spawns N full model copies on disjoint core ranges or GPUs and distributes requests across them; use `--mode throughput` or `--mode mixed` for a preset.
 - **CLI generation** — generate media with `difflet run` or `download → compile → generate`. MiniMax-H3 exports video and stereo audio together in one MP4.
 - **Multi-shape compile** — one bucketed artifact covering several request shapes (`--shapes 320x512x61,320x512x33`), sharing a single weight copy on device. `difflet serve --shapes` serves all of them from one resident worker.
@@ -122,12 +122,12 @@ see the per-model limits below.
 |---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
 | FLUX.1-dev | ✅ image | ✅ image | ✅ | ❌ | ✅ ² | — ¹ | ❌ | ❌ |
 | Qwen-Image | ✅ image | ⚠️ image ³ | ✅ | ✅ | ✅ | — ⁴ | ❌ | ❌ |
-| Wan 2.2 | ✅ video | ✅ video | ✅ | ❌ | ⚠️ ⁵ | ✅ ⁶ | ❌ | ❌ |
-| Wan 2.1 ¹¹ | ✅ video | ✅ video | ✅ | ❌ | ⚠️ ⁵ | ✅ ⁶ | ❌ | ❌ |
-| HunyuanVideo (original) | ✅ video ⁷ | ✅ video ⁷ | ✅ ⁷ | ❌ | ⚠️ ⁵ | — ¹ | ❌ | ❌ |
-| LTX-2 | ✅ video ⁸ | ✅ video ⁸ | ✅ ⁸ | ❌ | ⚠️ ⁵ | ✅ ¹² | ❌ | ❌ |
-| HunyuanVideo 1.5 | ✅ video ⁹ | ✅ video ⁹ | ✅ ⁹ | ❌ | ⚠️ ⁵ | ❌ | ❌ | ❌ |
-| MiniMax-H3 | ✅ video + audio ¹⁰ | ✅ video + audio ¹⁰ | ✅ | ❌ | ⚠️ ⁵ | — ¹⁰ | ❌ | ❌ |
+| Wan 2.2 | ✅ video | ✅ video | ✅ | ❌ | ✅ ⁵ | ✅ ⁶ | ❌ | ❌ |
+| Wan 2.1 ¹¹ | ✅ video | ✅ video | ✅ | ❌ | ✅ ⁵ | ✅ ⁶ | ❌ | ❌ |
+| HunyuanVideo (original) | ✅ video ⁷ | ✅ video ⁷ | ✅ ⁷ | ❌ | ✅ ⁵ | — ¹ | ❌ | ❌ |
+| LTX-2 | ✅ video ⁸ | ✅ video ⁸ | ✅ ⁸ | ❌ | ✅ ⁵ | ✅ ¹² | ❌ | ❌ |
+| HunyuanVideo 1.5 | ✅ video ⁹ | ✅ video ⁹ | ✅ ⁹ | ❌ | ✅ ⁵ | ❌ | ❌ | ❌ |
+| MiniMax-H3 | ✅ video + audio ¹⁰ | ✅ video + audio ¹⁰ | ✅ | ❌ | ✅ ⁵ | — ¹⁰ | ❌ | ❌ |
 
 An option the GPU backend does not support is refused with a message naming it, not ignored.
 TeaCache (adaptive), TAEF1, and `--host-vae` are refused on GPUs for these models.
@@ -139,10 +139,11 @@ TeaCache (adaptive), TAEF1, and `--host-vae` are refused on GPUs for these model
 3. `difflet serve` handles one request at a time. A second concurrent request gets `429`
    after the 30 s queue timeout. Use `serve --dp-degree N` for concurrency.
 4. Qwen-Image runs one transformer pass per step, so there is no CFG branch to split.
-5. `--dp N --requests` works, with output bit-identical to one GPU. HunyuanVideo (original),
-   HunyuanVideo 1.5 and LTX-2 were measured with two replicas on two H200 141 GB, and
-   MiniMax-H3 on two B200 180 GB. `serve --dp-degree` does not apply, because the video service
-   runs one job at a time.
+5. `--dp N --requests` and `serve --dp-degree N` work, with frames bit-identical to one GPU.
+   `serve --dp-degree N` runs N video jobs at once, one per GPU: with two replicas on two H200
+   141 GB (MiniMax-H3: two B200 180 GB), four concurrent requests finished 1.91–1.99× faster
+   than on one card. `--dp 2 --requests` was measured for HunyuanVideo (original), HunyuanVideo
+   1.5 and LTX-2 on two H200 141 GB, and for MiniMax-H3 on two B200 180 GB.
 6. Two GPUs under `torchrun`, `difflet run` only. Output is bit-identical to one GPU.
 7. Single-GPU BF16 support for `hunyuanvideo-community/HunyuanVideo`.
    Eager and compiled Python, CLI and HTTP generation were verified at 320×512×61,
@@ -202,7 +203,7 @@ Measured timings against stock diffusers, and the full pass/limit matrix, are in
 | Qwen-Image | ✅ image | ✅ | ✅ | ✅ | ✅ image | ✅ |
 | Wan 2.2 / 2.1 | ✅ video | ✅ | ✅ | ✅ | ✅ video ¹² | ✅ |
 | HunyuanVideo | ✅ video | ✅ | ✅ | ✅ | ✅ video | ✅ |
-| HunyuanVideo 1.5 | ⚠️ video ¹⁶ | ❌ | ⚠️ ¹⁷ | ✅ | ❌ | ✅ |
+| HunyuanVideo 1.5 | ⚠️ video ¹⁶ | ❌ | ⚠️ ¹⁷ | ✅ | ✅ video ¹⁸ | ✅ |
 | LTX-2 | ✅ video | ❌ | ✅ | ✅ | ✅ video | ✅ |
 | MiniMax-H3 | ✅ video + stereo audio | ❌ | ❌ | ❌ | ❌ | ❌ |
 
@@ -300,12 +301,13 @@ reference for all seven models).
 9. Guidance-distilled model (single forward pass with the guidance scale baked into the timestep embedding) — there is no second CFG branch to split.
 10. `tp2 cp2` with gather-KV hits a `neuronx-cc` internal error (`NCC_INLA001` / `NCC_IBIR243`) on the CP-degree-2 DiT graph; ulysses CP and `tp4 --sp` are the working multi-core paths. See [DEVELOPER.md](DEVELOPER.md).
 11. DP works, but on a 4-core `trn2.3xlarge` each 2-core replica runs out of HBM loading the compiled VAE at the default 320×512×61 shape. Use a smaller shape or a host with more cores per replica.
-12. Wan 2.1 is the qualified serving checkpoint. Wan 2.2 can be started for experiments but its dual-transformer path has not passed resident-serving acceptance.
+12. On the native backend (`DIFFLET_BACKEND=neuron`) Wan 2.2 A14B serves with both experts resident: the low-noise expert takes over below the checkpoint's `boundary_ratio`, with the request's `guidance_scale_2`. At 480×832×81 the two experts do not fit one trn3 device (four cores), even in MXFP8, so serve it on eight cores of two directly linked devices (for example `NEURON_RT_VISIBLE_CORES=40-47`, devices 10 and 11) with `--tp-degree 8 --sp`; MXFP8 is limited to `--tp-degree` 4 or less there (the FFN's K, 13824, must split into multiples of 128). On the other backends Wan 2.1 is the qualified serving checkpoint.
 13. MiniMax-H3 supports the Trainium four-stage CLI at TP4 and CP1: text and DiT use four cores, and each VAE uses one core. The verified end-to-end shape is **256×448×124**; pass `--height 256 --width 448 --num-frames 124`. The registry default **768×1344×124** is not qualified on `trn2.3xlarge`: the standard DiT graph exceeds device memory, and compilation with precomputed AdaLN exceeded host memory. The 640×1152×124 DiT compiled successfully but has not been verified end to end. Python API generation, resident serving, DP, JSONL batching, multi-shape compilation, and TeaCache are not supported for H3. See the [verification](docs/design/minimax_h3/01_e2e_reverification_2026-09-30.md) and [bring-up handoff](docs/design/minimax_h3/00_trainium_bringup_handoff.md).
 14. Native backend (`--backend neuron`) only. The model always carries a padded-text attention mask, which the joint const-max ring kernel applies at run time; the Trainium (AoT) backend's ring kernel has no text-mask path, so it refuses `--cp-mode ring` (for HunyuanVideo 1.5 before any stage launches). Layers whose const-max calibration exceeds its gap limit run the running-max ring instead of the const-max kernel.
 15. `--tp-degree 4 --sp` needs the image token count divisible by 4. It works at 320×512×61; at the default 480×848×121 it is refused before compile, so use the default `--tp-degree 2 --cfg-parallel` there.
 16. The DiT runs on the NeuronCores; the VAE decodes on the host by default (diffusers' tiled decoder in fp32), because the compiled decoder does not build on neuronx-cc 2.26 (`--device-vae` opts into it). The host decode takes about 7 minutes at 320×512×61 and about 45 minutes at 480×848×121. Verified on device: TP2, TP2 × CFG2, TP4, TP4 + SP, TP2 × CP2 (ulysses and gather_kv), DP, JSONL batches and the default shape; see [docs/verification/hv15-aot-evidence.md](docs/verification/hv15-aot-evidence.md).
 17. Available but not recommended for HunyuanVideo 1.5: the calibration signal is weak and the output is visibly degraded, and the probe loads a second copy of the DiT weights, so it does not fit at the default shape. Use `--teacache-cadence 2` (20 of 50 steps skipped, about 40% less denoise time).
+18. Native backend (`DIFFLET_BACKEND=neuron`) only. `difflet serve` runs the CLI's encode, transformer and vae stages in one resident process per rank: the Qwen2.5-VL/ByT5 encoders on rank 0's host, the DiT on every rank, the VAE's tiles decoded across all the ranks (bit-identical to one core; on a cold cache rank 0 first builds the decoder's kernels on its own core). Default `--tp-degree 2 --cfg-parallel` at 480×848×121 on one trn3 device; `--attention const-max` and `--teacache-cadence 2` are served, `--quant mxfp8` is not (no default MXFP8 target table).
 
 Context parallelism (`--cp-degree > 1`) and CFG-parallel both consume the data-parallel lanes, so they are mutually exclusive, except for HunyuanVideo-1.5 on the native `--backend neuron` path, which runs `--tp-degree 2 --cfg-parallel --cp-degree 2` on 8 cores; each is mutually exclusive with `--sp`. `world_size = dp × (2 if cfg-parallel else 1) × cp_degree × tp_degree`; `--sp` leaves it unchanged. `difflet plan --model-id <id>` lists the combinations your host can run.
 
@@ -499,7 +501,8 @@ serving profile owns all four cores on a `trn2.3xlarge`, so you cannot run two s
 server and a CLI generation, at the same time.
 
 On the PyTorch-native `neuron` backend (`DIFFLET_BACKEND=neuron`, e.g. trn3), FLUX.1-dev,
-Qwen-Image, Wan 2.1, HunyuanVideo and LTX-2 serve through `difflet/backends/neuron/serving.py`:
+Qwen-Image, Wan 2.1 and 2.2, HunyuanVideo 1.0 and 1.5 and LTX-2 serve through
+`difflet/backends/neuron/serving.py`:
 one resident pipeline per rank, the VAE decode in the same process, the primary rank writing the
 PNG or MP4 (LTX-2 without its audio track). Nothing is compiled ahead of time: the first start
 compiles at load into `--cache-dir`, later starts reuse it. Pin one server per device with
@@ -672,11 +675,12 @@ paths, and stage core counts are in [docs/cli-staged-commands.md](docs/cli-stage
 | `--total-cores N` | compile, generate, run | Core budget for validation (default: `NEURON_RT_NUM_CORES`) |
 | `--height/--width/--num-frames` | compile, generate, run, serve | Output shape (default: the model's registry shape) |
 | `--shapes HxWxF[,...]` | compile, generate, run, serve | Compile or serve several shapes from one bucketed artifact |
-| `--teacache-cadence N` | generate, run | Skip every N-th denoise step |
+| `--teacache-cadence N` | generate, run, serve | Skip every N-th denoise step (serve: TPU and the native neuron backend) |
 | `--teacache-speedup F`, `--teacache-calibration PATH` | generate, run, serve | Adaptive TeaCache target and calibration file |
-| `--teacache-online-delta ALPHA` | generate, run | Probe-free online-delta TeaCache |
+| `--teacache-online-delta ALPHA` | generate, run, serve | Probe-free online-delta TeaCache (serve: as `--teacache-cadence`) |
 | `--torch-compile` | generate, run, serve | CUDA backend only: `torch.compile` the DiT blocks (eager is the default) |
-| `--quant mxfp8` | compile, generate, run | `--backend neuron` on Trainium3: MXFP8 attention q/k/v and MLP linears (Qwen-Image, FLUX.1-dev) |
+| `--attention {cte,const-max}` | compile, generate, run, serve | `--backend neuron`: the DiT attention kernel; `const-max` uses each layer's committed score bound (FLUX.1-dev, Qwen-Image, Wan, HunyuanVideo, LTX-2) |
+| `--quant mxfp8` | compile, generate, run, serve | `--backend neuron` on Trainium3: MXFP8 DiT linears (Qwen-Image, FLUX.1-dev, LTX-2, Wan, HunyuanVideo; HunyuanVideo-1.5 with `DIFFLET_QUANT_TARGETS`). `serve` writes the quantized checkpoint under `--cache-dir` at its first start and reuses it after |
 | `--prompt` | generate, run | Text prompt |
 | `--negative-prompt TEXT`, `--true-cfg-scale F` | generate, run | Qwen-Image on `--backend neuron`: opt-in true classifier-free guidance |
 | `--requests FILE` | generate, run | JSONL batch file, one request per line |

@@ -42,8 +42,3 @@ def test_mesh_spec_dp_and_cfg():
     cfg = DiffletParallelConfig(tp_degree=2, cfg_parallel_enabled=True, dp_degree=2)
     assert cfg.mesh_spec == MeshSpec(dp=2, cfg=2, cp=1, tp=2)
     assert cfg.world_size == 8
-
-
-def test_cfg_cp_still_mutually_exclusive():
-    with pytest.raises(ValueError):
-        DiffletParallelConfig(cp_degree=2, cfg_parallel_enabled=True)

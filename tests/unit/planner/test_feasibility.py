@@ -127,7 +127,8 @@ def test_sp_and_cp_are_mutually_exclusive():
     assert "mutually exclusive" in reason
 
 
-def test_cp_and_cfg_are_mutually_exclusive():
+def test_cp_and_cfg_are_mutually_exclusive(monkeypatch):
+    monkeypatch.setenv("DIFFLET_BACKEND", "cpu")  # a backend without the composing mesh
     kind, reason = _reason(_report("wan"), "tp1cp2cfg")
     assert kind == "exclusivity"
     assert "mutually exclusive" in reason

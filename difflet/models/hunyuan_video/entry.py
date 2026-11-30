@@ -74,9 +74,19 @@ def create_hunyuan_video15_application(
     backend: str = "trainium",
     **kwargs: Any,
 ) -> Any:
+    if backend == "neuron":
+        # TorchNeuron, one process per NeuronCore (difflet serve): the CLI's encode, transformer
+        # and vae stages in each rank (the encode on rank 0's host, the VAE tiles over the ranks).
+        from difflet.backends.neuron.hunyuan_video15.application import (
+            TorchNeuronHunyuanVideo15Application,
+        )
+
+        return TorchNeuronHunyuanVideo15Application(
+            model_path=model_path, parallel=parallel, dtype=dtype, shape=shape, **kwargs
+        )
     if backend != "trainium":
         raise NotImplementedError(
-            f"HunyuanVideo 1.5 currently supports only the trainium backend, got {backend!r}"
+            f"HunyuanVideo 1.5 supports the trainium and neuron backends, got {backend!r}"
         )
     if parallel.cp_degree > 1 and parallel.cp_mode == "ring":
         # Same as HV1.0: the registry keeps ring for the native backend; only AOT rejects.

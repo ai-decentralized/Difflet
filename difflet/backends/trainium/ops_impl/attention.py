@@ -157,6 +157,12 @@ def cross_attention(q, k, v, *, scale: float | None = None, attention_mask=None,
     )
 
 
+def gather_kv_attention(q, k, v, *, scale: float, constmax_sigma=None):
+    """No gather-KV kernel on this backend: the caller all-gathers K/V and calls ``attention``."""
+    del q, k, v, scale, constmax_sigma
+    return None
+
+
 def ring_attention(q, k, v, *, scale: float, causal: bool = False):
     """Ring context-parallel self-attention via nkilib ring_attention_spmd_fwd.
 
@@ -569,6 +575,7 @@ def joint_ulysses_attention(
 __all__ = [
     "attention",
     "cross_attention",
+    "gather_kv_attention",
     "ring_attention",
     "joint_ring_attention",
     "ulysses_attention",

@@ -60,8 +60,6 @@ def resolve_serving_model(options: ServeOptions) -> ResolvedServingModel:
                 f"checkpoint {options.model_id!r} is not served on the "
                 f"{platform.display_name} backend yet; served for {entry.name}: {allowed}"
             )
-        # Before the GPU count: a video model cannot use replicas on any box.
-        _refuse_video_replicas(int(options.replicas), metadata)
         if options.teacache_calibration and options.teacache_speedup is None:
             # The profile keeps no calibration without a speedup, so the file would be ignored
             # silently; the GPU CLI refuses it by name the same way.
@@ -122,6 +120,8 @@ def resolve_serving_model(options: ServeOptions) -> ResolvedServingModel:
         teacache_speedup=options.teacache_speedup,
         teacache_calibration=options.teacache_calibration,
         torch_compile=bool(getattr(options, "torch_compile", False)),
+        attention=getattr(options, "attention", None),
+        quant=getattr(options, "quant", None),
     )
     if on_gpu and entry.name == "hunyuan_video":
         from difflet.backends.cuda.hunyuan_video.serving import resolve_clip_profile
@@ -175,20 +175,6 @@ def _refuse_unsupported_replicas(dp_degree: int, platform) -> None:
         )
 
 
-def _refuse_video_replicas(dp_degree: int, metadata: ServingModelMetadata) -> None:
-    """``--dp-degree N > 1`` for a video model on CUDA: the video service
-    dispatches one video job at a time, so every replica past the first would only hold a GPU."""
-    if dp_degree <= 1 or metadata.output_modality != "video":
-        return
-    from difflet.serving.errors import feature_not_supported
-
-    raise feature_not_supported(
-        f"--dp-degree {dp_degree}: {metadata.model_type} serves video, and the video service "
-        "runs one video job at a time, so a second resident replica would sit idle; serve "
-        "with one replica (a concurrent video dispatcher is a follow-up)"
-    )
-
-
 def _gpu_serving_metadata(entry_name: str, model_id: str, platform) -> ServingModelMetadata:
     from difflet.models.spec import gpu_model_spec, gpu_model_specs
 
@@ -224,6 +210,13 @@ def serving_output_modality(model_id: str) -> str:
     for metadata in _SERVING_METADATA.values():
         if normalized in metadata.checkpoint_ids:
             return metadata.output_modality
+    # A checkpoint only the native neuron backend serves (HunyuanVideo 1.5) has no registered
+    # metadata; the gateway, which runs on no backend, still has to know what it returns.
+    from difflet.backends.neuron.serving import NATIVE_SERVED_CHECKPOINTS, neuron_serving_metadata
+
+    for name, checkpoint_ids in NATIVE_SERVED_CHECKPOINTS.items():
+        if normalized in checkpoint_ids:
+            return neuron_serving_metadata(name).output_modality
     raise ValueError(f"{model_id!r} is not a servable checkpoint")
 
 

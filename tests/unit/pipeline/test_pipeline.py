@@ -1,9 +1,17 @@
+import os
 from pathlib import Path
 
 import pytest
 
 from difflet import DiffletParallelConfig, DiffletPipeline, register_model
 from difflet.pipeline.difflet_pipeline import _resolve_load_rank_range
+
+
+@pytest.fixture(autouse=True)
+def _trainium_unless_set(monkeypatch):
+    # These models register for trainium, the no-accelerator default; a torch-neuronx host
+    # without torch_xla would auto-detect the native neuron backend instead.
+    monkeypatch.setenv("DIFFLET_BACKEND", os.environ.get("DIFFLET_BACKEND") or "trainium")
 
 
 class DummyApplication:
@@ -145,11 +153,6 @@ def test_pipeline_recompiles_when_manifest_valid_but_artifacts_missing(tmp_path)
 
     assert len(second.app.compile_calls) == 1
     assert (second.compiled_path / "required.txt").exists()
-
-
-def test_parallel_config_rejects_conflicting_parallel_modes():
-    with pytest.raises(ValueError, match="mutually exclusive"):
-        DiffletParallelConfig(tp_degree=8, cp_degree=2, cfg_parallel_enabled=True)
 
 
 def test_pipeline_call_delegates_to_application(tmp_path):

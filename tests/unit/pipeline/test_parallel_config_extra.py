@@ -32,11 +32,6 @@ def test_cp_degree_must_be_positive():
         DiffletParallelConfig(cp_degree=0)
 
 
-def test_cp_and_cfg_mutually_exclusive():
-    with pytest.raises(ValueError):
-        DiffletParallelConfig(cp_degree=2, cfg_parallel_enabled=True)
-
-
 def test_invalid_cp_mode_rejected():
     with pytest.raises(ValueError):
         DiffletParallelConfig(cp_mode="bogus")

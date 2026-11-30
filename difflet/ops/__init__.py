@@ -13,6 +13,7 @@ _EXPORTS = {
     "cross_attention": ("attention", "cross_attention"),
     "ring_attention": ("attention", "ring_attention"),
     "joint_ring_attention": ("attention", "joint_ring_attention"),
+    "gather_kv_attention": ("attention", "gather_kv_attention"),
     "ulysses_attention": ("attention", "ulysses_attention"),
     "joint_ulysses_attention": ("attention", "joint_ulysses_attention"),
     "apply_rotary_emb": ("embeddings", "apply_rotary_emb"),
