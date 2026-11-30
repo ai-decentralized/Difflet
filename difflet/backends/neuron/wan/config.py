@@ -108,16 +108,16 @@ class NeuronWanConfig(WanTransformerConfig):
         spatial = int(self.vae_scale_factor_spatial)
         for name, patch in (("height", p_h), ("width", p_w)):
             value = int(getattr(self, name))
-            if value % (spatial * patch):
+            if value <= 0 or value % (spatial * patch):
                 raise ValueError(
-                    f"Wan compile {name}={value} must be divisible by "
+                    f"Wan compile {name}={value} must be a positive multiple of "
                     f"{spatial * patch} (vae {spatial}x, patch {patch})"
                 )
         temporal = int(self.vae_scale_factor_temporal)
-        if (int(self.num_frames) - 1) % temporal:
+        if int(self.num_frames) < 1 or (int(self.num_frames) - 1) % temporal:
             raise ValueError(
-                f"Wan num_frames={self.num_frames} must satisfy "
-                f"(num_frames - 1) % {temporal} == 0"
+                f"Wan num_frames={self.num_frames} must be {temporal}k+1 (the VAE's "
+                "causal temporal compression keeps the first frame)"
             )
         if self.latent_frames % p_t:
             raise ValueError(
