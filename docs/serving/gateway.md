@@ -21,7 +21,7 @@ Run these from the device venv: `up` starts each backend with the interpreter it
 ```bash
 difflet gateway up     --config fleet.yaml   # start the backends, one at a time
 nohup difflet gateway serve --config fleet.yaml > gateway.out 2>&1 &   # the endpoint
-difflet gateway status --config fleet.yaml   # model, device, port, status per backend
+difflet gateway status --config fleet.yaml   # model, backend, devices, port, status per backend
 difflet gateway down   --config fleet.yaml   # stop every backend
 difflet gateway page --api-base https://api.example.com --out site/index.html   # static page
 ```
@@ -72,7 +72,8 @@ models:
 | `model_id` | A checkpoint `difflet serve` serves (`model_id` with a trailing `/` routes the same) |
 | `devices` | The Neuron devices the backend gets, all their cores: a list, usually of one (`devices: [3]`; a bare `3` means the same). Several (`devices: [6, 7]`) run one backend on all of them, for a model whose layout needs more cores than one device has (Wan 2.2 A14B, `--tp-degree 8`); pick devices that are directly linked (`neuron-ls`'s connected devices; on trn3 the pairs 0+1, 2+3, …, 14+15), or the backend's first collective fails. No device may be in two entries. The former `device` key is refused with this hint |
 | `port` | The backend's port on `127.0.0.1` |
-| `cache_dir` | The backend's `--cache-dir`: compiled artifacts and generated videos |
+| `replicas` | Instead of `devices` and `port`: several backends of the model, `[{devices: [1], port: 8103}, {devices: [9], port: 8113}, ...]`, each with every other field of the entry. The gateway sends each request to the ready replica with the fewest requests running or waiting (the next one if it does not answer), the page and `/queue` show the model once with its replicas' queues added, and its estimated wait is that queue over its ready replicas. Replica N (from 2) runs as slug `<slug>-rN` with cache dir `<cache_dir>-rN`, whose entries link to the first replica's (compile cache, converted and quantized weights) except `serving/`, its own video storage: start the first replica alone when its caches are still to be built |
+| `cache_dir` | The backend's `--cache-dir`: compiled artifacts and generated videos (a replica's: see `replicas`) |
 | `serve_args` | Every other `difflet serve` flag; the shape flags here are what the page shows |
 | `slug` | Optional name of the working directory; default: the model id, lower-cased, with `/` and `.` as `-` |
 | `env` | Optional extra environment for this backend (`HF_HUB_CACHE`, `PYTHONPATH`, ...) |
@@ -89,9 +90,16 @@ positive integer, or the waits are not `notice_s <= suggest_s <= reject_s`.
 Each backend is started as
 
 ```text
-taskset -c <the device's NUMA-node CPUs> <python> -m difflet.cli.main serve \
+taskset -c <its CPU share> <python> -m difflet.cli.main serve \
   --model-id <model_id> --host 127.0.0.1 --port <port> --cache-dir <cache_dir> <serve_args>
 ```
+
+Its CPU share: the CPUs of its (first) device's NUMA node, split evenly among the fleet's backends
+on that node in file order, as runs of whole cores (a core with its hyper-thread siblings); the
+first `cores % backends` get one core more, and the shares do not overlap, so one model's host work
+(prompt encoders, decoders) never takes another's CPUs. Shares are computed over the whole file,
+so restarting one backend keeps every other's. On trn3 (devices 0-7 on node 1, 8-15 on node 0, 48
+cores each) seven backends on a node get 6-7 cores (12-14 CPUs) each.
 
 with the launcher's environment, then the entry's `env`, then these, which always win:
 `NEURON_RT_VISIBLE_CORES=<the device's cores>`, `DIFFLET_BACKEND=neuron`, `NEURON_NUMA_PIN=0`,
@@ -111,7 +119,7 @@ directory is put first on `PATH` when it is not on it already.
 | `GET /v1/videos/{id}`, `GET /v1/videos/{id}/content` | Asked of each video backend in turn; the first answer that is not `404` is returned |
 | `DELETE /v1/videos/{id}` | Cancels a video job, only for the client that created it through this gateway (its `X-Difflet-Client` id, else its IP) while the gateway tracks it; any other id answers `404 video_not_found`, as an unknown one. The backend cancels a queued job and refuses a running one (`409 video_in_progress`); a cancelled job stops counting against `limits.client_active` at once. The page's Cancel uses it; operators can delete any job on the backend's own port |
 | `GET /v1/videos?model=...` | That model's job list; `model` is required and removed before forwarding (`limit`, `after` pass through) |
-| `GET /v1/models` | Every configured model with `difflet_kind`, `difflet_devices` (a list), `difflet_shapes` (`HxW` or `HxWxF`) and `difflet_status` |
+| `GET /v1/models` | Every configured model, once, with `difflet_kind`, `difflet_devices` (every device of every replica), `difflet_replicas` (each replica's devices), `difflet_shapes` (`HxW` or `HxWxF`) and `difflet_status` (its best replica's: ready, recovering, loading, down) |
 | `GET /ready` | `200` when every model is ready, else `503`; the body lists each model's status |
 | `GET /health` | `200` while the gateway runs |
 | `GET /ui/models` | The page's model list (`id`, `label`, `kind`, `devices`, `shapes`, `status`, default `steps` and `guidance`, `estimate`), plus `wait` and `limits` |
@@ -242,10 +250,12 @@ Every threshold the page and the messages show is the configured value, not a fi
   passes (24 h for videos). An image has no queue timeout unless `--queue-timeout` sets one: it
   waits until its `--request-timeout` (300 s) ends it with `504`. Different models run in parallel.
 - A backend serves only the shapes it was started with; any other gets `profile_mismatch`.
-- One backend per model, and no queue in the gateway.
+- No queue in the gateway: a model's requests queue in its backends, spread over its replicas
+  when they are sent; a request queued on one replica does not move to another that frees up.
 - A `difflet serve` process that dies stays down until `up` is run again (`difflet serve` does
   restart its own worker after a worker failure).
-- All backends on one NUMA node share its CPUs, and each worker rank sizes its thread count from
-  the host's CPU count, so host-side stages of several models running at once (text encoders, a
-  host VAE) contend for CPUs.
+- Each backend has its own CPU share, so a model's host work runs on fewer CPUs than a whole
+  node: a backend alone on the host is slower on its host-side stages than with the whole node,
+  and faster than when every model shares it (the 2026-11-29 load test: FLUX took 22 s instead of
+  8.5 s per image with six backends on one node's CPUs).
 - Linux only: the launcher uses `taskset` and `/proc`.

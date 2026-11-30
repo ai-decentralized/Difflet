@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -537,6 +538,7 @@ def test_ui_models_lists_the_page_models_with_live_status(tmp_path, backends):
     assert body["limits"] == {"client_active": 1, "client_per_hour": 5, "ip_per_hour": 2000}
     flux, hv, ltx = body["models"]
     assert flux == {"id": FLUX, "label": "FLUX.1-dev", "kind": "image", "devices": "0",
+                    "replicas": 1,
                     "shapes": [[1024, 1024, None]], "status": "ready", "steps": 28,
                     "guidance": 3.5, "estimate": None}
     assert (hv["id"], hv["status"], hv["shapes"]) == (HV, "loading", [[320, 512, 61], [320, 512, 33]])
@@ -919,3 +921,150 @@ def test_image_job_routes_like_a_chat_completion(tmp_path, backends):
             assert state["error"]["code"] == "model_unavailable"
 
     asyncio.run(run())
+
+
+def _with_replicas(entry, *placements):
+    """``entry`` and one replica per (devices, port), as a fleet file's ``replicas`` makes them."""
+    return (entry,) + tuple(
+        replace(entry, devices=devices, port=port, replica=i, slug=f"{entry.slug}-r{i + 1}",
+                cache_dir=Path(f"{entry.cache_dir}-r{i + 1}"), shared_cache=entry.cache_dir)
+        for i, (devices, port) in enumerate(placements, start=1))
+
+
+def _replicated_config(tmp_path, **gateway):
+    image = ("--height", "1024", "--width", "1024")
+    return FleetConfig(host="0.0.0.0", port=8000, runs_dir=tmp_path, models=(
+        *_with_replicas(FleetEntry(FLUX, (0,), 8100, Path("/c/0"), image), ((8,), 8110)),
+        *_with_replicas(FleetEntry(HV, (3,), 8103, Path("/c/3"), ("--shapes", "320x512x61"),
+                                   estimate=(10, 1.0)), ((9,), 8113))), **gateway)
+
+
+def _listing(*statuses):
+    return httpx.Response(200, json={"data": [{"id": f"video_gen_{i}", "status": s}
+                                              for i, s in enumerate(statuses)]})
+
+
+def test_a_video_goes_to_the_replica_with_the_fewest_jobs_and_counts_per_model(
+        tmp_path, backends):
+    backends.routes[(8103, "GET", "/v1/videos")] = _listing("queued", "in_progress")
+    backends.routes[(8113, "GET", "/v1/videos")] = _listing()
+    backends.routes[(8113, "POST", "/v1/videos")] = httpx.Response(200, json={"id": "video_gen_b"})
+    client = _client(tmp_path, backends, config=_replicated_config(tmp_path),
+                     statuses={FLUX: "ready", HV: "ready"})
+    body, ctype = _multipart([("model", HV), ("prompt", "x")])
+    made = client.post("/v1/videos", content=body, headers={"Content-Type": ctype})
+    assert made.status_code == 200 and made.json()["id"] == "video_gen_b"
+    assert [r.url.port for r in backends.seen if r.method == "POST"] == [8113]
+    assert client.get("/queue").json()["models"] == {FLUX: 0, HV: 2}  # both replicas' jobs
+    models = {m["id"]: m for m in client.get("/v1/models").json()["data"]}
+    assert list(models) == [FLUX, HV]  # one row per model
+    assert models[HV]["difflet_devices"] == [3, 9]
+    assert models[HV]["difflet_replicas"] == [[3], [9]]
+    ui = {m["id"]: m for m in client.get("/ui/models").json()["models"]}
+    assert (ui[HV]["devices"], ui[HV]["replicas"]) == ("3, 9", 2)
+    assert (ui[FLUX]["devices"], ui[FLUX]["replicas"]) == ("0, 8", 2)
+
+
+def test_held_requests_spread_over_a_models_replicas(tmp_path):
+    release = asyncio.Event()
+    ports = []
+
+    async def backend(request: httpx.Request) -> httpx.Response:
+        await request.aread()
+        if request.url.path != "/v1/chat/completions":
+            return httpx.Response(404, json=NOT_FOUND)
+        ports.append(request.url.port)
+        await release.wait()
+
+        async def answer():  # streamed like a real socket, as the Backends fixture does
+            yield json.dumps(IMAGE_ANSWER).encode()
+
+        return httpx.Response(200, headers={"content-type": "application/json"}, content=answer())
+
+    async def ready():
+        return {FLUX: "ready", HV: "ready"}
+
+    app = create_gateway_app(_replicated_config(tmp_path), status_fn=ready,
+                             client=httpx.AsyncClient(transport=httpx.MockTransport(backend)))
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://gw") as client:
+            async def sent(n):
+                async def check():
+                    return len(ports) >= n
+                return check
+
+            first = asyncio.create_task(client.post("/v1/chat/completions", json=_chat(),
+                                                    headers=_as("me-123456")))
+            assert await _until(await sent(1))
+            second = asyncio.create_task(client.post("/v1/chat/completions", json=_chat(),
+                                                     headers=_as("you-123456")))
+            assert await _until(await sent(2))
+            assert ports == [8100, 8110]  # the second went to the idle replica
+            release.set()
+            assert [(await t).status_code for t in (first, second)] == [200, 200]
+
+    asyncio.run(run())
+
+
+def test_a_replica_that_does_not_answer_is_skipped(tmp_path, backends):
+    backends.routes[(8110, "POST", "/v1/chat/completions")] = httpx.Response(200, json={"ok": 1})
+    backends.down.add(8100)
+    client = _client(tmp_path, backends, config=_replicated_config(tmp_path),
+                     statuses={FLUX: "ready", HV: "ready"})
+    assert client.post("/v1/chat/completions", json=_chat()).status_code == 200
+    assert [r.url.port for r in backends.seen if r.method == "POST"] == [8100, 8110]
+    backends.down.add(8110)
+    assert _code(client.post("/v1/chat/completions", json=_chat())) == "model_unavailable"
+
+
+def test_ready_replicas_go_first_and_a_model_is_as_ready_as_its_best_replica(
+        tmp_path, backends, monkeypatch):
+    async def states(config, client):
+        return {"black-forest-labs-flux-1-dev": "loading",
+                "black-forest-labs-flux-1-dev-r2": "ready",
+                "hunyuanvideo-community-hunyuanvideo": "down",
+                "hunyuanvideo-community-hunyuanvideo-r2": "recovering"}
+
+    monkeypatch.setattr(gateway_app, "backend_statuses", states)
+    backends.routes[(8110, "POST", "/v1/chat/completions")] = httpx.Response(200, json={"ok": 1})
+    app = create_gateway_app(_replicated_config(tmp_path),
+                             client=httpx.AsyncClient(transport=httpx.MockTransport(backends)))
+    client = TestClient(app)
+    assert client.post("/v1/chat/completions", json=_chat()).status_code == 200
+    assert [r.url.port for r in backends.seen if r.method == "POST"] == [8110]
+    ui = {m["id"]: m["status"] for m in client.get("/ui/models").json()["models"]}
+    assert ui == {FLUX: "ready", HV: "recovering"}
+
+
+@pytest.mark.parametrize("queued,refused", [((3, 1), False), ((3, 3), True)])
+def test_the_wait_spreads_over_the_models_ready_replicas(tmp_path, backends, queued, refused):
+    hv_each = 10 + 1.0 * model_defaults(HV)[0]
+    config = _replicated_config(tmp_path, wait=Wait(1, 1, int(2.5 * hv_each)))
+    for port, n in zip((8103, 8113), queued):
+        backends.routes[(port, "GET", "/v1/videos")] = _listing(*["queued"] * n)
+    backends.routes[(8113, "POST", "/v1/videos")] = httpx.Response(200, json={"id": "video_gen_x"})
+    client = _client(tmp_path, backends, config=config, statuses={FLUX: "ready", HV: "ready"})
+    body, ctype = _multipart([("model", HV), ("prompt", "x")])
+    resp = client.post("/v1/videos", content=body, headers={"Content-Type": ctype})
+    if refused:  # 6 ahead over 2 replicas: 3 requests' time, over 2.5
+        assert _code(resp) == "model_busy"
+        assert resp.headers["retry-after"] == str(round(hv_each / 2))  # one finish saves half
+    else:  # 4 ahead over 2 replicas: 2 requests' time; one replica alone would refuse 3
+        assert resp.status_code == 200
+        assert [r.url.port for r in backends.seen if r.method == "POST"] == [8113]
+
+
+def test_a_video_list_merges_the_replicas_newest_first(tmp_path, backends):
+    backends.routes[(8103, "GET", "/v1/videos")] = httpx.Response(200, json={
+        "object": "list", "has_more": False,
+        "data": [{"id": "a", "created_at": 30}, {"id": "b", "created_at": 10}]})
+    backends.routes[(8113, "GET", "/v1/videos")] = httpx.Response(200, json={
+        "object": "list", "has_more": False, "data": [{"id": "c", "created_at": 20}]})
+    client = _client(tmp_path, backends, config=_replicated_config(tmp_path),
+                     statuses={FLUX: "ready", HV: "ready"})
+    listed = client.get("/v1/videos", params={"model": HV, "limit": 2}).json()
+    assert [j["id"] for j in listed["data"]] == ["a", "c"] and listed["has_more"] is True
+    everything = client.get("/v1/videos", params={"model": HV}).json()
+    assert [j["id"] for j in everything["data"]] == ["a", "c", "b"]

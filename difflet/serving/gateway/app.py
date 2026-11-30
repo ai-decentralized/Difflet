@@ -7,7 +7,8 @@ still working closes the upstream request, so the backend cancels it.
 
 Generation submissions pass the fleet's limits first (``submit``): per client IP and per client
 per hour, ``limits.client_active`` requests at a time per client, and no model whose estimated wait
-is too long.
+is too long. A model on several backends (an entry's ``replicas``) sends each request to its ready
+backend with the fewest requests running or waiting (``pick``).
 
 An image job (``POST /v1/images/jobs``) is a chat completion the gateway holds itself: the client
 gets a job id at once and polls it, so a page behind a proxy that ends a request after ~100 s
@@ -43,7 +44,7 @@ from difflet.serving.gateway.fleet import FleetConfig, FleetEntry
 from difflet.serving.gateway.launcher import read_pid
 from difflet.serving.gateway.page import (_duration, entry_defaults, render_info, render_page,
                                           ui_models)
-from difflet.serving.gateway.status import Status, fleet_status
+from difflet.serving.gateway.status import Status, backend_statuses, model_statuses
 from difflet.serving.openai.api_server import _run_until_disconnect
 from difflet.serving.openai.serving_video import MAX_KEYFRAME_FORM_BODY_BYTES
 
@@ -153,12 +154,25 @@ def create_gateway_app(
         finally:
             await http.aclose()
 
-    async def statuses() -> dict[str, Status]:
-        return await (status_fn() if status_fn is not None else fleet_status(config, http))
+    async def backend_states() -> dict[str, Status]:
+        """Each backend's status, by slug."""
+        if status_fn is not None:  # a status per model: each of its backends has it
+            found = await status_fn()
+            return {e.slug: found.get(e.model_id, "down") for e in config.models}
+        return await backend_statuses(config, http)
 
-    #: Requests the gateway holds open per model (chat completions, /v1/videos/sync): a backend
-    #: answers them only when the generation ends, so each counts while it waits and while it runs.
-    inflight = {entry.model_id: 0 for entry in config.models}
+    async def statuses() -> dict[str, Status]:
+        """Each model's status: its best backend's."""
+        return model_statuses(config, await backend_states())
+
+    by_slug = {e.slug: e for e in config.models}
+    #: Requests the gateway holds open per backend (chat completions, image jobs,
+    #: /v1/videos/sync): a backend answers them only when the generation ends, so each counts
+    #: while it waits and while it runs.
+    inflight = {e.slug: 0 for e in config.models}
+    #: Async video submissions being sent per backend: counted until the backend's own list
+    #: shows the job, so parallel submissions spread over a model's replicas.
+    sending = {e.slug: 0 for e in config.models}
     # shortcut: the limits' state is in memory, so it resets when the gateway restarts and holds
     # for one gateway process only; move it to a shared store if the gateway is ever replicated.
     #: Times of the submissions a backend accepted (HTTP 200) in the last hour, per IP / client.
@@ -166,7 +180,7 @@ def create_gateway_app(
     client_accepted: dict[str, deque[float]] = {}
     #: Model ids of the requests each client has in the gateway now (held open, or being admitted).
     client_held: dict[str, list[str]] = {}
-    #: Async video jobs each client created: job id -> (model id, when).
+    #: Async video jobs each client created: job id -> (backend slug, when).
     client_jobs: dict[str, dict[str, tuple[str, float]]] = {}
     #: Image jobs by id, kept until _IMAGE_JOB_KEEP_S after they finish.
     image_jobs: dict[str, _ImageJob] = {}
@@ -189,7 +203,7 @@ def create_gateway_app(
                             headers=headers)
 
     def route(model, kind: str) -> FleetEntry:
-        served = ", ".join(e.model_id for e in config.models)
+        served = ", ".join(e.model_id for e in config.model_entries())
         if not isinstance(model, str) or not model:
             raise DiffletServingError(400, "model_required",
                                       f"the request must name its model; served: {served}")
@@ -271,28 +285,36 @@ def create_gateway_app(
         image_jobs.pop(job.id, None)
         return {"id": job.id, "object": "image.job.deleted", "deleted": True}
 
-    def start_image_job(request: Request, entry: FleetEntry, path: str, body: bytes, ip: str,
-                        key: str) -> JSONResponse:
-        """Create the job and send its request in the background; the job holds the client's
-        slot (``client_held``) and the model's ``inflight`` count until it ends."""
-        job = _ImageJob(id=f"image_job_{uuid.uuid4().hex}", key=key, model=entry.model_id,
+    def start_image_job(request: Request, backends: list[FleetEntry], path: str, body: bytes,
+                        ip: str, key: str) -> JSONResponse:
+        """Create the job and send its request in the background, to ``backends[0]`` (the next
+        one if it does not answer); the job holds the client's slot (``client_held``) and its
+        backend's ``inflight`` count until it ends."""
+        job = _ImageJob(id=f"image_job_{uuid.uuid4().hex}", key=key, model=backends[0].model_id,
                         created_at=int(time.time()))
         headers = [(k, v) for k, v in request.headers.raw if k.lower() not in _DROP_REQUEST]
         image_jobs[job.id] = job
-        inflight[entry.model_id] += 1
-        job.task = asyncio.create_task(run_image_job(job, entry, path, headers, body, ip))
+        inflight[backends[0].slug] += 1  # now, so a parallel submission's pick sees it
+        job.task = asyncio.create_task(run_image_job(job, backends, path, headers, body, ip))
         return JSONResponse(job.view())
 
-    async def run_image_job(job: _ImageJob, entry: FleetEntry, path: str, headers, body: bytes,
-                            ip: str) -> None:
+    async def run_image_job(job: _ImageJob, backends: list[FleetEntry], path: str, headers,
+                            body: bytes, ip: str) -> None:
+        backend = backends[0]
         try:
-            try:
-                resp = await http.post(entry.base_url + path, headers=headers, content=body)
-            except httpx.TransportError:
-                job.status, job.error = "failed", {
-                    "message": f"{entry.model_id} is not answering", "type": "server_error",
-                    "code": "model_unavailable"}
-                return
+            for i, backend in enumerate(backends):
+                if i > 0:  # the previous one did not answer: the count moves with the request
+                    inflight[backends[i - 1].slug] -= 1
+                    inflight[backend.slug] += 1
+                try:
+                    resp = await http.post(backend.base_url + path, headers=headers, content=body)
+                    break
+                except httpx.TransportError:
+                    if i == len(backends) - 1:
+                        job.status, job.error = "failed", {
+                            "message": f"{job.model} is not answering", "type": "server_error",
+                            "code": "model_unavailable"}
+                        return
             try:
                 answer = resp.json()
             except ValueError:
@@ -314,8 +336,8 @@ def create_gateway_app(
             raise
         finally:
             job.finished, job.task = monotonic(), None
-            inflight[entry.model_id] -= 1
-            release(job.key, entry.model_id)
+            inflight[backend.slug] -= 1
+            release(job.key, job.model)
 
     def release(key: str, model_id: str) -> None:
         held = client_held.get(key)
@@ -365,16 +387,21 @@ def create_gateway_app(
                     retry_after=max((s for m in ahead if (s := each(config.entry(m))) is not None),
                                     default=60.0))
             await check_wait(entry)
+            backends = await pick(entry)
             if job:
                 handed_over = True
-                return start_image_job(request, entry, path, body, ip, key)
-            if hold:
-                inflight[entry.model_id] += 1
-            try:
-                resp = await send(request, entry, path, body=body)
-            finally:
-                if hold:
-                    inflight[entry.model_id] -= 1
+                return start_image_job(request, backends, path, body, ip, key)
+            counter = inflight if hold else sending
+            for i, backend in enumerate(backends):
+                counter[backend.slug] += 1
+                try:
+                    resp = await send(request, backend, path, body=body)
+                    break
+                except DiffletServingError as exc:  # not answering: try the model's next backend
+                    if exc.code != "model_unavailable" or i == len(backends) - 1:
+                        raise
+                finally:
+                    counter[backend.slug] -= 1
             if resp.status_code == 200:
                 now = monotonic()
                 ip_accepted.setdefault(ip, deque()).append(now)
@@ -382,7 +409,7 @@ def create_gateway_app(
                 if not hold:  # an async video job: remember it until it finishes
                     raw = await _read_raw(resp)
                     if (job_id := _job_id(raw)) is not None:
-                        client_jobs.setdefault(key, {})[job_id] = (entry.model_id, now)
+                        client_jobs.setdefault(key, {})[job_id] = (backend.slug, now)
         finally:
             if not handed_over:
                 release(key, entry.model_id)
@@ -409,20 +436,52 @@ def create_gateway_app(
             return None
         return entry.estimate[0] + entry.estimate[1] * steps
 
+    async def ready_backends(entry: FleetEntry) -> int:
+        """How many of the model's backends are ready (at least 1: a wait is never divided by
+        0)."""
+        states = await polled_backends()
+        return max(1, sum(states.get(b.slug) == "ready" for b in config.backends(entry.model_id)))
+
+    async def model_wait(entry: FleetEntry) -> float | None:
+        """Seconds before a new request on the model starts, as the page estimates it: the
+        requests running or waiting on its backends, at its default steps, spread over its ready
+        backends. None without an estimate."""
+        seconds = each(entry)
+        if seconds is None:
+            return None
+        counts = await asyncio.gather(*map(active, config.backends(entry.model_id)))
+        return sum(counts) * seconds / await ready_backends(entry)
+
+    async def pick(entry: FleetEntry) -> list[FleetEntry]:
+        """The model's backends in the order a request tries them: ready ones first, then the
+        fewest requests running or waiting (with the ones being sent there now), then file
+        order."""
+        backends = config.backends(entry.model_id)
+        if len(backends) == 1:
+            return list(backends)
+        states = await polled_backends()
+        counts = await asyncio.gather(*map(active, backends))
+        load = {b.slug: n + sending[b.slug] for b, n in zip(backends, counts)}
+        return sorted(backends, key=lambda b: (states.get(b.slug) != "ready", load[b.slug],
+                                               b.replica))
+
     async def check_wait(entry: FleetEntry) -> None:
-        """Refuse ``entry`` when the requests ahead, at their default steps, take longer than
-        ``wait.reject_s``, naming up to two ready models of its kind with a shorter wait."""
+        """Refuse ``entry`` when the requests ahead, at their default steps over its ready
+        backends, take longer than ``wait.reject_s``, naming up to two ready models of its kind
+        with a shorter wait."""
         seconds = each(entry)
         if seconds is None:
             return
-        wait = await active(entry) * seconds
+        wait = await model_wait(entry)
         if wait <= config.wait.reject_s:
             return
         found = await statuses()
-        others = [e for e in config.models if e is not entry and e.kind == entry.kind
-                  and found.get(e.model_id) == "ready" and each(e) is not None]
-        waits = [n * each(e) for e, n in zip(others, await asyncio.gather(*map(active, others)))]
+        others = [e for e in config.model_entries() if e.model_id != entry.model_id
+                  and e.kind == entry.kind and found.get(e.model_id) == "ready"
+                  and each(e) is not None]
+        waits = await asyncio.gather(*map(model_wait, others))
         shorter = sorted((w, e.model_id) for e, w in zip(others, waits) if w < wait)[:2]
+        step = seconds / await ready_backends(entry)  # each finished request ahead saves this
         tip = ("Models with a shorter wait: " + ", ".join(
             f"{m} ({'no wait' if w == 0 else 'about ' + _duration(w)})" for w, m in shorter) + "."
             if shorter else "Try again later.")
@@ -431,7 +490,7 @@ def create_gateway_app(
             f"{entry.model_id} is too busy right now: the estimated wait is about "
             f"{_duration(wait)}, over {_duration(config.wait.reject_s)}. {tip}",
             # until enough requests ahead finish for the wait to drop under the threshold
-            retry_after=math.ceil((wait - config.wait.reject_s) / seconds) * seconds)
+            retry_after=math.ceil((wait - config.wait.reject_s) / step) * step)
 
     async def running_jobs(key: str) -> list[str]:
         """Model ids of the async video jobs ``key`` created that their backend still lists as
@@ -444,16 +503,15 @@ def create_gateway_app(
                 del jobs[job_id]
         # Only the jobs known before the listings are fetched: a job recorded meanwhile may be
         # newer than its listing.
-        known = list(jobs.items())
-        models = sorted({model for _, (model, _) in known})
-        listed = dict(zip(models, await asyncio.gather(
-            *(video_jobs(config.entry(m)) for m in models))))
+        known = [(job_id, slug) for job_id, (slug, _) in jobs.items() if slug in by_slug]
+        slugs = sorted({slug for _, slug in known})
+        listed = dict(zip(slugs, await asyncio.gather(*(video_jobs(by_slug[s]) for s in slugs))))
         running = []
-        for job_id, (model, _) in known:
-            if listed[model] is None:
+        for job_id, slug in known:
+            if listed[slug] is None:
                 continue
-            if listed[model].get(job_id) in _ACTIVE_JOB:
-                running.append(model)
+            if listed[slug].get(job_id) in _ACTIVE_JOB:
+                running.append(by_slug[slug].model_id)
             else:
                 jobs.pop(job_id, None)
         return running
@@ -472,9 +530,10 @@ def create_gateway_app(
         return None
 
     async def active(entry: FleetEntry) -> int:
-        """Requests running or waiting on ``entry``: the ones the gateway holds open, plus a video
-        backend's async jobs still queued or in progress (its own list, so API users count too)."""
-        count = inflight[entry.model_id]
+        """Requests running or waiting on the backend ``entry``: the ones the gateway holds open,
+        plus a video backend's async jobs still queued or in progress (its own list, so API users
+        count too)."""
+        count = inflight[entry.slug]
         if entry.kind == "video":  # a backend that does not answer has no visible queue
             jobs = await video_jobs(entry) or {}
             count += sum(1 for status in jobs.values() if status in _ACTIVE_JOB)
@@ -485,7 +544,23 @@ def create_gateway_app(
         entry = route(request.query_params.get("model"), "video")
         # The backend rejects query fields it does not know.
         query = urlencode([(k, v) for k, v in request.query_params.multi_items() if k != "model"])
-        return _relay(await send(request, entry, "/v1/videos", query=query))
+        backends = config.backends(entry.model_id)
+        if len(backends) == 1:
+            return _relay(await send(request, entry, "/v1/videos", query=query))
+        # shortcut: every replica's page merged newest first and cut to `limit`; `after` pages
+        # each replica's list on its own, so a merged list is exact only on its first page.
+        pages = []
+        for backend in backends:
+            resp = await send(request, backend, "/v1/videos", query=query)
+            raw = await _read_raw(resp)
+            if resp.status_code != 200:
+                return _relay(resp, raw)
+            pages.append(json.loads(raw))
+        data = sorted((j for p in pages for j in p.get("data", [])),
+                      key=lambda j: j.get("created_at") or 0, reverse=True)
+        limit = int(request.query_params.get("limit") or 0) or len(data)
+        return JSONResponse({"object": "list", "data": data[:limit],
+                             "has_more": len(data) > limit or any(p.get("has_more") for p in pages)})
 
     async def find_video(request: Request, path: str):
         """Ask each video backend in turn; job ids do not name their model."""
@@ -528,14 +603,21 @@ def create_gateway_app(
         return await find_video(request, f"/v1/videos/{quote(video_id, safe='')}/content")
 
     async def queue_counts() -> dict[str, int]:
-        counts = await asyncio.gather(*(active(entry) for entry in config.models))
-        return {e.model_id: n for e, n in zip(config.models, counts)}
+        """Per model, the requests running or waiting on all its backends."""
+        counts = await asyncio.gather(*(active(b) for b in config.models))
+        out = {e.model_id: 0 for e in config.model_entries()}
+        for backend, n in zip(config.models, counts):
+            out[backend.model_id] += n
+        return out
 
     # What every open page polls (/queue every 5 s, statuses every 15 s) is shared for a moment,
     # so a full venue of tabs costs the backends one probe round per interval, not one per tab.
     # The limit checks above read the backends directly.
     polled_statuses = _shared(_POLL_CACHE_S, statuses)
     polled_queue = _shared(_POLL_CACHE_S, queue_counts)
+    # pick and the waits read which replicas are ready from here: a backend that stopped
+    # meanwhile answers model_unavailable, and pick's caller tries the next one
+    polled_backends = _shared(_POLL_CACHE_S, backend_states)
 
     @app.get("/v1/models")
     async def models():
@@ -545,10 +627,11 @@ def create_gateway_app(
             "object": "model",
             "owned_by": "difflet",
             "difflet_kind": e.kind,
-            "difflet_devices": list(e.devices),
+            "difflet_devices": [d for b in config.backends(e.model_id) for d in b.devices],
+            "difflet_replicas": [list(b.devices) for b in config.backends(e.model_id)],
             "difflet_shapes": ["x".join(str(n) for n in s if n is not None) for s in e.shapes],
             "difflet_status": found.get(e.model_id, "down"),
-        } for e in config.models]}
+        } for e in config.model_entries()]}
 
     @app.get("/health")
     async def health():
@@ -557,7 +640,7 @@ def create_gateway_app(
     @app.get("/ready")
     async def ready():
         found = await polled_statuses()
-        all_ready = all(found.get(e.model_id) == "ready" for e in config.models)
+        all_ready = all(found.get(e.model_id) == "ready" for e in config.model_entries())
         return JSONResponse(status_code=200 if all_ready else 503, content={
             "status": "ready" if all_ready else "not_ready", "models": found})
 

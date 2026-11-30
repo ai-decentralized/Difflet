@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Mapping
 
 import httpx
 
@@ -39,7 +39,27 @@ async def backend_status(entry: FleetEntry, pid_file: Path, client: httpx.AsyncC
     return "ready" if isinstance(body, dict) and body.get("model") == entry.model_id else "down"
 
 
-async def fleet_status(config: FleetConfig, client: httpx.AsyncClient) -> dict[str, Status]:
+async def backend_statuses(config: FleetConfig, client: httpx.AsyncClient) -> dict[str, Status]:
+    """Each backend's status, by slug (a model's replicas each have their own)."""
     found = await asyncio.gather(*(backend_status(e, config.pid_file(e), client)
                                    for e in config.models))
-    return {e.model_id: s for e, s in zip(config.models, found)}
+    return {e.slug: s for e, s in zip(config.models, found)}
+
+
+#: Best first: a model's status is its best backend's, since it serves while any replica does.
+_RANK = ("ready", "recovering", "loading", "down")
+
+
+def model_statuses(config: FleetConfig, backends: Mapping[str, Status]) -> dict[str, Status]:
+    """Each model's status from its backends' (by slug): the best of them."""
+    out: dict[str, Status] = {}
+    for e in config.models:
+        status = backends.get(e.slug, "down")
+        if e.model_id not in out or _RANK.index(status) < _RANK.index(out[e.model_id]):
+            out[e.model_id] = status
+    return out
+
+
+async def fleet_status(config: FleetConfig, client: httpx.AsyncClient) -> dict[str, Status]:
+    """Each model's status (``model_statuses`` of ``backend_statuses``)."""
+    return model_statuses(config, await backend_statuses(config, client))
