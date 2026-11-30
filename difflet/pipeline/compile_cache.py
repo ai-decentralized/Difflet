@@ -204,6 +204,20 @@ def normalize_dtype(dtype: Any) -> str:
     return str(dtype).replace("torch.", "").lower()
 
 
+def torch_dtype(dtype: Any, default: Any = None) -> Any:
+    """``dtype`` as a ``torch.dtype``: one already, or its name in any spelling
+    ``normalize_dtype`` takes (``"bf16"``, ``"torch.float32"``). ``default`` stands in for
+    ``None`` / ``""``; anything else raises ``ValueError``."""
+    import torch  # lazy: torch-free paths import this module
+
+    if dtype is None or dtype == "":
+        dtype = default
+    resolved = getattr(torch, normalize_dtype(dtype), None)
+    if not isinstance(resolved, torch.dtype):
+        raise ValueError(f"unsupported dtype {dtype!r}; pass a torch.dtype or its name")
+    return resolved
+
+
 # ---------------------------------------------------------------------------
 # toolchain version capture
 # ---------------------------------------------------------------------------

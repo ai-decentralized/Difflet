@@ -16,6 +16,7 @@ from typing import Any
 import torch
 
 from difflet.common.tp_reduce import parse_tp_reduce_dtype
+from difflet.pipeline.compile_cache import torch_dtype
 
 try:
     from difflet.backends.trainium.core.config import NeuronConfig
@@ -451,16 +452,6 @@ def _hv15_text_layout(bundle: HunyuanVideo15DiTInputBundle) -> tuple[torch.Tenso
     )
 
 
-def _normalize_dtype(dtype: Any) -> torch.dtype:
-    if isinstance(dtype, torch.dtype):
-        return dtype
-    if dtype in {"bf16", "bfloat16", "torch.bfloat16"}:
-        return torch.bfloat16
-    if dtype in {"fp32", "float32", "torch.float32"}:
-        return torch.float32
-    raise ValueError(f"Unsupported HunyuanVideo dtype: {dtype!r}")
-
-
 class NeuronHunyuanVideoApplication(MultiComponentApplication):
     def __init__(
         self,
@@ -474,7 +465,7 @@ class NeuronHunyuanVideoApplication(MultiComponentApplication):
         super().__init__()
         self.model_path = model_path
         self.parallel = parallel
-        self.dtype = _normalize_dtype(dtype)
+        self.dtype = torch_dtype(dtype)
         self.model_version = str(kwargs.get("model_version", "1.0"))
         default_shape = (
             {"height": 480, "width": 848, "num_frames": 121}

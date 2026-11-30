@@ -1,5 +1,6 @@
 """Unit tests for difflet.pipeline.compile_cache."""
 
+import pytest
 import torch
 
 from difflet.pipeline.compile_cache import (
@@ -12,6 +13,7 @@ from difflet.pipeline.compile_cache import (
     normalize_dtype,
     read_manifest,
     toolchain_versions,
+    torch_dtype,
     write_manifest,
 )
 from difflet.pipeline.parallel_config import CandidateConfig, DiffletParallelConfig
@@ -42,6 +44,25 @@ def test_normalize_dtype_variants():
     assert normalize_dtype("weird") == "weird"
     # Last-resort stringify for exotic objects.
     assert normalize_dtype(123) == "123"
+
+
+def test_torch_dtype_aliases_unknown_and_default():
+    assert torch_dtype(torch.float16) is torch.float16
+    for name in ("bf16", "bfloat16", "torch.bfloat16", "BF16"):
+        assert torch_dtype(name) is torch.bfloat16
+    for name in ("fp32", "float32", "torch.float32"):
+        assert torch_dtype(name) is torch.float32
+    for name in ("fp16", "float16", "half"):
+        assert torch_dtype(name) is torch.float16
+    # Unknown raises, also for a caller with a default: TPU used to fall back to it.
+    for unknown in ("bfloat", "fp8", 123):
+        with pytest.raises(ValueError, match="unsupported dtype"):
+            torch_dtype(unknown, torch.float32)
+    # The default stands in for None / "" only; a caller without one refuses them.
+    assert torch_dtype(None, torch.float32) is torch.float32
+    assert torch_dtype("", torch.bfloat16) is torch.bfloat16
+    with pytest.raises(ValueError, match="unsupported dtype None"):
+        torch_dtype(None)
 
 
 def test_toolchain_versions_includes_python():

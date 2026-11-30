@@ -45,6 +45,16 @@ def test_entry_routes_tpu_to_the_tpu_application(snapshot):
     assert app.t5 is None and app.vae is None and app.teacache is None  # load_eager builds them
 
 
+def test_unknown_dtype_raises_instead_of_running_fp32(snapshot):
+    with pytest.raises(ValueError, match="unsupported dtype 'bfloat'"):
+        TpuFluxApplication(
+            model_path=str(snapshot),
+            parallel=DiffletParallelConfig(tp_degree=4),
+            dtype="bfloat",
+            shape={"height": 1024, "width": 1024},
+        )
+
+
 def test_entry_refuses_cp_on_tpu(snapshot):
     with pytest.raises(NotImplementedError, match="tp only"):
         create_flux_application(

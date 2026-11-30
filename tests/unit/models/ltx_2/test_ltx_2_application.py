@@ -1,6 +1,6 @@
 """CPU-only unit coverage for difflet.models.ltx_2.application.
 
-Covers dtype normalization, the dual-stream contract validator, transformer
+Covers the dual-stream contract validator, transformer
 config construction, the application skeleton (single/segmented/cfg-parallel),
 component declaration, and ``__call__`` dispatch. The Neuron transformer is
 built from a tiny diffusers config (no weights / no compile) or replaced with a
@@ -18,7 +18,6 @@ import torch
 from difflet.models.ltx_2.application import (
     LTX2DiTInputBundle,
     NeuronLTX2Application,
-    _normalize_dtype,
     create_ltx_2_transformer_config,
     validate_ltx_2_dit_inputs,
 )
@@ -120,14 +119,6 @@ def _bundle(config):
 # --------------------------------------------------------------------------- #
 # pure helpers
 # --------------------------------------------------------------------------- #
-def test_normalize_dtype_accepts_aliases_and_rejects_unknown():
-    assert _normalize_dtype(torch.bfloat16) == torch.bfloat16
-    assert _normalize_dtype("float32") == torch.float32
-    assert _normalize_dtype("bfloat16") == torch.bfloat16
-    with pytest.raises(ValueError, match="Unsupported LTX-2 dtype"):
-        _normalize_dtype("fp8")
-
-
 def test_as_model_inputs_order():
     config = _fake_config()
     inputs = _bundle(config).as_model_inputs()

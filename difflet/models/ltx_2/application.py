@@ -27,6 +27,7 @@ from difflet.models.ltx_2.contract import (  # noqa: F401 - re-exported
     LTX2DiTInputBundle,
     validate_ltx_2_dit_inputs,
 )
+from difflet.pipeline.compile_cache import torch_dtype
 from difflet.utils.diffusers_adapter import load_diffusers_config
 
 
@@ -71,16 +72,6 @@ def create_ltx_2_transformer_config(
     )
 
 
-def _normalize_dtype(dtype: Any) -> torch.dtype:
-    if isinstance(dtype, torch.dtype):
-        return dtype
-    if dtype in {"bf16", "bfloat16", "torch.bfloat16"}:
-        return torch.bfloat16
-    if dtype in {"fp32", "float32", "torch.float32"}:
-        return torch.float32
-    raise ValueError(f"Unsupported LTX-2 dtype: {dtype!r}")
-
-
 class NeuronLTX2Application(MultiComponentApplication):
     def __init__(
         self,
@@ -94,7 +85,7 @@ class NeuronLTX2Application(MultiComponentApplication):
         super().__init__()
         self.model_path = model_path
         self.parallel = parallel
-        self.dtype = _normalize_dtype(dtype)
+        self.dtype = torch_dtype(dtype)
         self.shape = {
             "height": int(shape.get("height") or LTX_2_DEFAULT_HEIGHT),
             "width": int(shape.get("width") or LTX_2_DEFAULT_WIDTH),

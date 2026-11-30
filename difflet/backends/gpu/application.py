@@ -42,6 +42,7 @@ from difflet.backends.gpu.policy import (
     gpu_platform,
     unsupported_parallel,
 )
+from difflet.pipeline.compile_cache import torch_dtype
 from difflet.platforms.base import PARALLEL_MODE_FLAGS, Platform
 
 logger = logging.getLogger(__name__)
@@ -320,16 +321,6 @@ def _refuse_kwargs(spec: ModelSpec, kwargs: dict[str, Any], platform: Platform) 
             )
 
 
-def normalize_dtype(dtype: Any, spec: ModelSpec) -> torch.dtype:
-    if isinstance(dtype, torch.dtype):
-        return dtype
-    if dtype in {"bf16", "bfloat16", "torch.bfloat16"}:
-        return torch.bfloat16
-    if dtype in {"fp32", "float32", "torch.float32"}:
-        return torch.float32
-    raise ValueError(f"Unsupported {spec.display_name} dtype: {dtype!r}")
-
-
 # ------------------------------------------------------------------ application
 
 
@@ -365,7 +356,7 @@ class GpuApplication(torch.nn.Module):
         self.platform = platform
         self.model_path = model_path
         self.parallel = parallel
-        self.dtype = normalize_dtype(dtype, spec)
+        self.dtype = torch_dtype(dtype)
         self.shape = {
             "height": int(shape.get("height") or spec.default_height),
             "width": int(shape.get("width") or spec.default_width),
@@ -492,6 +483,5 @@ __all__ = [
     "create_gpu_application",
     "gpu_platform",
     "load_attribute",
-    "normalize_dtype",
     "unsupported_parallel",
 ]
