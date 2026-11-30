@@ -103,6 +103,7 @@ def test_conditioning_policy_restores_on_exception(initial):
 
 def test_application_load_wires_policy_for_direct_pipe_and_generate(monkeypatch):
     from difflet.backends.cuda.hunyuan_video_15.application import CudaHunyuanVideo15Application
+    from difflet.pipeline.parallel_config import DiffletParallelConfig
     import diffusers
 
     seen = []
@@ -144,6 +145,7 @@ def test_application_load_wires_policy_for_direct_pipe_and_generate(monkeypatch)
     app.config = SimpleNamespace(out_channels=2)
     app.adapter = object()
     app.shape = dict(height=480, width=848, num_frames=121)
+    app.parallel = DiffletParallelConfig(tp_degree=1)
     old = torch.backends.cuda.cudnn_sdp_enabled()
     torch.backends.cuda.enable_cudnn_sdp(True)
     try:
