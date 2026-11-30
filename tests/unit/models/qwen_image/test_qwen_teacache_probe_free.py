@@ -7,6 +7,9 @@ was left at 0, so ``should_skip``'s cooldown guard fired on every step. Each
 test fails against its pre-fix condition and passes against the current code.
 """
 
+import dataclasses
+
+import pytest
 import torch
 
 from difflet.models.qwen_image.contract import QwenImageDiTInputBundle
@@ -65,6 +68,40 @@ def test_probe_free_kwargs_reach_the_orchestrator_constructor():
     assert cal.online_delta_alpha == 0.0
     assert cal.num_steps == 0
     assert controller.needs_signal() is False
+
+
+@pytest.mark.parametrize("kwargs, cadence, alpha", [
+    ({"teacache_cadence": 2}, 2, 0.0),
+    ({"teacache_online_delta_alpha": 0.6}, 0, 0.6),
+])
+def test_helper_built_controller_is_field_for_field_the_hand_built_one(kwargs, cadence, alpha):
+    """The constructor used to write this TeaCacheCalibration itself, and ``__call__`` to
+    ``dataclasses.replace`` its num_steps. ``build_probe_free_controller`` and
+    ``sync_probe_free_num_steps`` must leave both states equal to those literals."""
+    hand_built = TeaCacheCalibration(
+        model="qwen_image", shape_label="64x96", num_steps=0, poly_coef=(0.0,), threshold=0.0,
+        cadence=cadence, online_delta_alpha=alpha,
+    )
+    pipeline = QwenImageOrchestrator(
+        model_path="/fake/model", transformer=FakeTransformer(), dtype=torch.float32,
+        height=64, width=96, **kwargs,
+    )
+    assert pipeline.teacache_controller.calibration == hand_built
+    pipeline(bundle=_bundle(), timesteps=torch.linspace(1.0, 0.02, 50), output_type="latent")
+    assert pipeline.teacache_controller.calibration == dataclasses.replace(hand_built, num_steps=50)
+
+
+@pytest.mark.parametrize("kwargs, message", [
+    # cadence used to win silently
+    ({"teacache_cadence": 2, "teacache_online_delta_alpha": 0.6}, "mutually exclusive"),
+    # used to build a controller that __call__ dropped: TeaCache silently off
+    ({"teacache_cadence": 0}, "needs cadence > 0"),
+])
+def test_probe_free_kwargs_that_cannot_work_raise(kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        QwenImageOrchestrator(
+            model_path="/fake/model", transformer=FakeTransformer(), dtype=torch.float32, **kwargs
+        )
 
 
 def test_num_steps_sync_is_required_for_probe_free_skips():
