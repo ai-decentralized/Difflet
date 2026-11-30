@@ -40,6 +40,7 @@ from difflet.ops import (
     attention,
     gather_from_sequence_parallel_region,
     gather_from_tensor_model_parallel_region_with_dim,
+    joint_gather_kv_attention,
     get_cp_group,
     get_cp_rank_spmd,
     get_tensor_model_parallel_size,
@@ -538,24 +539,46 @@ class HunyuanVideoAttention(nn.Module):
             # gather_kv path: each rank all-gathers latent K,V to the full sequence
             # length before running joint dual_stream_attention. Text K,V are already
             # replicated and left untouched.
-            if self.context_parallel_enabled:
-                # K and V all-gathered separately: stacking them for one collective
-                # copies both, before and after it.
-                latent_k, latent_v = (gather_from_tensor_model_parallel_region_with_dim(
-                    t, gather_dim=1, process_group=self.cp_group) for t in (latent_k, latent_v)
-                )  # [B, S, H, d]
-
-            hidden_states, encoder_hidden_states = dual_stream_attention(
-                latent_q,
-                latent_k,
-                latent_v,
-                context_q,
-                context_k,
-                context_v,
-                attention_mask=attention_mask,
-                scale=1.0 / math.sqrt(self.head_dim),
-                constmax_sigma=getattr(self, "constmax_sigma", None),  # experiment E1
-            )
+            kernel_out = None
+            if self.context_parallel_enabled:  # the gather-KV kernel, where it applies
+                text_valid_len = None
+                if attention_mask is not None:
+                    # Valid keys are the prefix [0, n_latent + n_text) for every query; counted
+                    # in f32 as _keypad_bounds_from_mask counts (long int reductions miscompile
+                    # at LNC2).
+                    count = (attention_mask[:, 0, 0, :] != 0).sum(dim=-1, dtype=torch.float32)
+                    n_latent_keys = attention_mask.shape[-1] - context_k.shape[1]
+                    text_valid_len = (count - n_latent_keys).to(torch.int32)
+                kernel_out = joint_gather_kv_attention(
+                    torch.cat([latent_q, context_q], dim=1).transpose(1, 2),
+                    latent_k.transpose(1, 2), latent_v.transpose(1, 2),
+                    context_k.transpose(1, 2), context_v.transpose(1, 2),
+                    scale=1.0 / math.sqrt(self.head_dim),
+                    constmax_sigma=getattr(self, "constmax_sigma", None),
+                    text_valid_len=text_valid_len,
+                )  # [B, H, S_latent/cp + S_txt, d]
+            if kernel_out is not None:
+                n_latent = latent_q.shape[1]
+                hidden_states = kernel_out[:, :, :n_latent].transpose(1, 2)  # [B, S, H, d]
+                encoder_hidden_states = kernel_out[:, :, n_latent:].transpose(1, 2)
+            else:
+                if self.context_parallel_enabled:
+                    # K and V all-gathered separately: stacking them for one collective
+                    # copies both, before and after it.
+                    latent_k, latent_v = (gather_from_tensor_model_parallel_region_with_dim(
+                        t, gather_dim=1, process_group=self.cp_group) for t in (latent_k, latent_v)
+                    )  # [B, S, H, d]
+                hidden_states, encoder_hidden_states = dual_stream_attention(
+                    latent_q,
+                    latent_k,
+                    latent_v,
+                    context_q,
+                    context_k,
+                    context_v,
+                    attention_mask=attention_mask,
+                    scale=1.0 / math.sqrt(self.head_dim),
+                    constmax_sigma=getattr(self, "constmax_sigma", None),  # experiment E1
+                )
         hidden_states = hidden_states.flatten(2, 3).to(latent_q.dtype)
         encoder_hidden_states = encoder_hidden_states.flatten(2, 3).to(latent_q.dtype)
 
