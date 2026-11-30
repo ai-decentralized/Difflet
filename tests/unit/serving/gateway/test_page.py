@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from difflet.serving.gateway.fleet import FleetConfig, FleetEntry, Limits, Wait
-from difflet.serving.gateway.page import (EXAMPLE_PROMPTS, _duration, _json, render_info,
+from difflet.serving.gateway.page import (_COST, EXAMPLE_PROMPTS, _duration, _json, render_info,
                                           render_page)
 
 FLUX = "black-forest-labs/FLUX.1-dev"
@@ -63,7 +63,7 @@ def test_info_shows_each_models_status():
 
 def test_page_leaves_the_model_table_and_api_examples_to_info():
     page = render_page(_config(_flux(), _hv()), {FLUX: "ready"})
-    assert "<table" not in page and "Example requests" not in page and "curl " not in page
+    assert "<th>Status</th>" not in page and "Example requests" not in page and "curl " not in page
     assert "Models, status and API examples" not in page
 
 
@@ -123,9 +123,45 @@ def test_page_has_a_try_me_tab_and_a_performance_tab():
     assert 'data-page="performance" aria-selected="false">Performance</button>' in nav
     try_me = page.split('<section data-page="try" id="page-try">', 1)[1].split("</section>", 1)[0]
     assert 'id="run"' in try_me and 'id="results"' in try_me  # the generation page, unchanged
-    assert ('<section data-page="performance" id="page-performance" hidden>\n'
-            '<div class="empty">Under construction.</div>\n</section>') in page
+    assert '<section data-page="performance" id="page-performance" hidden>\n<h2>' in page
     assert "selectPage(location.hash.slice(1))" in page  # a #performance link opens that tab
+
+
+@pytest.mark.parametrize("static", [False, True])
+def test_performance_tab_compares_trainium3_with_gpus(static):
+    page = (render_page(None, {}, api_base="https://api.example") if static
+            else render_page(_config(_flux()), {FLUX: "ready"}))
+    perf = page.split('id="page-performance" hidden>', 1)[1].split("</section>", 1)[0]
+    assert "Under construction" not in perf
+    # speed on one chip, quality against the RTX PRO 6000 reference, cost against a B200
+    assert [len(re.findall("<tr><td>", t)) for t in perf.split("<table>")[1:]] == [10, 8, 3]
+    assert re.findall(r"<h3>(.*?)</h3>", perf) == [
+        "Speed on one Trainium3 chip", "Output quality against an NVIDIA RTX PRO 6000",
+        "Cost per output against an NVIDIA B200"]
+    for row in (
+        "<tr><td>FLUX.1-dev, 1024²</td><td>TP4</td><td>221.4 ms</td><td>50.7 s</td>"
+        "<td>103.6 s</td><td>150 s</td></tr>",
+        "<tr><td>HunyuanVideo 1.5, 480×848×121</td><td>TP2 × CFG2</td><td>9,914 ms</td>"
+        "<td>775.6 s</td><td>805.4 s</td><td>1,239 s</td></tr>",
+        "<tr><td>Wan 2.1</td><td>TP4</td><td>24.34 dB / 0.913</td><td>18.92 dB / 0.823</td>"
+        "<td>+5.4 dB</td></tr>",
+        "<tr><td>LTX-2</td><td>TP4</td><td>26.84 dB / 0.928</td><td>34.12 dB / 0.964</td>"
+        "<td>−7.3 dB</td></tr>",
+        "<tr><td>Wan 2.2 T2V-A14B, 480×832×81</td><td>TP4</td><td>474.95 s</td><td>299.22 s</td>"
+        "<td>1.59×</td><td>$0.590</td><td>$1.184</td><td>2.01×</td></tr>",
+    ):
+        assert row in perf
+
+
+def test_cost_table_follows_from_its_times_and_prices():
+    # cost per output = time per request x the on-demand price of one chip or GPU
+    trn3, b200 = 71.52 / 16 / 3600, 113.93 / 8 / 3600
+    for _, _, t3, tb, speed, c3, cb, cheaper in _COST:
+        t3, tb, c3, cb = (float(x.strip(" s$")) for x in (t3, tb, c3, cb))
+        shown = (c3, cb, float(speed[:-1]), float(cheaper[:-1]))
+        # each figure is shown to three digits
+        assert shown == pytest.approx((t3 * trn3, tb * b200, t3 / tb, tb * b200 / (t3 * trn3)),
+                                      rel=5e-3)
 
 
 def test_page_runs_several_requests_with_cancel_and_keeps_its_results():
@@ -232,7 +268,7 @@ def test_static_page_calls_the_api_base_and_embeds_no_models():
     page = render_page(None, {}, api_base="https://api.example/")
     assert 'window.DIFFLET_API = "https://api.example";' in page
     assert _ui(page) == {"models": [], "wait": None, "limits": None}
-    assert "<table" not in page and "Example requests" not in page
+    assert "<th>Status</th>" not in page and "Example requests" not in page
     assert "API + '/ui/models'" in page and 'id="prompt"' in page
     # one file: nothing loaded from elsewhere (the favicon is an inline data: URI)
     assert re.search(r'<(?:link|img|script)\b[^>]*\b(?:href|src)="(?!data:)', page) is None

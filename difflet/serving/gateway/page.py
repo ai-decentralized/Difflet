@@ -185,6 +185,10 @@ th { color: var(--muted); font-size: .8rem; font-weight: 600; text-transform: up
 code, pre { font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 pre { margin: 0; padding: .75rem 1rem; background: var(--panel); border: 1px solid var(--line);
   border-radius: 6px; overflow-x: auto; }
+#page-performance p { max-width: 62rem; }
+#page-performance h3 { margin-top: 2rem; }
+#page-performance :is(th, td):nth-child(n+3) { text-align: right;
+  font-variant-numeric: tabular-nums; }
 .badge { display: inline-block; padding: 0 .55rem; border: 1px solid currentColor;
   border-radius: 1rem; font-size: .8rem; font-weight: 600; }
 .ready { color: var(--ready); } .loading { color: var(--loading); }
@@ -735,6 +739,94 @@ setInterval(refreshQueue, 5000);
 """
 
 
+#: The Performance tab's measurements (November 2026): one Trainium3 chip of a trn3.48xlarge, 50
+#: steps, seed 42. Per row: model, layout, then the columns of its table's head in _PERFORMANCE.
+_SPEED = (
+    ("FLUX.1-dev, 1024²", "TP4", "221.4 ms", "50.7 s", "103.6 s", "150 s"),
+    ("Qwen-Image, 1024²", "TP4", "302.5 ms", "78.0 s", "103.7 s", "107 s"),
+    ("Wan 2.1, 480×832×9, CFG 5.0", "TP4", "872.8 ms", "115.1 s", "142.3 s", "235 s"),
+    ("Wan 2.2, 480×832×9, high-noise expert", "TP4", "872.2 ms", "114.8 s", "147.2 s", "225 s"),
+    ("Wan 2.2, 480×832×9, both experts", "TP4", "872.1 ms", "118.8 s", "154.7 s", "278 s"),
+    ("Wan 2.2, 480×832×81, high-noise expert", "TP4", "10,133 ms", "995.7 s", "1,028.5 s",
+     "903 s"),
+    ("Wan 2.2, 480×832×81, both experts", "TP4", "10,134 ms", "1,004.3 s", "1,041.4 s", "954 s"),
+    ("LTX-2, 480×704×49, CFG 3.5", "TP4", "557.9 ms", "96.7 s", "127.1 s", "103 s"),
+    ("HunyuanVideo 1.0, 320×512×61", "TP4", "724 ms¹", "103.4 s", "143.4 s", "182 s"),
+    ("HunyuanVideo 1.5, 480×848×121", "TP2 × CFG2", "9,914 ms", "775.6 s", "805.4 s", "1,239 s"),
+)
+#: PSNR / SSIM of Trainium3's output and of diffusers in bf16, both against diffusers in fp32 on
+#: an RTX PRO 6000.
+_QUALITY = (
+    ("FLUX.1-dev", "TP4", "16.04 dB / 0.773", "15.96 dB / 0.772", "at the floor"),
+    ("Wan 2.2, high-noise expert", "TP4", "23.88 dB / 0.858", "23.22 dB / 0.848", "+0.7 dB"),
+    ("Wan 2.2, both experts", "TP4", "24.95 dB / 0.920", "24.05 dB / 0.854", "+0.9 dB"),
+    ("Wan 2.1", "TP4", "24.34 dB / 0.913", "18.92 dB / 0.823", "+5.4 dB"),
+    ("HunyuanVideo 1.0", "TP4", "21.81 dB / 0.913", "19.51 dB / 0.865", "+2.3 dB"),
+    ("HunyuanVideo 1.5", "TP2 × CFG2", "30.25 dB / 0.958", "32.58 dB / 0.970", "−2.3 dB"),
+    ("Qwen-Image", "TP4", "28.39 dB / 0.976", "34.51 dB / 0.993", "−6.1 dB"),
+    ("LTX-2", "TP4", "26.84 dB / 0.928", "34.12 dB / 0.964", "−7.3 dB"),
+)
+#: One Trainium3 chip against one B200 at AWS on-demand prices ($4.47 per chip-hour, $14.24 per
+#: GPU-hour); tests/unit/serving/gateway/test_page.py recomputes the costs from the times.
+_COST = (
+    ("FLUX.1-dev, 1024²", "TP4 + SP", "10.61 s", "9.21 s", "1.15×", "$0.0132", "$0.0364",
+     "2.77×"),
+    ("Wan 2.2 T2V-A14B, 480×832×81", "TP4", "474.95 s", "299.22 s", "1.59×", "$0.590", "$1.184",
+     "2.01×"),
+    ("HunyuanVideo 1.5, 480×848×121", "TP2 × CFG2", "442.55 s", "281.65 s", "1.57×", "$0.550",
+     "$1.114", "2.03×"),
+)
+
+
+def _table(head: tuple[str, ...], rows: tuple[tuple[str, ...], ...]) -> str:
+    """A table of text cells under ``head``, scrolling sideways on a narrow screen."""
+    def line(tag: str, cells: tuple[str, ...]) -> str:
+        return "<tr>" + "".join(f"<{tag}>{escape(cell)}</{tag}>" for cell in cells) + "</tr>"
+    body = "\n".join(line("td", row) for row in rows)
+    return (f'<div class="scroll"><table>\n<thead>{line("th", head)}</thead>\n'
+            f"<tbody>\n{body}\n</tbody>\n</table></div>")
+
+
+_PERFORMANCE = f"""<h2>Trainium3 performance</h2>
+<p>Every model runs on one Trainium3 chip of a trn3.48xlarge (4 logical cores, 36 GB of HBM each)
+with Difflet's native backend, at 50 steps and seed 42. Measured in November 2026.</p>
+<h3>Speed on one Trainium3 chip</h3>
+<p>Each model as it is meant to run, with classifier-free guidance where the model uses it.</p>
+{_table(("Model, configuration", "Layout", "Step", "Warm e2e", "Cold e2e", "Compile"), _SPEED)}
+<p class="notice"><b>Step</b>: the median interval between consecutive denoising steps of a warm
+run. <b>Warm e2e</b>: one generate process from its launch to the saved file with the weights in
+the page cache (launch, load, warm-up, encode, 50 steps, decode, save), median of three.
+<b>Cold e2e</b>: the same after dropping the page cache, with the compiled artifacts present.
+<b>Compile</b>: the build into an empty cache. A resident server loads and warms up once, so a
+served request takes less than the warm e2e. <b>Layout</b>: TP4 is tensor parallelism across the
+chip's 4 logical cores; TP2 × CFG2 runs the two guidance branches side by side on 2 cores each;
+SP adds sequence parallelism. ¹ From warm runs of 50 and 10 steps: (T50 − T10) / 40.</p>
+<h3>Output quality against an NVIDIA RTX PRO 6000</h3>
+<p>The reference is diffusers 0.38.0 in fp32 on an RTX PRO 6000 (TF32 disabled), with the same
+model revisions, settings, prompt and bit-identical initial latents. The floor is the same
+diffusers pipeline in bf16 on the same GPU: the deviation bf16 alone introduces. A backend at or
+above the floor adds no error of its own.</p>
+{_table(("Model", "Layout", "Trainium3 vs GPU fp32", "GPU bf16 vs GPU fp32 (floor)",
+         "Trainium3 vs the floor"), _QUALITY)}
+<p class="notice">PSNR over RGB on 8-bit values / SSIM on luma, averaged per frame. Images at
+1024²; video at 9 frames for Wan and HunyuanVideo 1.5, 61 for HunyuanVideo 1.0 and 49 for LTX-2.
+Each figure is one prompt and one seed, and the gap to the floor moves with the content: on a
+second prompt Qwen-Image is 1.5 dB above its floor (33.88 dB against 32.35 dB).</p>
+<h3>Cost per output against an NVIDIA B200</h3>
+<p>One Trainium3 chip against one B200 GPU running vLLM-Omni 0.32.0 (torch.compile, cuDNN
+attention), each with one model copy and the same weights, settings, prompts and initial noise:
+50 steps in bf16, no step caching or quantized attention on either side. The B200 finishes a
+request 1.15–1.59× sooner and its GPU-hour costs 3.19× a Trainium3 chip-hour at AWS on-demand
+prices, so each output costs 2.0–2.8× less on Trainium3.</p>
+{_table(("Model, configuration", "Layout", "Trainium3 time", "B200 time", "B200 speed",
+         "Trainium3 cost", "B200 cost", "Trainium3 cheaper by"), _COST)}
+<p class="notice"><b>Time</b>: one request (text encoding, denoising and decode) in a resident
+process, the median of a run's steady-state requests (4 on Trainium3, 7 on the B200); the first
+request, which carries compilation and warm-up, is excluded. <b>Cost</b>: the time × the
+on-demand price of one chip or GPU: trn3.48xlarge at $71.52/h ($4.47 per chip-hour, 16 chips),
+p6-b200.48xlarge at $113.93/h in us-east-1 ($14.24 per GPU-hour, 8 GPUs).</p>"""
+
+
 def _top(title: str) -> str:
     """The document head and the page header (logo, tagline, Powered by) every page shares."""
     return f"""<!doctype html>
@@ -808,7 +900,7 @@ id="clear-history" hidden>clear history</button></div>
 </div>
 </section>
 <section data-page="performance" id="page-performance" hidden>
-<div class="empty">Under construction.</div>
+{_PERFORMANCE}
 </section>
 <script type="application/json" id="ui">{_json(ui)}</script>
 <script type="application/json" id="example-prompts">{_json(EXAMPLE_PROMPTS)}</script>
