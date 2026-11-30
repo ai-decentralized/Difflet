@@ -17,10 +17,6 @@ from difflet.models.hunyuan_video.modeling_hunyuan_video import (
     HunyuanVideoTransformer3DModel,
 )
 
-#: Tensors the fused probe adds on top of the backbone. Aliased in place by
-#: its ModelInstance, so NEFF state (zero-initialised at load), not weights.
-PROBE_STATE_TENSORS: frozenset[str] = frozenset({"prev_mod"})
-
 
 class HunyuanVideoTeacachePrefix(nn.Module):
     def __init__(self, config):

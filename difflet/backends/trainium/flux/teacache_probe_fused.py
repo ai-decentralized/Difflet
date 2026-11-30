@@ -51,24 +51,19 @@ Per-architecture differences from the Qwen/HV probes:
 
 from __future__ import annotations
 
-import os
-
 import torch
 import torch.nn as nn
 
-from neuronx_distributed.trace.model_builder import BaseModelInstance
-from difflet.backends.trainium.core.application_base import NeuronApplicationBase
-from difflet.backends.trainium.core.model_wrapper import ModelWrapper
+from difflet.backends.trainium.core.teacache_probe import (
+    FusedProbeLifecycle,
+    FusedProbeWrapper,
+    _ProbeModelInstance,
+)
 from difflet.backends.trainium.flux.backbone import (
     FluxBackboneInferenceConfig,
     NeuronFluxBackboneApplication,
 )
 from difflet.models.flux.modeling_flux import NeuronFluxTransformer2DModel
-
-#: Tensors the probe adds on top of the backbone. Aliased in place by the
-#: ModelInstance below, so they are NEFF state (zero-initialised at load), not
-#: checkpoint weights.
-PROBE_STATE_TENSORS: frozenset[str] = frozenset({"prev_mod"})
 
 
 class FluxTeacacheProbeFusedModel(NeuronFluxTransformer2DModel):
@@ -131,26 +126,11 @@ class FluxTeacacheProbeFusedModel(NeuronFluxTransformer2DModel):
         return rel_l1, mod_input
 
 
-class _FluxFusedProbeModelInstance(BaseModelInstance):
-    def __init__(self, module_builder):
-        super().__init__(module_builder, input_output_aliases={})
-
-    def get(self, bucket_rank, **kwargs):
-        # out 0 = rel_l1 (kept); out 1 = mod_input aliased to prev_mod (in-place).
-        return self.module, {self.module.prev_mod: 1}
-
-
 def _seq_len(config) -> int:
     return int(config.height) * int(config.width) // ((2 * int(config.vae_scale_factor)) ** 2)
 
 
-class ModelWrapperFluxTeacacheProbeFused(ModelWrapper):
-    def __init__(self, config, model_cls, tag="", compiler_args=None,
-                 priority_model_idx=None, model_init_kwargs=None):
-        super().__init__(config, model_cls, tag, compiler_args,
-                         priority_model_idx, model_init_kwargs or {})
-        self.bucket_config = None
-
+class ModelWrapperFluxTeacacheProbeFused(FusedProbeWrapper):
     def input_generator(self):
         dtype = self.config.neuron_config.torch_dtype
         bs = 1  # serial CFG: one branch per probe call
@@ -176,7 +156,7 @@ class ModelWrapperFluxTeacacheProbeFused(ModelWrapper):
             m = FluxTeacacheProbeFusedModel(config, seq_len=seq, inner_dim=inner, batch_size=1)
             return m.to(dtype=dtype).eval()
 
-        return _FluxFusedProbeModelInstance(module_builder=_create)
+        return _ProbeModelInstance(module_builder=_create)
 
     def forward(self, hidden_states, timestep, pooled_projections, guidance):
         if self.model is None:
@@ -193,36 +173,16 @@ class ModelWrapperFluxTeacacheProbeFused(ModelWrapper):
         return self._forward(hidden_states, timestep, pooled_projections, guidance)
 
 
-class NeuronFluxTeacacheProbeFusedApplication(NeuronApplicationBase):
+class NeuronFluxTeacacheProbeFusedApplication(FusedProbeLifecycle):
     """Flux fused-A probe app."""
 
     _model_cls = FluxTeacacheProbeFusedModel
-    state_tensor_names = PROBE_STATE_TENSORS
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.model_wrapper = ModelWrapperFluxTeacacheProbeFused
-        self.model = self.model_wrapper(
-            config=self.config,
-            model_cls=self._model_cls,
-            tag=self._model_cls.__name__,
-            compiler_args=self.get_compiler_args(),
-            priority_model_idx=0,
-        )
-        self.models.append(self.model)
-        self.dtype = self.config.neuron_config.torch_dtype
-        self.teacache_probe_fused = True
+    wrapper_cls = ModelWrapperFluxTeacacheProbeFused
+    teacache_probe_fused = True
 
     @classmethod
     def get_config_cls(cls):
         return FluxBackboneInferenceConfig
-
-    def forward(self, *model_inputs, **kwargs):
-        return self.models[0](*model_inputs, **kwargs)
-
-    def get_compiler_args(self) -> str:
-        os.environ["LOCAL_WORLD_SIZE"] = str(self.config.neuron_config.world_size)
-        return "--model-type=transformer -O1 --auto-cast=none"
 
     # The probe's weights ARE the backbone's weights under the backbone's names,
     # so its checkpoint converter is the backbone's converter object — the two
@@ -230,11 +190,3 @@ class NeuronFluxTeacacheProbeFusedApplication(NeuronApplicationBase):
     convert_hf_to_neuron_state_dict = staticmethod(
         NeuronFluxBackboneApplication.convert_hf_to_neuron_state_dict
     )
-
-    @staticmethod
-    def update_state_dict_for_tied_weights(state_dict):
-        pass
-
-    def teacache_delta(self, hidden_states, timestep, pooled_projections, guidance):
-        out = self.models[0](hidden_states, timestep, pooled_projections, guidance)
-        return out[0] if isinstance(out, (tuple, list)) else out

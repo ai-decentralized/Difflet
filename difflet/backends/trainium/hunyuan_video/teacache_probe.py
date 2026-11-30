@@ -19,14 +19,17 @@ import os
 
 import torch
 
-from difflet.backends.trainium.core.config import InferenceConfig
 from difflet.backends.trainium.core.model_wrapper import BaseModelInstance, ModelWrapper
-from difflet.backends.trainium.core.teacache_probe import PrefixProbeApplication
+from difflet.backends.trainium.core.teacache_probe import (
+    FusedProbeLifecycle,
+    FusedProbeWrapper,
+    PrefixProbeApplication,
+    _ProbeModelInstance,
+)
 from difflet.backends.trainium.hunyuan_video.backbone import (
     HunyuanVideoBackboneInferenceConfig,
 )
 from difflet.backends.trainium.hunyuan_video.teacache_probe_model import (
-    PROBE_STATE_TENSORS,
     HunyuanVideoTeacacheProbeFusedModel,
     HunyuanVideoTeacacheProbeModel,
 )
@@ -45,25 +48,6 @@ class ModelWrapperHunyuanVideoTeacacheProbe(ModelWrapper):
 
     The model and checkpoint contain only the modulation prefix.
     """
-
-    def __init__(
-        self,
-        config: InferenceConfig,
-        model_cls,
-        tag: str = "",
-        compiler_args: str | None = None,
-        priority_model_idx: int | None = None,
-        model_init_kwargs=None,
-    ) -> None:
-        super().__init__(
-            config,
-            model_cls,
-            tag,
-            compiler_args,
-            priority_model_idx,
-            model_init_kwargs or {},
-        )
-        self.bucket_config = None
 
     @property
     def _mod_input_seq_len(self) -> int:
@@ -252,41 +236,8 @@ def _probe_seq_len(config) -> int:
     )
 
 
-class _FusedProbeModelInstance(BaseModelInstance):
-    """ModelInstance whose get() aliases the prev_mod Parameter (output index 1
-    = mod_input) back to itself — the tkg-nki3 cross-step-state pattern. Built
-    post-load so it references the loaded module's Parameter object."""
-
-    def __init__(self, module_builder):
-        super().__init__(module_builder, input_output_aliases={})
-
-    def get(self, bucket_rank, **kwargs):
-        # forward returns (delta [out 0], mod_input [out 1]); alias out 1 →
-        # prev_mod Parameter (in-place HBM update, stripped from host outputs).
-        return self.module, {self.module.prev_mod: 1}
-
-
-class ModelWrapperHunyuanVideoTeacacheProbeFused(ModelWrapper):
+class ModelWrapperHunyuanVideoTeacacheProbeFused(FusedProbeWrapper):
     """ModelBuilder wrapper for the fused-A probe NEFF."""
-
-    def __init__(
-        self,
-        config: InferenceConfig,
-        model_cls,
-        tag: str = "",
-        compiler_args: str | None = None,
-        priority_model_idx: int | None = None,
-        model_init_kwargs=None,
-    ) -> None:
-        super().__init__(
-            config,
-            model_cls,
-            tag,
-            compiler_args,
-            priority_model_idx,
-            model_init_kwargs or {},
-        )
-        self.bucket_config = None
 
     def input_generator(self) -> list[tuple[torch.Tensor, ...]]:
         batch_size = int(getattr(self.config.neuron_config, "batch_size", 1))
@@ -327,7 +278,7 @@ class ModelWrapperHunyuanVideoTeacacheProbeFused(ModelWrapper):
             )
             return model.to(dtype=dtype).eval()
 
-        return _FusedProbeModelInstance(module_builder=_create_model)
+        return _ProbeModelInstance(module_builder=_create_model)
 
     def forward(
         self,
@@ -350,31 +301,17 @@ class ModelWrapperHunyuanVideoTeacacheProbeFused(ModelWrapper):
         )
 
 
-class NeuronHunyuanVideoTeacacheProbeFusedApplication(_HunyuanVideoPrefixApplication):
+class NeuronHunyuanVideoTeacacheProbeFusedApplication(
+    FusedProbeLifecycle, _HunyuanVideoPrefixApplication
+):
     """fused-A standalone probe app: prev_mod persistent on device, returns only delta."""
 
     _model_cls = HunyuanVideoTeacacheProbeFusedModel
-    state_tensor_names = PROBE_STATE_TENSORS
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.model_wrapper = ModelWrapperHunyuanVideoTeacacheProbeFused
-        self.model = self.model_wrapper(
-            config=self.config,
-            model_cls=self._model_cls,
-            tag=self._model_cls.__name__,
-            compiler_args=self.get_compiler_args(),
-            priority_model_idx=0,
-        )
-        self.models.append(self.model)
-        self.dtype = self.config.neuron_config.torch_dtype
+    wrapper_cls = ModelWrapperHunyuanVideoTeacacheProbeFused
 
     @classmethod
     def get_config_cls(cls):
         return HunyuanVideoBackboneInferenceConfig
-
-    def forward(self, *model_inputs, **kwargs):
-        return self.models[0](*model_inputs, **kwargs)
 
     def get_compiler_args(self) -> str:
         compiler_args = (
@@ -385,28 +322,3 @@ class NeuronHunyuanVideoTeacacheProbeFusedApplication(_HunyuanVideoPrefixApplica
         )
         os.environ["LOCAL_WORLD_SIZE"] = str(self.config.neuron_config.world_size)
         return compiler_args
-
-    @staticmethod
-    def update_state_dict_for_tied_weights(state_dict):
-        pass
-
-    def teacache_delta(
-        self,
-        hidden_states,
-        timestep,
-        encoder_hidden_states,
-        encoder_attention_mask,
-        pooled_projections,
-        guidance,
-    ):
-        """T1 fused entry: returns the scalar delta only. prev_mod is updated
-        in place on device (alias) — no host handle juggling."""
-        out = self.models[0](
-            hidden_states,
-            timestep,
-            encoder_hidden_states,
-            encoder_attention_mask,
-            pooled_projections,
-            guidance,
-        )
-        return out[0] if isinstance(out, (tuple, list)) else out

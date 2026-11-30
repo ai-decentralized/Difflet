@@ -92,6 +92,14 @@ def test_config_against_parallel_config():
     with pytest.raises(ValueError, match="cp_degree=4 but the parallel config has cp_degree=2"):
         cc.resolve_cp_degree("C", _Config(context_parallel_enabled=True, cp_degree=4),
                              _parallel(cp_degree=2))
+    # The applications' one call: every rule above, then the filled copy.
+    assert cc.check_against_parallel("C", config, _parallel(cp_degree=2)).cp_degree == 2
+    for parallel, match in ((_parallel(tp_degree=4), "tp_degree=2 but"),
+                            (_parallel(cfg_parallel_enabled=True), "cfg_parallel_enabled=False but"),
+                            (_parallel(sp_enabled=True), "sp_enabled=False but"),
+                            (_parallel(cp_degree=2), "context_parallel_enabled=False but")):
+        with pytest.raises(ValueError, match=match):
+            cc.check_against_parallel("C", _Config(), parallel)
 
 
 def test_device_dtype_and_truncated_blocks():
