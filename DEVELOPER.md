@@ -362,7 +362,7 @@ limit but requires inter-stage tensors to flow through `--work-dir` files.
 Difflet ships an optional TeaCache step-skipping path (`difflet/pipeline/teacache*.py`) to cut
 denoise time. Three modes are exposed on `difflet generate` / `difflet run`:
 
-- `--teacache-cadence N` — skip every N-th DiT step (fixed cadence, no calibration).
+- `--teacache-cadence N` — skip every N-th DiT step, N >= 2 (fixed cadence, no calibration).
 - `--teacache-online-delta ALPHA` — online-delta gating (no calibration).
 - `--teacache-speedup X` — adaptive target speedup; requires `--teacache-calibration PATH`.
 

@@ -346,23 +346,13 @@ class NeuronFluxApplication(MultiComponentApplication):
                     "exclusive with the adaptive probe modes "
                     "(teacache_fused/teacache_speedup)."
                 )
-            from difflet.pipeline.teacache import TeaCacheCalibration, TeaCacheController
+            from difflet.pipeline.teacache import build_probe_free_controller
 
-            self.pipe.teacache_controller = TeaCacheController(
-                TeaCacheCalibration(
-                    model="flux",
-                    shape_label=f"{int(self.height)}x{int(self.width)}",
-                    num_steps=0,  # synced to the request by the pipeline
-                    poly_coef=(0.0,),
-                    threshold=0.0,
-                    cadence=int(teacache_cadence or 0),
-                    online_delta_alpha=float(teacache_online_delta_alpha or 0.0),
-                )
-            )
-            print(
-                f"[teacache] probe-free controller enabled: cadence="
-                f"{int(teacache_cadence or 0)} online_delta_alpha="
-                f"{float(teacache_online_delta_alpha or 0.0)}"
+            self.pipe.teacache_controller = build_probe_free_controller(
+                model="flux",
+                shape_label=f"{int(self.height)}x{int(self.width)}",
+                cadence=teacache_cadence,
+                online_delta_alpha=teacache_online_delta_alpha,
             )
 
     def components(self) -> list[ComponentSpec]:

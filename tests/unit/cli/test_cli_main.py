@@ -43,14 +43,34 @@ def test_teacache_speedup_requires_calibration(monkeypatch, capsys):
     assert "--teacache-calibration" in capsys.readouterr().err
 
 
-def test_valid_generate_routes_to_orchestrator(monkeypatch):
+@pytest.mark.parametrize("command", [
+    ["generate", "--prompt", "x", "--output", "out.png"],
+    ["compile"],
+])
+@pytest.mark.parametrize("flag, value", [
+    ("--teacache-cadence", "1"),  # skips every step inside the warmup/cooldown window
+    ("--teacache-cadence", "0"),
+    ("--teacache-online-delta", "0"),
+    ("--teacache-online-delta", "nan"),
+])
+def test_teacache_values_that_cannot_work_are_refused(monkeypatch, capsys, command, flag, value):
+    cli = _cli()
+    monkeypatch.setattr(cli, "_get_orchestrator", lambda args: None)
+    with pytest.raises(SystemExit) as exc:
+        cli.main([*command, "--model-id", "black-forest-labs/FLUX.1-dev", flag, value])
+    assert exc.value.code == 1
+    assert f"Error: {flag} must be" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("extra", [[], ["--teacache-cadence", "2"]])
+def test_valid_generate_routes_to_orchestrator(monkeypatch, extra):
     cli = _cli()
     calls = []
     class FakeOrch:
         def generate(self): calls.append("generate")
     monkeypatch.setattr(cli, "_get_orchestrator", lambda args: FakeOrch())
     cli.main(["generate", "--model-id", "black-forest-labs/FLUX.1-dev",
-              "--prompt", "x", "--output", "o.png"])
+              "--prompt", "x", "--output", "o.png", *extra])
     assert calls == ["generate"]
 
 
