@@ -258,7 +258,8 @@ function renderModels() {
 function renderModelInfo() {
   const m = current();
   const info = $('model-info');
-  info.textContent = m ? 'Shape ' + shapeText(m.shapes[0]) + ' · device ' + m.devices
+  info.textContent = m ? 'Shape ' + shapeText(m.shapes[0])
+    + ((m.replicas || 1) > 1 ? ' · devices ' : ' · device ') + m.devices
     + (m.steps ? ' · default ' + m.steps + ' steps' : '')
     : (STATIC && !MODELS.length ? 'Loading models…' : 'No ' + kind + ' model is ready yet.');
   const steps = readNumber('steps');
@@ -277,7 +278,8 @@ function renderModelInfo() {
     queue.className = 'estimate';
     queue.textContent = waiting === 0 ? 'Queue: empty, starts right away'
       : 'Queue: ' + waiting + ' running or waiting'
-        + (each !== null && seconds !== null ? ' · total wait ~' + duration(waiting * each + seconds) : '');
+        + (each !== null && seconds !== null
+          ? ' · total wait ~' + duration(waiting * each / (m.replicas || 1) + seconds) : '');
     info.append(document.createElement('br'), queue);
   }
   const tooBusy = renderWait(m);
@@ -295,7 +297,8 @@ function renderModelInfo() {
 // the model's default steps. null without an estimate.
 function waitFor(m) {
   const each = estimate(m, null);
-  return each === null ? null : (QUEUE[m.id] || 0) * each;
+  // a model on several backends (replicas) works through its queue that many at a time
+  return each === null ? null : (QUEUE[m.id] || 0) * each / (m.replicas || 1);
 }
 
 // The long-wait warning under the queue line; true when the gateway would refuse the request.
@@ -821,13 +824,13 @@ def render_info(config: FleetConfig, statuses: Mapping[str, str], *, base_url: s
     """The page at ``/info``: every model's kind, device, shapes, estimated time and status, and
     an example request per model against ``base_url``."""
     rows, examples = [], []
-    for entry in config.models:
+    for entry in config.model_entries():
         status = statuses.get(entry.model_id, "down")
         shapes = ", ".join("×".join(str(n) for n in shape if n is not None)
                            for shape in entry.shapes)
         rows.append(
             f"<tr><td><code>{escape(entry.model_id)}</code></td><td>{escape(entry.kind)}</td>"
-            f"<td>{entry.device_label}</td><td>{escape(shapes)}</td>"
+            f"<td>{escape(config.devices_label(entry.model_id))}</td><td>{escape(shapes)}</td>"
             f"<td>{escape(estimate_text(entry, entry_defaults(entry)[0]))}</td>"
             f'<td><span class="badge {escape(status)}" title="{escape(_STATUS_HELP.get(status, ""))}">'
             f"{escape(status)}</span></td></tr>")
@@ -861,17 +864,19 @@ def _json(value) -> str:
 def ui_models(config: FleetConfig, statuses: Mapping[str, str]) -> dict:
     """What the page's script needs (``GET /ui/models``, embedded in the server-rendered page):
     every model with its live status, the wait thresholds and the limits."""
-    return {"models": [_ui_model(e, statuses.get(e.model_id, "down")) for e in config.models],
+    return {"models": [_ui_model(config, e, statuses.get(e.model_id, "down"))
+                       for e in config.model_entries()],
             "wait": asdict(config.wait), "limits": asdict(config.limits)}
 
 
-def _ui_model(entry: FleetEntry, status: str) -> dict:
+def _ui_model(config: FleetConfig, entry: FleetEntry, status: str) -> dict:
     steps, guidance = entry_defaults(entry)
     return {
         "id": entry.model_id,
         "label": entry.model_id.rsplit("/", 1)[-1],
         "kind": entry.kind,
-        "devices": entry.device_label,
+        "devices": config.devices_label(entry.model_id),
+        "replicas": len(config.backends(entry.model_id)),
         "shapes": [list(shape) for shape in entry.shapes],
         "status": status,
         "steps": steps,

@@ -20,7 +20,7 @@ import httpx
 from difflet.bench.host import HostError
 from difflet.serving.gateway.fleet import FleetConfig, FleetConfigError, load_fleet
 from difflet.serving.gateway.launcher import LauncherError, down, up
-from difflet.serving.gateway.status import fleet_status
+from difflet.serving.gateway.status import backend_statuses
 
 
 def run(args: argparse.Namespace) -> None:
@@ -72,13 +72,14 @@ def _serve(config: FleetConfig, api_key: str | None) -> None:
 
 
 def _print_status(config: FleetConfig) -> None:
+    """One row per backend: a model on several (its replicas) has one row each."""
     async def probe():
         async with httpx.AsyncClient() as client:
-            return await fleet_status(config, client)
+            return await backend_statuses(config, client)
 
     found = asyncio.run(probe())
-    rows = [("model", "devices", "port", "status")] + [
-        (e.model_id, e.device_label, str(e.port), found[e.model_id]) for e in config.models]
-    widths = [max(len(row[i]) for row in rows) for i in range(4)]
+    rows = [("model", "backend", "devices", "port", "status")] + [
+        (e.model_id, e.slug, e.device_label, str(e.port), found[e.slug]) for e in config.models]
+    widths = [max(len(row[i]) for row in rows) for i in range(5)]
     for row in rows:
         print("  ".join(cell.ljust(w) for cell, w in zip(row, widths)).rstrip())

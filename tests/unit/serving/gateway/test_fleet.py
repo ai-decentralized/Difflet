@@ -272,7 +272,7 @@ def test_bad_device_lists_rejected(tmp_path, devices, match):
 
 
 def test_a_device_shared_by_two_entries_is_rejected(tmp_path):
-    with pytest.raises(FleetConfigError, match="device 7 is in more than one entry's devices"):
+    with pytest.raises(FleetConfigError, match="device 7 is in more than one backend's devices"):
         _load(tmp_path, _entry(model_id=WAN22, devices=[6, 7], serve_args=_WAN_SHAPE),
               _entry(devices=[7], port=8101))
 
@@ -288,3 +288,50 @@ def test_guidance_2_default_for_wan22_only(tmp_path):
         _load(tmp_path, wan21)
     with pytest.raises(FleetConfigError, match="guidance_2 must be a number"):
         _load(tmp_path, _entry(model_id=WAN22, serve_args=_WAN_SHAPE, defaults={"guidance_2": -1}))
+
+
+def _replicated(model_id=WAN22, serve_args=_WAN_SHAPE, **extra):
+    """An entry whose backends are ``replicas``: 6+7 (port 8106), 12+13 (8116), 14+15 (8126)."""
+    return {"model_id": model_id, "slug": "wan22", "cache_dir": "/c/wan22",
+            "serve_args": list(serve_args),
+            "replicas": [{"devices": [6, 7], "port": 8106}, {"devices": [12, 13], "port": 8116},
+                         {"devices": [14, 15], "port": 8126}], **extra}
+
+
+def test_replicas_are_backends_of_one_model(tmp_path):
+    config = _load(tmp_path, _entry(), _replicated(estimate={"base_s": 1, "per_step_s": 2}))
+    backends = config.backends(WAN22)
+    assert [b.slug for b in backends] == ["wan22", "wan22-r2", "wan22-r3"]
+    assert [b.port for b in backends] == [8106, 8116, 8126]
+    assert [b.devices for b in backends] == [(6, 7), (12, 13), (14, 15)]
+    assert [b.replica for b in backends] == [0, 1, 2]
+    # each keeps its own video storage; replicas share the first one's caches
+    assert [str(b.cache_dir) for b in backends] == ["/c/wan22", "/c/wan22-r2", "/c/wan22-r3"]
+    assert [b.shared_cache for b in backends] == [None, Path("/c/wan22"), Path("/c/wan22")]
+    assert all(b.estimate == (1.0, 2.0) and b.serve_args == _WAN_SHAPE for b in backends)
+    assert config.entry(WAN22) is backends[0]
+    assert [e.model_id for e in config.model_entries()] == [FLUX, WAN22]
+    assert config.devices_label(WAN22) == "6+7, 12+13, 14+15"
+    assert config.devices_label(FLUX) == "0"
+    assert len(config.models) == 4 and config.backends(FLUX) == (config.entry(FLUX),)
+
+
+@pytest.mark.parametrize("change,message", [
+    ({"devices": [6, 7]}, "give devices and port, or replicas"),
+    ({"replicas": []}, "replicas: a non-empty list"),
+    ({"replicas": [{"devices": [6, 7]}]}, r"replicas\[0\]\.port is required"),
+    ({"replicas": [{"devices": [6, 7], "port": 8106, "slug": "x"}]}, "unknown field 'slug'"),
+    ({"replicas": [{"devices": [6, 7], "port": 8106}, {"devices": [7], "port": 8116}]},
+     "device 7 is in more than one backend's devices"),
+    ({"replicas": [{"devices": [6, 7], "port": 8106}, {"devices": [8], "port": 8106}]},
+     "port 8106 appears more than once"),
+])
+def test_bad_replicas_are_refused(tmp_path, change, message):
+    with pytest.raises(FleetConfigError, match=message):
+        _load(tmp_path, {**_replicated(), **change})
+
+
+def test_a_model_in_two_entries_is_still_refused(tmp_path):
+    with pytest.raises(FleetConfigError, match="model_id .* appears more than once"):
+        _load(tmp_path, _entry(), _entry(devices=[1], port=8101))
+

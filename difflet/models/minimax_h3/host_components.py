@@ -490,9 +490,15 @@ def load_host_audio_decoder(model_dir, *, threads: int | None = None) -> HostDec
 
 
 def default_threads() -> int:
-    """Intra-op threads for the host components: half the CPUs, at most 96 (the host is
-    shared with the device ranks and, on the trn hosts, with other jobs)."""
-    return max(1, min(96, (os.cpu_count() or 2) // 2))
+    """Intra-op threads for the host components: half the CPUs this process may run on, at most
+    96 (the host is shared with the device ranks and, on the trn hosts, with other jobs). Its
+    affinity, not the host's count: a gateway backend is pinned to its own share of a NUMA node,
+    and 96 threads on a 14-CPU share would only queue behind each other."""
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except AttributeError:  # no sched_getaffinity (macOS)
+        cpus = os.cpu_count() or 2
+    return max(1, min(96, cpus // 2))
 
 
 __all__ = [

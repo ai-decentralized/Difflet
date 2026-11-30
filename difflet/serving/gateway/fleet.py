@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -20,8 +20,8 @@ from difflet.serving.model_registry import serving_output_modality
 #: Flags the launcher passes itself; an entry's serve_args must not repeat them.
 OWNED_FLAGS = ("--host", "--port", "--model-id", "--cache-dir")
 _TOP_FIELDS = {"gateway", "runs_dir", "models"}
-_ENTRY_FIELDS = {"model_id", "devices", "port", "cache_dir", "serve_args", "slug", "env",
-                 "estimate", "defaults"}
+_ENTRY_FIELDS = {"model_id", "devices", "port", "replicas", "cache_dir", "serve_args", "slug",
+                 "env", "estimate", "defaults"}
 _SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 #: What a browser sends as ``Origin``: scheme, host and optional port, no path.
 _ORIGIN = re.compile(r"https?://[A-Za-z0-9.-]+(:[0-9]+)?")
@@ -60,6 +60,11 @@ class FleetEntry:
     #: Wan 2.2's low-noise-stage guidance scale, filled into a ``/v1/videos`` form that sends
     #: no ``guidance_scale_2`` (the backend otherwise reuses ``guidance_scale``).
     default_guidance_2: float | None = None
+    #: Which of its model's backends this is (an entry's ``replicas``), from 0. Replica N > 0 runs
+    #: as slug ``<slug>-r<N+1>`` with cache dir ``<cache_dir>-r<N+1>``, which shares the first
+    #: replica's caches (``shared_cache``) but keeps its own video storage.
+    replica: int = 0
+    shared_cache: Path | None = None
 
     def __post_init__(self) -> None:
         if self.slug is None:
@@ -135,8 +140,23 @@ class FleetConfig:
     wait: Wait = Wait()
 
     def entry(self, model_id: str) -> FleetEntry | None:
+        """The model's first backend: what every replica shares (kind, shapes, estimate,
+        defaults) is read from it."""
         wanted = model_id.rstrip("/")
         return next((e for e in self.models if e.model_id == wanted), None)
+
+    def backends(self, model_id: str) -> tuple[FleetEntry, ...]:
+        """Every backend (replica) of the model, in file order."""
+        wanted = model_id.rstrip("/")
+        return tuple(e for e in self.models if e.model_id == wanted)
+
+    def model_entries(self) -> tuple[FleetEntry, ...]:
+        """One entry per model (its first backend), in file order: what the page lists."""
+        return tuple(e for e in self.models if e.replica == 0)
+
+    def devices_label(self, model_id: str) -> str:
+        """"3", "6+7", or "1, 3, 9" for a model on several backends."""
+        return ", ".join(e.device_label for e in self.backends(model_id))
 
     def run_dir(self, entry: FleetEntry) -> Path:
         return self.runs_dir / entry.slug
@@ -177,17 +197,19 @@ def load_fleet(path: str | Path) -> FleetConfig:
         host=str(gateway.get("host", "0.0.0.0")),
         port=_int(gateway.get("port", 8000), "gateway.port", 1, 65535),
         runs_dir=Path(str(raw["runs_dir"])),
-        models=tuple(_entry(item, f"models[{i}]") for i, item in enumerate(items)),
+        models=tuple(b for i, item in enumerate(items) for b in _entry(item, f"models[{i}]")),
         cors_origins=tuple(origins),
         limits=_positive_ints(Limits, gateway.get("limits", {}), "gateway.limits"),
         wait=wait,
     )
     for name in ("model_id", "devices", "port", "slug"):
-        values = [v for e in config.models
+        # a model's replicas share its model_id; every backend has its own devices, port, slug
+        backends = config.model_entries() if name == "model_id" else config.models
+        values = [v for e in backends
                   for v in (e.devices if name == "devices" else (getattr(e, name),))]
         dup = next((v for v in values if values.count(v) > 1), None)
         if dup is not None and name == "devices":
-            raise FleetConfigError(f"models: device {dup} is in more than one entry's devices")
+            raise FleetConfigError(f"models: device {dup} is in more than one backend's devices")
         if dup is not None:
             raise FleetConfigError(f"models: {name} {dup!r} appears more than once")
     if config.port in {e.port for e in config.models}:
@@ -195,13 +217,25 @@ def load_fleet(path: str | Path) -> FleetConfig:
     return config
 
 
-def _entry(raw: Any, where: str) -> FleetEntry:
+def _entry(raw: Any, where: str) -> tuple[FleetEntry, ...]:
+    """The entry's backends: one, or one per ``replicas`` item."""
     if isinstance(raw, dict) and "device" in raw:
         raise FleetConfigError(f"{where}.device is now devices, a list (devices: [3])")
     raw = _mapping(raw, where, _ENTRY_FIELDS)
-    for name in ("model_id", "devices", "port", "cache_dir", "serve_args"):
+    for name in ("model_id", "cache_dir", "serve_args"):
         if name not in raw:
             raise FleetConfigError(f"{where}.{name} is required")
+    if "replicas" in raw:
+        if "devices" in raw or "port" in raw:
+            raise FleetConfigError(f"{where}: give devices and port, or replicas (each with its "
+                                   "own devices and port), not both")
+        replicas = raw["replicas"]
+        if not isinstance(replicas, list) or not replicas:
+            raise FleetConfigError(f"{where}.replicas: a non-empty list of {{devices, port}}")
+        placements = [_placement(_mapping(r, f"{where}.replicas[{i}]", {"devices", "port"}),
+                                 f"{where}.replicas[{i}]") for i, r in enumerate(replicas)]
+    else:
+        placements = [_placement(raw, where)]
     args = raw["serve_args"]
     if not isinstance(args, list) or any(isinstance(a, bool) or not isinstance(a, (str, int))
                                          for a in args):
@@ -232,12 +266,6 @@ def _entry(raw: Any, where: str) -> FleetEntry:
                 or not math.isfinite(guidance_2) or guidance_2 < 0):
             raise FleetConfigError(f"{where}.defaults.guidance_2 must be a number >= 0")
         guidance_2 = float(guidance_2)
-    devices = raw["devices"] if isinstance(raw["devices"], list) else [raw["devices"]]
-    if not devices:
-        raise FleetConfigError(f"{where}.devices: an empty list")
-    devices = tuple(_int(d, f"{where}.devices", 0, 1023) for d in devices)
-    if len(set(devices)) != len(devices):
-        raise FleetConfigError(f"{where}.devices lists a device twice")
     negative = defaults.get("negative_prompt")
     if negative is not None and not (isinstance(negative, str) and negative.strip()):
         raise FleetConfigError(f"{where}.defaults.negative_prompt must be a non-empty string")
@@ -251,8 +279,8 @@ def _entry(raw: Any, where: str) -> FleetEntry:
         default_guidance = float(default_guidance)
     entry = FleetEntry(
         model_id=str(raw["model_id"]).rstrip("/"),
-        devices=devices,
-        port=_int(raw["port"], f"{where}.port", 1, 65535),
+        devices=placements[0][0],
+        port=placements[0][1],
         cache_dir=Path(str(raw["cache_dir"])),
         serve_args=args,
         slug=slug,
@@ -284,7 +312,24 @@ def _entry(raw: Any, where: str) -> FleetEntry:
     if kind == "video" and any(frames is None for _, _, frames in shapes):
         raise FleetConfigError(f"{where}: a video model's shape needs a frame count "
                                "(--num-frames, or HxWxF in --shapes)")
-    return entry
+    return (entry,) + tuple(
+        replace(entry, devices=devices, port=port, replica=i, slug=f"{entry.slug}-r{i + 1}",
+                cache_dir=Path(f"{entry.cache_dir}-r{i + 1}"), shared_cache=entry.cache_dir)
+        for i, (devices, port) in enumerate(placements) if i > 0)
+
+
+def _placement(raw: dict, where: str) -> tuple[tuple[int, ...], int]:
+    """One backend's (devices, port)."""
+    for name in ("devices", "port"):
+        if name not in raw:
+            raise FleetConfigError(f"{where}.{name} is required")
+    devices = raw["devices"] if isinstance(raw["devices"], list) else [raw["devices"]]
+    if not devices:
+        raise FleetConfigError(f"{where}.devices: an empty list")
+    devices = tuple(_int(d, f"{where}.devices", 0, 1023) for d in devices)
+    if len(set(devices)) != len(devices):
+        raise FleetConfigError(f"{where}.devices lists a device twice")
+    return devices, _int(raw["port"], f"{where}.port", 1, 65535)
 
 
 def _positive_ints(cls, raw: Any, where: str):
