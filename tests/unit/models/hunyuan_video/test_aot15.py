@@ -326,7 +326,9 @@ def test_probe_reset_state_zeroes_prev_mod():
 
     nxd = _JitLoadedNxd()
     buffers = [s["prev_mod"] for s in nxd.state]
-    probe = SimpleNamespace(traced_model=SimpleNamespace(nxd_model=nxd))
+    probe = SimpleNamespace(
+        traced_model=SimpleNamespace(nxd_model=nxd), state_tensor_names=ProbeApp.state_tensor_names
+    )
     ProbeApp.reset_state(probe)
     # Zeroed in place: the device buffers the probe NEFF reads are these tensor objects.
     assert all(s["prev_mod"] is b for s, b in zip(nxd.state, buffers))

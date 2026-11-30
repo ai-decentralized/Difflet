@@ -40,10 +40,6 @@ class _ProbeModelInstance(BaseModelInstance):
 
 
 class FusedProbeWrapper(ModelWrapper):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.bucket_config = None
-
     def get_model_instance(self):
         def create():
             return (
@@ -81,12 +77,10 @@ class PrefixProbeApplication(NeuronApplicationBase):
         return cls.convert_hf_to_neuron_state_dict(state, config)
 
 
-class FusedProbeApplication(PrefixProbeApplication):
-    """Common lifecycle for probes that load only their small checkpoint subset.
+class FusedProbeLifecycle(NeuronApplicationBase):
+    """One ``wrapper_cls`` around ``_model_cls``, whatever checkpoint the probe loads.
 
-    Prefix layers are replicated on each rank in the backbone's world. They do
-    not use the backbone's TP/CP/CFG collectives, so each rank reduces the full
-    signal. prev_mod is NEFF state, never a host or checkpoint tensor.
+    prev_mod is NEFF state, never a host or checkpoint tensor.
     """
 
     state_tensor_names = frozenset({"prev_mod"})
@@ -111,9 +105,18 @@ class FusedProbeApplication(PrefixProbeApplication):
         os.environ["LOCAL_WORLD_SIZE"] = str(self.config.neuron_config.world_size)
         return "--model-type=transformer -O1 --auto-cast=none"
 
-    def forward(self, hidden_states, timestep):
-        return self.models[0](hidden_states, timestep)
+    def forward(self, *model_inputs, **kwargs):
+        return self.models[0](*model_inputs, **kwargs)
 
-    def teacache_delta(self, hidden_states, timestep):
-        out = self(hidden_states, timestep)
+    def teacache_delta(self, *model_inputs):
+        out = self(*model_inputs)
         return out[0] if isinstance(out, (tuple, list)) else out
+
+
+class FusedProbeApplication(FusedProbeLifecycle, PrefixProbeApplication):
+    """Common lifecycle for probes that load only their small checkpoint subset.
+
+    Prefix layers are replicated on each rank in the backbone's world. They do
+    not use the backbone's TP/CP/CFG collectives, so each rank reduces the full
+    signal.
+    """
