@@ -200,6 +200,13 @@ def test_page_shows_the_measured_estimate():
     assert "<td>~8 s (28 steps)</td>" in info  # 1.5 + 0.25 * 28 = 8.5, FLUX's default steps
 
 
+def test_page_takes_each_models_wait_from_the_gateway():
+    page = render_page(_config(_flux()), {FLUX: "ready"})
+    assert "WAITS = queue.wait_s || {};" in page  # GET /queue: what the gateway refuses on
+    assert "/ (m.replicas" not in page  # no estimate of its own: not every replica is ready
+    assert "const tooBusy = wait > WAIT.reject_s;" in page  # at the threshold it still accepts
+
+
 @pytest.mark.parametrize("static", [False, True])
 def test_every_id_the_script_uses_exists_once(static):
     page = (render_page(None, {}, api_base="https://api.example") if static

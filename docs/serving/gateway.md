@@ -123,7 +123,7 @@ directory is put first on `PATH` when it is not on it already.
 | `GET /ready` | `200` when every model is ready, else `503`; the body lists each model's status |
 | `GET /health` | `200` while the gateway runs |
 | `GET /ui/models` | The page's model list (`id`, `label`, `kind`, `devices`, `shapes`, `status`, default `steps` and `guidance`, `estimate`), plus `wait` and `limits` |
-| `GET /queue` | Per model, the requests running or waiting: held by the gateway, plus a video backend's queued or in-progress jobs |
+| `GET /queue` | Per model, `models`: the requests running or waiting (held by the gateway, plus a video backend's queued or in-progress jobs), and `wait_s`: the estimated wait the gateway refuses on ([Wait thresholds](#wait-thresholds)), which the page shows; `null` without an `estimate` |
 | `GET /` | The page: a "Try me" tab (the generation form) and a "Performance" tab (under construction; `/#performance` opens it) |
 | `GET /info` | Every model's kind, device, shapes, estimated time and status, and an example request per model |
 
@@ -232,8 +232,8 @@ with a `Retry-After` (seconds) and a message saying why; the page shows the mess
 ### Wait thresholds
 
 A model's estimated wait is its requests running or waiting (as `GET /queue` counts them) times
-one request at its default steps, from the entry's `estimate`. A model without an `estimate` has
-no estimated wait and is never refused for it.
+one request at its default steps, from the entry's `estimate`, over its ready replicas. A model
+without an `estimate` has no estimated wait and is never refused for it.
 
 | Field | Default | From this wait |
 |---|---|---|
