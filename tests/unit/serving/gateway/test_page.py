@@ -59,6 +59,7 @@ def test_info_shows_each_models_status():
     assert '<span class="badge down"' in page  # a model missing from the statuses is down
     assert "<title>Difflet models: status and API</title>" in page
     assert '<a href="/">&larr; Generate images and videos</a>' in page
+    assert "<th>Status</th>" in page  # the head the main page's tests rule out
 
 
 def test_page_leaves_the_model_table_and_api_examples_to_info():
@@ -124,7 +125,8 @@ def test_page_has_a_try_me_tab_and_a_performance_tab():
     try_me = page.split('<section data-page="try" id="page-try">', 1)[1].split("</section>", 1)[0]
     assert 'id="run"' in try_me and 'id="results"' in try_me  # the generation page, unchanged
     assert '<section data-page="performance" id="page-performance" hidden>\n<h2>' in page
-    assert "selectPage(location.hash.slice(1))" in page  # a #performance link opens that tab
+    # on load and on hashchange: a #performance link opens that tab
+    assert page.count("selectPage(location.hash.slice(1))") == 2
 
 
 @pytest.mark.parametrize("static", [False, True])
@@ -138,7 +140,8 @@ def test_performance_tab_compares_trainium3_with_gpus(static):
     assert re.findall(r"<h3>(.*?)</h3>", perf) == [
         "Speed on one Trainium3 chip", "Output quality against an NVIDIA RTX PRO 6000",
         "Cost per output against an NVIDIA B200"]
-    for row in (
+    flat = " ".join(perf.split())
+    for part in (
         "<tr><td>FLUX.1-dev, 1024²</td><td>TP4</td><td>221.4 ms</td><td>50.7 s</td>"
         "<td>103.6 s</td><td>150 s</td></tr>",
         "<tr><td>HunyuanVideo 1.5, 480×848×121</td><td>TP2 × CFG2</td><td>9,914 ms</td>"
@@ -147,10 +150,25 @@ def test_performance_tab_compares_trainium3_with_gpus(static):
         "<td>+5.4 dB</td></tr>",
         "<tr><td>LTX-2</td><td>TP4</td><td>26.84 dB / 0.928</td><td>34.12 dB / 0.964</td>"
         "<td>−7.3 dB</td></tr>",
-        "<tr><td>Wan 2.2 T2V-A14B, 480×832×81</td><td>TP4</td><td>474.95 s</td><td>299.22 s</td>"
-        "<td>1.59×</td><td>$0.590</td><td>$1.184</td><td>2.01×</td></tr>",
+        # the cost table whole: its head in the order the rows use, then every row
+        "<thead><tr><th>Model, configuration</th><th>Layout</th><th>Trainium3 time</th>"
+        "<th>B200 time</th><th>B200 speed</th><th>Trainium3 cost</th><th>B200 cost</th>"
+        "<th>Trainium3 cheaper by</th></tr></thead>",
+        "<tr><td>FLUX.1-dev, 1024²</td><td>TP4 + SP</td><td>10.61 s</td><td>9.21 s</td>"
+        "<td>1.15×</td><td>$0.0132</td><td>$0.0364</td><td>2.77×</td></tr>",
+        "<tr><td>Wan 2.2, 480×832×81, both experts</td><td>TP4</td><td>474.95 s</td>"
+        "<td>299.22 s</td><td>1.59×</td><td>$0.590</td><td>$1.184</td><td>2.01×</td></tr>",
+        "<tr><td>HunyuanVideo 1.5, 480×848×121</td><td>TP2 × CFG2</td><td>442.55 s</td>"
+        "<td>281.65 s</td><td>1.57×</td><td>$0.550</td><td>$1.114</td><td>2.03×</td></tr>",
+        # the prices the costs follow from (test_cost_table_follows_from_its_times_and_prices)
+        "trn3.48xlarge at $71.52/h ($4.47 per chip-hour, 16 chips)",
+        "p6-b200.48xlarge at $113.93/h in us-east-1 ($14.24 per GPU-hour, 8 GPUs)",
+        # the cost runs stepped faster than the speed table's: the page says so
+        "Wan 2.2 at 81 frames took 9.09 s per step here, against 10.13 s there",
+        # one prompt per figure: no claim about a backend's accuracy
+        "so it does not characterise a backend's accuracy",
     ):
-        assert row in perf
+        assert part in flat
 
 
 def test_cost_table_follows_from_its_times_and_prices():
@@ -159,7 +177,8 @@ def test_cost_table_follows_from_its_times_and_prices():
     for _, _, t3, tb, speed, c3, cb, cheaper in _COST:
         t3, tb, c3, cb = (float(x.strip(" s$")) for x in (t3, tb, c3, cb))
         shown = (c3, cb, float(speed[:-1]), float(cheaper[:-1]))
-        # each figure is shown to three digits
+        # the arithmetic, to the three digits most cells show; the cells themselves are pinned in
+        # test_performance_tab_compares_trainium3_with_gpus
         assert shown == pytest.approx((t3 * trn3, tb * b200, t3 / tb, tb * b200 / (t3 * trn3)),
                                       rel=5e-3)
 

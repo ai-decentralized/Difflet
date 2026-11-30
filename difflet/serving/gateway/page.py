@@ -189,6 +189,7 @@ pre { margin: 0; padding: .75rem 1rem; background: var(--panel); border: 1px sol
 #page-performance h3 { margin-top: 2rem; }
 #page-performance :is(th, td):nth-child(n+3) { text-align: right;
   font-variant-numeric: tabular-nums; }
+#page-performance td:first-child { white-space: normal; min-width: 10rem; }
 .badge { display: inline-block; padding: 0 .55rem; border: 1px solid currentColor;
   border-radius: 1rem; font-size: .8rem; font-weight: 600; }
 .ready { color: var(--ready); } .loading { color: var(--loading); }
@@ -771,8 +772,8 @@ _QUALITY = (
 _COST = (
     ("FLUX.1-dev, 1024²", "TP4 + SP", "10.61 s", "9.21 s", "1.15×", "$0.0132", "$0.0364",
      "2.77×"),
-    ("Wan 2.2 T2V-A14B, 480×832×81", "TP4", "474.95 s", "299.22 s", "1.59×", "$0.590", "$1.184",
-     "2.01×"),
+    ("Wan 2.2, 480×832×81, both experts", "TP4", "474.95 s", "299.22 s", "1.59×", "$0.590",
+     "$1.184", "2.01×"),
     ("HunyuanVideo 1.5, 480×848×121", "TP2 × CFG2", "442.55 s", "281.65 s", "1.57×", "$0.550",
      "$1.114", "2.03×"),
 )
@@ -788,19 +789,21 @@ def _table(head: tuple[str, ...], rows: tuple[tuple[str, ...], ...]) -> str:
 
 
 _PERFORMANCE = f"""<h2>Trainium3 performance</h2>
-<p>Every model runs on one Trainium3 chip of a trn3.48xlarge (4 logical cores, 36 GB of HBM each)
-with Difflet's native backend, at 50 steps and seed 42. Measured in November 2026.</p>
+<p>Three evaluations from November 2026. In each, every model runs on one Trainium3 chip of a
+trn3.48xlarge (4 logical cores, 36 GB of HBM each) with Difflet's native backend, at 50 steps and
+seed 42.</p>
 <h3>Speed on one Trainium3 chip</h3>
 <p>Each model as it is meant to run, with classifier-free guidance where the model uses it.</p>
 {_table(("Model, configuration", "Layout", "Step", "Warm e2e", "Cold e2e", "Compile"), _SPEED)}
 <p class="notice"><b>Step</b>: the median interval between consecutive denoising steps of a warm
 run. <b>Warm e2e</b>: one generate process from its launch to the saved file with the weights in
 the page cache (launch, load, warm-up, encode, 50 steps, decode, save), median of three.
-<b>Cold e2e</b>: the same after dropping the page cache, with the compiled artifacts present.
-<b>Compile</b>: the build into an empty cache. A resident server loads and warms up once, so a
-served request takes less than the warm e2e. <b>Layout</b>: TP4 is tensor parallelism across the
-chip's 4 logical cores; TP2 × CFG2 runs the two guidance branches side by side on 2 cores each;
-SP adds sequence parallelism. ¹ From warm runs of 50 and 10 steps: (T50 − T10) / 40.</p>
+<b>Cold e2e</b>: the same after dropping the page cache, with the weights and the compiled
+artifacts on local NVMe. <b>Compile</b>: the build into an empty cache. A resident server loads
+and warms up once, so a served request takes less than the warm e2e. <b>Layout</b>: TP4 is tensor
+parallelism across the chip's 4 logical cores; TP2 × CFG2 runs the two guidance branches side by
+side on 2 cores each; SP adds sequence parallelism. ¹ From warm runs of 50 and 10 steps:
+(T<sub>50</sub> − T<sub>10</sub>) / 40.</p>
 <h3>Output quality against an NVIDIA RTX PRO 6000</h3>
 <p>The reference is diffusers 0.38.0 in fp32 on an RTX PRO 6000 (TF32 disabled), with the same
 model revisions, settings, prompt and bit-identical initial latents. The floor is the same
@@ -810,8 +813,10 @@ above the floor adds no error of its own.</p>
          "Trainium3 vs the floor"), _QUALITY)}
 <p class="notice">PSNR over RGB on 8-bit values / SSIM on luma, averaged per frame. Images at
 1024²; video at 9 frames for Wan and HunyuanVideo 1.5, 61 for HunyuanVideo 1.0 and 49 for LTX-2.
-Each figure is one prompt and one seed, and the gap to the floor moves with the content: on a
-second prompt Qwen-Image is 1.5 dB above its floor (33.88 dB against 32.35 dB).</p>
+Each figure is one prompt and one seed, so it does not characterise a backend's accuracy, and the
+floor depends on the bf16 implementation that produced it. For Qwen-Image the gap to the floor
+moves with the content: on a second prompt it is 1.5 dB above its floor (33.88 dB against
+32.35 dB).</p>
 <h3>Cost per output against an NVIDIA B200</h3>
 <p>One Trainium3 chip against one B200 GPU running vLLM-Omni 0.32.0 (torch.compile, cuDNN
 attention), each with one model copy and the same weights, settings, prompts and initial noise:
@@ -822,9 +827,11 @@ prices, so each output costs 2.0–2.8× less on Trainium3.</p>
          "Trainium3 cost", "B200 cost", "Trainium3 cheaper by"), _COST)}
 <p class="notice"><b>Time</b>: one request (text encoding, denoising and decode) in a resident
 process, the median of a run's steady-state requests (4 on Trainium3, 7 on the B200); the first
-request, which carries compilation and warm-up, is excluded. <b>Cost</b>: the time × the
-on-demand price of one chip or GPU: trn3.48xlarge at $71.52/h ($4.47 per chip-hour, 16 chips),
-p6-b200.48xlarge at $113.93/h in us-east-1 ($14.24 per GPU-hour, 8 GPUs).</p>"""
+request, which carries compilation and warm-up, is excluded. These runs are separate from the
+speed table's: Wan 2.2 at 81 frames took 9.09 s per step here, against 10.13 s there.
+<b>Cost</b>: the time × the on-demand price of one chip or GPU: trn3.48xlarge at $71.52/h ($4.47
+per chip-hour, 16 chips), p6-b200.48xlarge at $113.93/h in us-east-1 ($14.24 per GPU-hour, 8
+GPUs).</p>"""
 
 
 def _top(title: str) -> str:
