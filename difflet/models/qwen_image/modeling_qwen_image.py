@@ -34,6 +34,7 @@ from difflet.ops import (
     SPMDRank,
     attention,
     gather_from_tensor_model_parallel_region_with_dim,
+    joint_gather_kv_attention,
     get_cp_group,
     get_cp_rank_spmd,
     get_tensor_model_parallel_size,
@@ -431,6 +432,15 @@ class _QwenImageTrainiumAttnProcessor:
                 scale=scale, causal=False,
             )  # [B, H, S_img/cp, d], [B, H, S_txt, d]
             joint_hidden_states = torch.cat([txt_out, img_out], dim=2).transpose(1, 2)
+        elif (self.context_parallel_enabled and attention_mask is None
+              and (kernel_out := joint_gather_kv_attention(
+                  torch.cat([txt_query, img_query], dim=1).transpose(1, 2),
+                  img_key.transpose(1, 2), img_value.transpose(1, 2),
+                  txt_key.transpose(1, 2), txt_value.transpose(1, 2),
+                  scale=1.0 / math.sqrt(head_dim),
+                  constmax_sigma=cm.get("constmax_sigma"))) is not None):
+            # gather_kv through the gather-KV kernel (all-gather and attention), where it applies
+            joint_hidden_states = kernel_out.transpose(1, 2)  # [B, S_txt + S_img/cp, H, d]
         else:
             # gather_kv path: all-gather image K,V before joint attention.
             if self.context_parallel_enabled:
@@ -538,6 +548,13 @@ class _QwenImageTrainiumAttnProcessor:
             )
             return bhsd(torch.cat([txt_out, img_out], dim=2))
         if self.context_parallel_enabled:
+            out = joint_gather_kv_attention(  # the gather-KV kernel, where it applies
+                bhsd(torch.cat([img_query, txt_query], dim=1)), bhsd(img_key), bhsd(img_value),
+                bhsd(txt_key), bhsd(txt_value), scale=scale,
+                constmax_sigma=(cm or {}).get("constmax_sigma"), text_valid_len=valid)
+            if out is not None:
+                n_img = img_query.shape[1]
+                return bhsd(torch.cat([out[:, :, n_img:], out[:, :, :n_img]], dim=2))
             # K and V all-gathered separately: stacking them for one collective
             # copies both, before and after it.
             img_key, img_value = (gather_from_tensor_model_parallel_region_with_dim(

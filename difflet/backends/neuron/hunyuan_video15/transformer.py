@@ -344,6 +344,15 @@ class _JointGatherKvProcessor:
         from difflet.backends.neuron.ops_impl.attention import attention
 
         q, k, v, eq, ek, ev = _joint_qkv(attn, hidden_states, encoder_hidden_states, image_rotary_emb)
+        from difflet.backends.neuron.ops_impl.attention import joint_gather_kv_attention
+
+        out = joint_gather_kv_attention(  # the gather-KV kernel, where it applies
+            torch.cat([q, eq], dim=2), k, v, ek, ev, scale=q.shape[-1] ** -0.5,
+            constmax_sigma=getattr(attn, "constmax_sigma", None),
+            text_valid_len=attention_mask.to(torch.int32).sum(dim=1))
+        if out is not None:
+            n_local = q.shape[2]
+            return _joint_out(attn, out[:, :, :n_local], out[:, :, n_local:], hidden_states.dtype)
         group = collectives.get_cp_group()
         k_all, v_all = (collectives.gather_from_tensor_model_parallel_region_with_dim(t, 2, group) for t in (k, v))
         n_local, n = q.shape[2], self.num_image_tokens

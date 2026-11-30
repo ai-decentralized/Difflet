@@ -93,6 +93,13 @@ def cross_attention(q, k, v, *, scale: float | None = None, attention_mask=None,
     return attention(q, k, v, scale=scale, causal=False, attention_mask=attention_mask, **kwargs)
 
 
+def joint_gather_kv_attention(q, image_k, image_v, text_k, text_v, *, scale: float,
+                              constmax_sigma=None, text_valid_len=None):
+    """No gather-KV kernel on this backend: the caller all-gathers K/V and calls ``attention``."""
+    del q, image_k, image_v, text_k, text_v, scale, constmax_sigma, text_valid_len
+    return None
+
+
 def gather_kv_attention(q, k, v, *, scale: float, constmax_sigma=None):
     """No gather-KV kernel on this backend: the caller all-gathers K/V and calls ``attention``."""
     del q, k, v, scale, constmax_sigma
@@ -121,6 +128,7 @@ __all__ = [
     "joint_ring_attention",
     "joint_ulysses_attention",
     "gather_kv_attention",
+    "joint_gather_kv_attention",
     "ring_attention",
     "ulysses_attention",
 ]
