@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Protocol, Sequence
+from typing import Any, Callable, Protocol, Sequence
 
 from difflet.common.neuron_cores import (
     resolve_available_neuron_core_ids as resolve_available_neuron_core_ids,
@@ -12,6 +12,7 @@ from difflet.common.neuron_cores import (
 from difflet.serving.errors import invalid_extra_body
 from difflet.serving.options import CompilePolicy, DownloadPolicy
 from difflet.serving.types import (
+    ArtifactSet,
     DiffletGenerateRequest,
     ResolvedModelSource,
     ResolvedRuntimeBundle,
@@ -60,6 +61,59 @@ def resolve_hf_model_source(
         requested_revision=revision,
         pinned_model_path=str(pinned_path),
         resolved_source_id=resolved_source_id,
+    )
+
+
+def prepare_runtime_bundle(
+    profile: ServingProfile,
+    source: ResolvedModelSource,
+    *,
+    model_type: str,
+    compile_policy: CompilePolicy,
+    tpu: bool,
+    manager_cls: Callable[..., Any],
+    compile_specs: Callable[..., Any],
+    compile_artifact: Callable[..., Any],
+    validate_artifact: Callable[..., Any],
+    pipeline_definition: Callable[[], Any],
+    runtime_plan: Callable[..., Any],
+) -> ResolvedRuntimeBundle:
+    """The rest of a compiled preparer's ``prepare_runtime`` once the snapshot is resolved.
+
+    Every callable and ``manager_cls`` come from the calling module, read when it calls: tests
+    patch those names per module, and a lookup from here would not see the patch.
+    """
+    if tpu:
+        # The TPU stages run eagerly: nothing to build, publish or validate. Empty spec and
+        # binding sets keep ResolvedRuntimeBundle's "every required spec has a binding" true.
+        print("[difflet serve] tpu backend: eager stages, no compile artifacts")
+        specs, bindings = (), ()
+    else:
+        specs = compile_specs(source, profile)
+        manager = manager_cls(profile.cache_dir or Path.home() / ".cache" / "difflet")
+        bindings = tuple(
+            manager.prepare(
+                model_type=model_type,
+                artifact_id=spec.artifact_id,
+                identity=spec.identity,
+                policy=compile_policy,
+                compile_artifact=lambda target, spec=spec: compile_artifact(
+                    source, profile, spec, target
+                ),
+                validate_payload=lambda path, spec=spec: validate_artifact(
+                    source, profile, spec, path
+                ),
+            )
+            for spec in specs
+        )
+    pipeline = pipeline_definition()
+    return ResolvedRuntimeBundle(
+        profile=profile,
+        source=source,
+        pipeline_definition=pipeline,
+        runtime_plan=runtime_plan(profile, pipeline, specs),
+        compile_specs=specs,
+        artifacts=ArtifactSet(bindings),
     )
 
 
