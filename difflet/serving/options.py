@@ -176,9 +176,8 @@ _NATIVE_CFG_PARALLEL_SERVING_MODELS = frozenset({"wan", "hunyuan_video_15", "ltx
 _GUIDANCE_DISTILLED_MODELS = frozenset({"flux", "hunyuan_video", "minimax_h3"})
 
 # --attention const-max: the models served natively (difflet.backends.neuron.serving) that
-# have a committed const-max table (difflet/models/<model>/attn_constmax.json; the CLI's
-# CONSTMAX_MODELS), and MiniMax-H3, whose own adapter (difflet.serving.models.minimax_h3) exports the
-# variable the same way.
+# have a committed const-max table (difflet/models/<model>/attn_constmax.json), and MiniMax-H3,
+# whose own adapter (difflet.serving.models.minimax_h3) exports the variable the same way.
 _CONSTMAX_SERVING_MODELS = frozenset(
     {"flux", "qwen_image", "wan", "hunyuan_video", "hunyuan_video_15", "ltx_2", "minimax_h3"}
 )

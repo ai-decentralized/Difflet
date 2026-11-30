@@ -11,38 +11,22 @@ from difflet.cli.quant import validate_quant
 from difflet.pipeline.parallel_config import CP_MODES
 from difflet.quant.spec import ATTN_QUANT_ENV
 
-VALID_MODELS = {
-    "black-forest-labs/FLUX.1-dev",
-    "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
-    "Wan-AI/Wan2.1-T2V-14B-Diffusers",
-    "hunyuanvideo-community/HunyuanVideo",
-    "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v",
-    "Qwen/Qwen-Image",
-    "MiniMaxAI/MiniMax-H3",
-    "Lightricks/LTX-2",
+#: Hugging Face id -> (registry model_type, class in difflet.cli.orchestrators.<model_type>).
+_MODELS: dict[str, tuple[str, str]] = {
+    "black-forest-labs/FLUX.1-dev": ("flux", "FluxOrchestrator"),
+    "Wan-AI/Wan2.2-T2V-A14B-Diffusers": ("wan", "WanOrchestrator"),
+    "Wan-AI/Wan2.1-T2V-14B-Diffusers": ("wan", "WanOrchestrator"),
+    "hunyuanvideo-community/HunyuanVideo": ("hunyuan_video", "HunyuanVideoOrchestrator"),
+    "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v": (
+        "hunyuan_video_15",
+        "HunyuanVideo15Orchestrator",
+    ),
+    "Qwen/Qwen-Image": ("qwen_image", "QwenImageOrchestrator"),
+    "MiniMaxAI/MiniMax-H3": ("minimax_h3", "MiniMaxH3Orchestrator"),
+    "Lightricks/LTX-2": ("ltx_2", "LTX2Orchestrator"),
 }
-
-SERVE_VALID_MODELS = {
-    "black-forest-labs/FLUX.1-dev",
-    "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
-    "Wan-AI/Wan2.1-T2V-14B-Diffusers",
-    "hunyuanvideo-community/HunyuanVideo",
-    "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v",
-    "Qwen/Qwen-Image",
-    "Lightricks/LTX-2",
-    "MiniMaxAI/MiniMax-H3",
-}
-
-_MODEL_TYPE: dict[str, str] = {
-    "black-forest-labs/FLUX.1-dev": "flux",
-    "Wan-AI/Wan2.2-T2V-A14B-Diffusers": "wan",
-    "Wan-AI/Wan2.1-T2V-14B-Diffusers": "wan",
-    "hunyuanvideo-community/HunyuanVideo": "hunyuan_video",
-    "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v": "hunyuan_video_15",
-    "Qwen/Qwen-Image": "qwen_image",
-    "MiniMaxAI/MiniMax-H3": "minimax_h3",
-    "Lightricks/LTX-2": "ltx_2",
-}
+VALID_MODELS = frozenset(_MODELS)
+_MODEL_TYPE = {model_id: model_type for model_id, (model_type, _) in _MODELS.items()}
 
 
 def _add_model_flag(p: argparse.ArgumentParser) -> None:
@@ -51,15 +35,6 @@ def _add_model_flag(p: argparse.ArgumentParser) -> None:
         required=True,
         dest="model_id",
         help="HuggingFace model ID. One of:\n  " + "\n  ".join(sorted(VALID_MODELS)),
-    )
-
-
-def _add_serve_model_flag(p: argparse.ArgumentParser) -> None:
-    p.add_argument(
-        "--model-id",
-        required=True,
-        dest="model_id",
-        help="HuggingFace model ID. One of:\n  " + "\n  ".join(sorted(SERVE_VALID_MODELS)),
     )
 
 
@@ -103,7 +78,8 @@ def _add_parallel_flags(p: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Split the uncond/cond CFG passes across 2 data-parallel "
         "ranks (doubles world_size). Mutually exclusive with "
-        "--cp-degree>1. Only for true-CFG models (Flux, Wan, LTX-2).",
+        "--cp-degree>1. Only for true-CFG models (Wan, HunyuanVideo 1.5, LTX-2; "
+        "Qwen-Image on --backend neuron with --true-cfg-scale > 1).",
     )
     p.add_argument(
         "--sp",
@@ -114,7 +90,7 @@ def _add_parallel_flags(p: argparse.ArgumentParser) -> None:
         "across the tensor-parallel group (reduce-scatter replaces "
         "the row-parallel all-reduce; world_size unchanged). "
         "Mutually exclusive with --cp-degree>1. Supported: Flux, "
-        "Wan, HunyuanVideo.",
+        "Wan, HunyuanVideo, HunyuanVideo 1.5, Qwen-Image.",
     )
     p.add_argument(
         "--dp",
@@ -157,7 +133,9 @@ def _add_shape_flags(p: argparse.ArgumentParser) -> None:
         help="Compile a bucketed artifact covering several request shapes "
         "(e.g. 320x512x61,320x512x33; HxW for image models). All shapes "
         "share one weight copy on device. For generate, --height/--width/"
-        "--num-frames select the request shape, which must be in this set.",
+        "--num-frames select the request shape, which must be in this set. "
+        "For serve, one resident worker serves the set and rejects requests "
+        "outside it with profile_mismatch.",
     )
 
 
@@ -334,18 +312,7 @@ def _add_serve_profile_flags(p: argparse.ArgumentParser) -> None:
         help="Disable sequence parallelism for the resident model profile",
     )
     p.set_defaults(sp_enabled=None)
-    p.add_argument("--height", type=int, default=None)
-    p.add_argument("--width", type=int, default=None)
-    p.add_argument("--num-frames", type=int, default=None)
-    p.add_argument(
-        "--shapes",
-        default=None,
-        metavar="HxWxF[,HxWxF...]",
-        help="Serve several request shapes from ONE bucketed artifact / one "
-        "resident worker (HxWxF for HunyuanVideo/Wan video serving, HxW for "
-        "Flux/Qwen-Image image serving). Requests outside the set are "
-        "rejected with profile_mismatch.",
-    )
+    _add_shape_flags(p)
     p.add_argument(
         "--cache-dir",
         default=None,
@@ -387,36 +354,11 @@ def _add_serve_profile_flags(p: argparse.ArgumentParser) -> None:
         "checkpoint is written under --cache-dir at the first start and reused after. "
         "FLUX.1-dev, Qwen-Image, Wan 2.1, HunyuanVideo and LTX-2.",
     )
-    p.add_argument(
-        "--teacache-cadence",
-        type=int,
-        default=None,
-        metavar="N",
-        help="Fixed-cadence TeaCache: skip every N-th DiT step (N >= 2). Served on the TPU and "
-        "native neuron backends for FLUX, Qwen-Image, Wan 2.1, HunyuanVideo and LTX-2",
-    )
-    p.add_argument(
-        "--teacache-online-delta",
-        type=float,
-        default=None,
-        metavar="ALPHA",
-        help="Online-delta TeaCache: skip a step whose output delta is below ALPHA times the "
-        "first post-warmup delta. Served where --teacache-cadence is",
-    )
-    p.add_argument(
-        "--teacache-speedup",
-        type=float,
-        default=None,
-        metavar="X",
-        help="Adaptive TeaCache target speedup",
-    )
-    p.add_argument(
-        "--teacache-calibration", default=None, metavar="PATH", help="TeaCache calibration JSON"
-    )
+    _add_teacache_flags(p)
 
 
 def _add_teacache_flags(p: argparse.ArgumentParser) -> None:
-    """TeaCache flags, shared by ``compile`` and ``generate``.
+    """TeaCache flags, shared by ``compile``, ``generate`` and ``serve``.
 
     The probe-free modes (cadence / online-delta) are runtime-only, but the
     calibrated-adaptive mode (--teacache-speedup + --teacache-calibration) is
@@ -429,14 +371,16 @@ def _add_teacache_flags(p: argparse.ArgumentParser) -> None:
         type=int,
         default=None,
         metavar="N",
-        help="Skip every N-th DiT step (fixed cadence, no calibration)",
+        help="Skip every N-th DiT step (fixed cadence, no calibration). serve: N >= 2, on the "
+        "TPU and native neuron backends for FLUX, Qwen-Image, Wan 2.1, HunyuanVideo and LTX-2",
     )
     p.add_argument(
         "--teacache-online-delta",
         type=float,
         default=None,
         metavar="ALPHA",
-        help="Online-delta TeaCache alpha (no calibration)",
+        help="Online-delta TeaCache alpha (no calibration): skip a step whose output delta is "
+        "below ALPHA times the first post-warmup delta. serve: where --teacache-cadence is",
     )
     p.add_argument(
         "--teacache-speedup",
@@ -545,17 +489,6 @@ def _add_generate_flags(p: argparse.ArgumentParser) -> None:
 ATTENTION_CHOICES = ("cte", "const-max", "mx_attention")
 #: The env var the neuron attention and the models read for --attention const-max.
 CONSTMAX_ENV = "DIFFLET_EXP_ATTN_CONSTMAX"
-#: Models with committed const-max tables (one per DiT; Wan: one per expert).
-CONSTMAX_MODELS = frozenset({
-    "black-forest-labs/FLUX.1-dev",
-    "Qwen/Qwen-Image",
-    "Lightricks/LTX-2",
-    "Wan-AI/Wan2.1-T2V-14B-Diffusers",
-    "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
-    "hunyuanvideo-community/HunyuanVideo",
-    "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v",
-    "MiniMaxAI/MiniMax-H3",
-})
 
 
 def _add_backend_flags(p: argparse.ArgumentParser) -> None:
@@ -644,10 +577,6 @@ def _apply_backend_flags(args: argparse.Namespace) -> None:
             print("Error: --attention const-max runs on the neuron backend only "
                   "(pass --backend neuron).", file=sys.stderr)
             raise SystemExit(2)
-        if model_id not in CONSTMAX_MODELS:
-            print(f"Error: --attention const-max has no const-max table for {model_id!r}; "
-                  f"models with one: {', '.join(sorted(CONSTMAX_MODELS))}.", file=sys.stderr)
-            raise SystemExit(2)
     if attention == "mx_attention" and (backend or os.environ.get("DIFFLET_BACKEND")) != "neuron":
         # Its other refusals (trn3 and compile mode, a model with MXFP8 target layers, no ring or
         # Ulysses CP) are validate_quant's, beside --quant's.
@@ -719,11 +648,8 @@ def _require_model_backend(model_id: str, backend: str, *, source: str | None = 
 
     ``source`` names where the backend came from in the message (default ``--backend NAME``).
     """
-    from difflet.registry import resolve_model
-
-    entry = resolve_model(model_id, model_type=_MODEL_TYPE.get(model_id))
     try:
-        entry.require_backend(backend)
+        _entry(model_id).require_backend(backend)
     except ValueError as exc:
         print(f"Error: {exc} ({source or f'--backend {backend}'}).", file=sys.stderr)
         raise SystemExit(2) from None
@@ -933,8 +859,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "(read-only: no device, no compile)",
     )
     _add_model_flag(plan_cmd)
-    _add_shape_flags(plan_cmd)
-    _add_cache_flags(plan_cmd)
+    plan_cmd.add_argument("--height", type=int, default=None)
+    plan_cmd.add_argument("--width", type=int, default=None)
+    plan_cmd.add_argument("--num-frames", type=int, default=None)
+    plan_cmd.add_argument(
+        "--cache-dir",
+        default=None,
+        help="Compiled artifact cache root (default: ~/.cache/difflet/)",
+    )
     plan_cmd.add_argument(
         "--objective",
         choices=["latency", "throughput", "balanced"],
@@ -996,7 +928,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     serve = sub.add_parser("serve", help="Start OpenAI-compatible image/video serving")
-    _add_serve_model_flag(serve)
+    _add_model_flag(serve)
     serve.add_argument("--revision", default=None)
     _add_serve_profile_flags(serve)
     _add_serve_flags(serve)
@@ -1073,6 +1005,13 @@ def _validate_teacache(args: argparse.Namespace) -> None:
         raise SystemExit(1)
 
 
+def _entry(model_id: str):
+    """The registry entry of a CLI model id."""
+    from difflet.registry import resolve_model
+
+    return resolve_model(model_id, model_type=_MODEL_TYPE[model_id])
+
+
 def _capabilities(model_id: str):
     """The registry's parallel-strategy declaration for a CLI model id.
 
@@ -1082,9 +1021,7 @@ def _capabilities(model_id: str):
     together.
     """
 
-    from difflet.registry import resolve_model
-
-    return resolve_model(model_id, model_type=_MODEL_TYPE[model_id]).require_capabilities()
+    return _entry(model_id).require_capabilities()
 
 
 def _validate_sp(args: argparse.Namespace) -> None:
@@ -1101,7 +1038,7 @@ def _validate_sp(args: argparse.Namespace) -> None:
     if not _capabilities(args.model_id).supports_sp:
         print(
             f"Error: {args.model_id} does not support --sp. Sequence parallelism "
-            "is available for Flux, Wan, HunyuanVideo, and Qwen-Image.",
+            "is available for Flux, Wan, HunyuanVideo, HunyuanVideo 1.5, and Qwen-Image.",
             file=sys.stderr,
         )
         raise SystemExit(1)
@@ -1208,9 +1145,7 @@ def _registry_layout(args: argparse.Namespace) -> tuple[int, bool]:
     user gave none of tp, cfg, cp; once any is given the rest default to 1, as the model's
     orchestrator does (``hunyuan_video_15._layout``). Other entries only default the tp.
     """
-    from difflet.registry import resolve_model
-
-    default = resolve_model(args.model_id, model_type=_MODEL_TYPE[args.model_id]).default_parallel
+    default = _entry(args.model_id).default_parallel
     cfg = bool(getattr(args, "cfg_parallel", False))
     if default.cfg_parallel_enabled and not (args.tp_degree or cfg or (args.cp_degree or 1) > 1):
         return default.tp_degree, True
@@ -1221,10 +1156,7 @@ def _registry_layout(args: argparse.Namespace) -> tuple[int, bool]:
 
 def _registry_layout_is_cfg_parallel(args: argparse.Namespace) -> bool:
     """Whether the model's registry default declares a CFG-parallel layout (hv15)."""
-    from difflet.registry import resolve_model
-
-    entry = resolve_model(args.model_id, model_type=_MODEL_TYPE[args.model_id])
-    return bool(entry.default_parallel.cfg_parallel_enabled)
+    return bool(_entry(args.model_id).default_parallel.cfg_parallel_enabled)
 
 
 def _replica_tp(args: argparse.Namespace) -> int:
@@ -1322,9 +1254,7 @@ def _validate_capacity(args: argparse.Namespace) -> None:
     if platform.capabilities.flow == "gpu":
         unit, tp_note = platform.capabilities.device_unit, ""
     else:
-        from difflet.registry import resolve_model
-
-        entry = resolve_model(args.model_id, model_type=_MODEL_TYPE[args.model_id])
+        entry = _entry(args.model_id)
         unit = "NeuronCores"
         tp_note = "" if args.tp_degree else f" (registry default for {entry.name})"
     print(
@@ -1428,25 +1358,9 @@ def _get_orchestrator(args: argparse.Namespace):
             )
         return GpuOrchestrator(args, spec)
 
-    from difflet.cli.orchestrators.flux import FluxOrchestrator
-    from difflet.cli.orchestrators.hunyuan_video import HunyuanVideoOrchestrator
-    from difflet.cli.orchestrators.hunyuan_video_15 import HunyuanVideo15Orchestrator
-    from difflet.cli.orchestrators.ltx_2 import LTX2Orchestrator
-    from difflet.cli.orchestrators.minimax_h3 import MiniMaxH3Orchestrator
-    from difflet.cli.orchestrators.qwen_image import QwenImageOrchestrator
-    from difflet.cli.orchestrators.wan import WanOrchestrator
+    from difflet.cli.stage import _load_orchestrator_class
 
-    mapping = {
-        "black-forest-labs/FLUX.1-dev": FluxOrchestrator,
-        "Lightricks/LTX-2": LTX2Orchestrator,
-        "MiniMaxAI/MiniMax-H3": MiniMaxH3Orchestrator,
-        "Wan-AI/Wan2.2-T2V-A14B-Diffusers": WanOrchestrator,
-        "Wan-AI/Wan2.1-T2V-14B-Diffusers": WanOrchestrator,
-        "hunyuanvideo-community/HunyuanVideo": HunyuanVideoOrchestrator,
-        "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v": HunyuanVideo15Orchestrator,
-        "Qwen/Qwen-Image": QwenImageOrchestrator,
-    }
-    return mapping[args.model_id](args)
+    return _load_orchestrator_class(args.model_id)(args)
 
 
 def _ensure_jemalloc() -> None:
@@ -1500,13 +1414,10 @@ def check_command_args(args: argparse.Namespace) -> None:
     throwaway Namespace with ``os.environ`` restored afterwards, to refuse a bad combination before
     any compile starts.
     """
-    valid_models = SERVE_VALID_MODELS if args.command == "serve" else VALID_MODELS
-    if args.command == "plan" and getattr(args, "serving", False):
-        valid_models = SERVE_VALID_MODELS
-    if args.model_id not in valid_models:
+    if args.model_id not in VALID_MODELS:
         print(
             f"Error: Unknown model-id '{args.model_id}'. Valid model IDs:\n"
-            + "\n".join(f"  {m}" for m in sorted(valid_models)),
+            + "\n".join(f"  {m}" for m in sorted(VALID_MODELS)),
             file=sys.stderr,
         )
         raise SystemExit(1)

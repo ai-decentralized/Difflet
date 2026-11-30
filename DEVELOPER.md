@@ -421,8 +421,7 @@ To port a diffusion model, add three things:
    `backends=("trainium", ...)`.
 
 To expose the model through the CLI, also add an orchestrator under
-`difflet/cli/orchestrators/<name>.py` and register it in `difflet/cli/main.py`
-(`VALID_MODELS`, `_MODEL_TYPE`, and `_get_orchestrator`).
+`difflet/cli/orchestrators/<name>.py` and register it in `difflet/cli/main.py` (`_MODELS`).
 
 Hard rules for new modeling code (enforced by `scripts/test_imports.sh`):
 

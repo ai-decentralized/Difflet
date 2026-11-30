@@ -19,12 +19,11 @@ def test_load_known_orchestrator_returns_class():
     assert cls is QwenImageOrchestrator
 
 
-@pytest.mark.parametrize("model_id", list(stage._ORCHESTRATOR_MAP))
+@pytest.mark.parametrize("model_id", list(stage._MODELS))
 def test_load_every_mapped_orchestrator(model_id):
     cls = stage._load_orchestrator_class(model_id)
     assert isinstance(cls, type)
-    # The dotted path's final component matches the class name.
-    assert cls.__name__ == stage._ORCHESTRATOR_MAP[model_id].rsplit(".", 1)[1]
+    assert cls.__name__ == stage._MODELS[model_id][1]
 
 
 # ----------------------------------------------------------- _build_stage_parser
