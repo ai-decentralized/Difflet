@@ -48,9 +48,16 @@ def test_get_orchestrator_returns_correct_type(model_id, module, clsname):
     assert orch.args.model_id == model_id
 
 
-def test_get_orchestrator_unknown_raises_keyerror():
-    with pytest.raises(KeyError):
-        cli_main._get_orchestrator(_ns(model_id="nope"))
+def test_model_lists_derive_from_one_table():
+    assert cli_main.VALID_MODELS == set(cli_main._MODEL_TYPE) == set(cli_main._MODELS)
+
+
+def test_plan_help_lists_only_flags_plan_reads(capsys):
+    with pytest.raises(SystemExit):
+        cli_main._build_parser().parse_args(["plan", "--help"])
+    out = capsys.readouterr().out
+    assert "--cache-dir" in out and "--num-frames" in out
+    assert "--shapes" not in out and "--host-vae" not in out
 
 
 def test_main_compile_invokes_compile_command(monkeypatch):

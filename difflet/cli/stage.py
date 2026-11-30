@@ -18,27 +18,13 @@ import os
 import sys
 
 from difflet.backends.registry import available_backends
+from difflet.cli.main import _MODELS
 from difflet.pipeline.parallel_config import CP_MODES
 
 # Execution modes of non-AoT backends: the same values as
 # difflet.backends.neuron.compile.EXEC_MODES, repeated so the CLI parsers never
 # import a backend module (or torch). test_neuron_launch_c10.py pins the two together.
 EXEC_MODE_CHOICES: tuple[str, ...] = ("eager", "compile")
-
-_ORCHESTRATOR_MAP: dict[str, str] = {
-    "Wan-AI/Wan2.2-T2V-A14B-Diffusers": "difflet.cli.orchestrators.wan.WanOrchestrator",
-    "Wan-AI/Wan2.1-T2V-14B-Diffusers": "difflet.cli.orchestrators.wan.WanOrchestrator",
-    "hunyuanvideo-community/HunyuanVideo": (
-        "difflet.cli.orchestrators.hunyuan_video.HunyuanVideoOrchestrator"
-    ),
-    "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v": (
-        "difflet.cli.orchestrators.hunyuan_video_15.HunyuanVideo15Orchestrator"
-    ),
-    "Qwen/Qwen-Image": "difflet.cli.orchestrators.qwen_image.QwenImageOrchestrator",
-    "black-forest-labs/FLUX.1-dev": "difflet.cli.orchestrators.flux.FluxOrchestrator",
-    "Lightricks/LTX-2": "difflet.cli.orchestrators.ltx_2.LTX2Orchestrator",
-    "MiniMaxAI/MiniMax-H3": "difflet.cli.orchestrators.minimax_h3.MiniMaxH3Orchestrator",
-}
 
 
 def _load_orchestrator_class(name: str):
@@ -52,12 +38,10 @@ def _load_orchestrator_class(name: str):
                 "(expected 'pkg.module:Class')"
             )
         return getattr(importlib.import_module(module_path), cls_name)
-    if name not in _ORCHESTRATOR_MAP:
+    if name not in _MODELS:
         sys.exit(f"[difflet.cli.stage] unknown orchestrator: {name!r}")
-    cls_path = _ORCHESTRATOR_MAP[name]
-    module_path, cls_name = cls_path.rsplit(".", 1)
-    module = importlib.import_module(module_path)
-    return getattr(module, cls_name)
+    model_type, cls_name = _MODELS[name]
+    return getattr(importlib.import_module(f"difflet.cli.orchestrators.{model_type}"), cls_name)
 
 
 def _build_stage_parser() -> argparse.ArgumentParser:
