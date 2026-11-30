@@ -645,6 +645,20 @@ def test_mx_attention_on_another_backend_exits_before_anything_is_exported(monke
     assert os.environ["DIFFLET_EXP_ATTN_CONSTMAX"] == "1"
 
 
+@pytest.mark.parametrize(
+    "flag", [("--attention", "const-max"), ("--attention", "mx_attention"), ("--quant", "mxfp8")]
+)
+def test_neuron_only_flags_normalise_the_ambient_backend_name(monkeypatch, flag):
+    """``resolve_platform_name`` strips and lower-cases DIFFLET_BACKEND, so `` NEURON `` runs on
+    the neuron backend: its flags must not be refused for the spelling."""
+    cli_main = importlib.import_module("difflet.cli.main")
+    _isolate_env(monkeypatch, "DIFFLET_EXEC_MODE", "UNSAFE_FP8FNCAST", *_SWITCHES)
+    monkeypatch.setenv("DIFFLET_BACKEND", " NEURON ")
+    args = _parse("generate", "--model-id", QWEN, *flag)
+    cli_main._apply_backend_flags(args)
+    Q.validate_quant(args)
+
+
 def test_mx_attention_is_independent_of_quant_and_refused_where_it_cannot_run(capsys,
                                                                               monkeypatch):
     _isolate_env(monkeypatch, "DIFFLET_BACKEND", "DIFFLET_EXEC_MODE", "UNSAFE_FP8FNCAST",

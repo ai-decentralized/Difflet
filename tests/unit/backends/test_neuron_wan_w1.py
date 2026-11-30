@@ -115,8 +115,15 @@ def test_config_validates_tp_and_shape(tiny):
     assert geometry == TINY_LATENT_SHAPE[2:] and config.image_seq_len == 12
     with pytest.raises(ValueError, match="does not divide tp=3"):
         NeuronWanConfig.from_pretrained(tiny.transformer, tp_degree=3)
-    with pytest.raises(ValueError, match=r"num_frames=6 must satisfy \(num_frames - 1\) % 4"):
+    with pytest.raises(ValueError, match=r"num_frames=6 must be 4k\+1"):
         NeuronWanConfig.from_pretrained(tiny.transformer, num_frames=6)
+    # 0 and negative multiples pass the divisibility checks: 0 % 16 == 0, (-3 - 1) % 4 == 0.
+    with pytest.raises(ValueError, match="height=0 must be a positive multiple of 16"):
+        NeuronWanConfig.from_pretrained(tiny.transformer, height=0)
+    with pytest.raises(ValueError, match="width=-16 must be a positive multiple of 16"):
+        NeuronWanConfig.from_pretrained(tiny.transformer, width=-16)
+    with pytest.raises(ValueError, match=r"num_frames=-3 must be 4k\+1"):
+        NeuronWanConfig.from_pretrained(tiny.transformer, num_frames=-3)
     NeuronWanConfig.from_pretrained(tiny.transformer, sp_enabled=True).validate()
     NeuronWanConfig.from_pretrained(tiny.transformer, context_parallel_enabled=True,
                                     cp_mode="ring").validate()
