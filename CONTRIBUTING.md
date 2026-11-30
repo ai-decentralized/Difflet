@@ -58,8 +58,8 @@ say in the PR which hardware you validated on and include the command and its re
 - Files under `difflet/layers/`, `difflet/utils/`, and `difflet/models/flux/` are forked
   from [NeuronX Distributed Inference](https://github.com/aws-neuron/neuronx-distributed-inference)
   and keep upstream formatting so rebases stay clean. Keep their copyright headers intact.
-- Modeling code imports only through `difflet.ops`; `scripts/test_imports.sh` enforces
-  this. See [DEVELOPER.md](DEVELOPER.md#the-op-surface-and-backends).
+- Modeling code imports only through `difflet.ops` and `difflet.layers`; `scripts/test_imports.sh`
+  enforces this. See [DEVELOPER.md](DEVELOPER.md#the-op-surface-and-backends).
 
 ## Pull requests
 

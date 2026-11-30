@@ -1,7 +1,8 @@
 """Wan 2.2 transformer modeling — hardware-agnostic.
 
 This module is intentionally backend-neutral: it imports only from torch,
-diffusers (pure-torch utility modules), and ``difflet.ops``. It must NOT import
+diffusers (pure-torch utility modules), ``difflet.ops`` and the torch-only
+``difflet.layers.attn_constmax``. It must NOT import
 from ``neuronx_distributed``, ``nkilib``, or ``torch_neuronx``.
 
 Mapped from the diffusers reference at
@@ -47,6 +48,7 @@ from diffusers.models.embeddings import (
 )
 from diffusers.models.normalization import FP32LayerNorm
 
+from difflet.layers.attn_constmax import install_constmax_sigma, install_ring_constmax_ok
 from difflet.ops import (
     rms_norm_fp32,
     ColumnParallelLinear,
@@ -498,14 +500,7 @@ def add_constmax_sigma_(model: nn.Module, model_path) -> int:
     if len(keys) != 1:
         raise ValueError(f"DIFFLET_EXP_ATTN_CONSTMAX: no single const-max table for {model_path} "
                          f"(tables: {sorted(tables)})")
-    layers = tables[keys[0]]["layers"]
-    routed = 0
-    for i, block in enumerate(model.blocks):
-        row = layers[f"blocks.{i}.attn1"]
-        if row["ok"]:
-            block.attn1.register_buffer("constmax_sigma", torch.full((128, 1), row["sigma"]),
-                                        persistent=False)
-            routed += 1
+    routed = len(install_constmax_sigma(model, tables[keys[0]]["layers"], ("blocks",), "attn1"))
     print(f"[wan] const-max (experiment E1): {routed} of {len(model.blocks)} self-attentions "
           f"routed, table {keys[0]}", flush=True)
     return routed
@@ -524,12 +519,7 @@ def add_ring_constmax_ok_(model: nn.Module, model_path) -> int:
         print(f"[wan] ring const-max guard: no single table for {model_path}; all layers allowed",
               flush=True)
         return 0
-    layers = tables[keys[0]]["layers"]
-    kept_off = 0
-    for i, block in enumerate(model.blocks):
-        block.attn1.ring_constmax_ok = bool(layers[f"blocks.{i}.attn1"]["ok"])
-        kept_off += not block.attn1.ring_constmax_ok
-    return kept_off
+    return install_ring_constmax_ok(model, tables[keys[0]]["layers"], ("blocks",), "attn1")
 
 
 class WanAttention(nn.Module):

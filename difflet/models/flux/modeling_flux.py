@@ -35,6 +35,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from difflet.layers.activations import NeuronGELU
+from difflet.layers.attn_constmax import install_constmax_sigma
 from difflet.layers.embeddings import (
     NeuronCombinedTimestepGuidanceTextProjEmbeddings,
     NeuronCombinedTimestepTextProjEmbeddings,
@@ -331,18 +332,10 @@ class NeuronFluxTransformer2DModel(torch.nn.Module):
                 for i in range(self.config.num_single_layers)
             ]
         )
-        # Experiment E1 (evidence at 713d53d9): each attention
-        # whose layer passes the table's gap rule carries its score sigma as a [128, 1] buffer (a
-        # graph input, so each block class keeps one shared graph); the neuron backend's const-max
-        # route reads it. Table: scripts/attn_constmax/table.py.
+        # Table: scripts/attn_constmax/table.py.
         if os.environ.get("DIFFLET_EXP_ATTN_CONSTMAX") == "1":
             table = json.loads(Path(__file__).with_name("attn_constmax.json").read_text())["layers"]
-            for stack in ("transformer_blocks", "single_transformer_blocks"):
-                for i, block in enumerate(getattr(self, stack)):
-                    row = table[f"{stack}.{i}.attn"]
-                    if row["ok"]:
-                        block.attn.register_buffer("constmax_sigma", torch.full((128, 1), row["sigma"]),
-                                                   persistent=False)
+            install_constmax_sigma(self, table, ("transformer_blocks", "single_transformer_blocks"))
 
         # this might be different to DiT, this is not AdaLayerNormZero.
         # The key difference is in the initialization strategy.

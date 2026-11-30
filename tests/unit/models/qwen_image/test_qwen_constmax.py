@@ -75,4 +75,5 @@ def test_routed_layers_carry_and_pass_the_table_sigma(config, monkeypatch, maske
 def test_env_unset_adds_nothing(config, monkeypatch, masked):
     blocks, seen = _run(config, monkeypatch, None, masked=masked)
     assert not any(hasattr(b.attn, "constmax_sigma") for b in blocks)
+    assert [i for i, b in enumerate(blocks) if not b.attn.ring_constmax_ok] == [0, 52, 58]
     assert len(seen) == 60 and all(isinstance(s, str) and s == "absent" for _, s in seen)

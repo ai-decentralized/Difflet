@@ -52,7 +52,10 @@ def _run(tiny54, monkeypatch, env):
         app(**_inputs())
     finally:
         C.destroy_parallel_mesh()
-    return app.module.transformer_blocks, calls
+    blocks = app.module.transformer_blocks
+    # the ring CP guard, with or without the env: the table's 2 failures stay off const-max
+    assert [i for i, b in enumerate(blocks) if not b.attn.ring_constmax_ok] == [43, 51]
+    return blocks, calls
 
 
 def test_layers_past_the_gap_rule_stay_on_cte(tiny54, monkeypatch):
