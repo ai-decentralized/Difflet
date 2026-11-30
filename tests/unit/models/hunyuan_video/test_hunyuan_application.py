@@ -1,7 +1,7 @@
 """CPU coverage for HunyuanVideo application config/helpers and routing.
 
-Exercises the pure host-side helpers (input-bundle contracts, dtype
-normalisation, validation) and the parts of ``NeuronHunyuanVideoApplication``
+Exercises the pure host-side helpers (input-bundle contracts,
+validation) and the parts of ``NeuronHunyuanVideoApplication``
 reachable without Trainium runtime / real weights: construction against an
 empty model path (no ``config.json`` -> no backbone components), component
 declaration, and ``no_components_message`` / ``dit_input_contract`` branches.
@@ -51,30 +51,6 @@ def test_dit15_input_bundle_as_model_inputs_order():
     )
     values = [float(t[0]) for t in bundle.as_model_inputs()]
     assert values == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
-
-
-# --------------------------------------------------------------------------- #
-# _normalize_dtype
-# --------------------------------------------------------------------------- #
-@pytest.mark.parametrize(
-    "value, expected",
-    [
-        (torch.bfloat16, torch.bfloat16),
-        ("bf16", torch.bfloat16),
-        ("bfloat16", torch.bfloat16),
-        ("torch.bfloat16", torch.bfloat16),
-        ("fp32", torch.float32),
-        ("float32", torch.float32),
-        ("torch.float32", torch.float32),
-    ],
-)
-def test_normalize_dtype(value, expected):
-    assert app._normalize_dtype(value) == expected
-
-
-def test_normalize_dtype_rejects_unknown():
-    with pytest.raises(ValueError, match="Unsupported"):
-        app._normalize_dtype("int8")
 
 
 # --------------------------------------------------------------------------- #

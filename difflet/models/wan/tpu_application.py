@@ -30,6 +30,8 @@ from typing import Any
 
 import torch
 
+from difflet.pipeline.compile_cache import torch_dtype
+
 logger = logging.getLogger(__name__)
 
 #: Encode outcomes broadcast alongside the embeddings so every rank fails the
@@ -37,16 +39,6 @@ logger = logging.getLogger(__name__)
 #: collective.
 _ENCODE_OK = 0
 _ENCODE_FAILED = 1
-
-
-def _normalize_dtype(dtype: Any) -> torch.dtype:
-    if isinstance(dtype, torch.dtype):
-        return dtype
-    if isinstance(dtype, str):
-        resolved = getattr(torch, dtype.replace("torch.", ""), None)
-        if isinstance(resolved, torch.dtype):
-            return resolved
-    return torch.bfloat16
 
 
 def _sp_requested() -> bool:
@@ -222,7 +214,7 @@ class TpuWanApplication(torch.nn.Module):
 
         self.model_path = model_path
         self.parallel = parallel
-        self.dtype = _normalize_dtype(dtype)
+        self.dtype = torch_dtype(dtype, torch.bfloat16)
         self.shape = {
             "height": int(shape.get("height") or 480),
             "width": int(shape.get("width") or 832),

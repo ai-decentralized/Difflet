@@ -1,6 +1,6 @@
 """Coverage for difflet.models.wan.application pure helpers + skeleton app.
 
-Skips runtime compile/load (no Neuron). Exercises dtype normalization, the
+Skips runtime compile/load (no Neuron). Exercises the
 latent-frame formula, the per-component rank clamp, and a component-less
 ``NeuronWanApplication`` built against a model path with no config.json (so no
 sub-apps are constructed), plus its component declaration and call fallback.
@@ -65,21 +65,6 @@ def _write_config(root, subfolder, cfg):
 
 # ---------------------------------------------------------------------------
 # Pure helpers
-
-
-def test_normalize_dtype_passthrough_and_aliases():
-    assert app._normalize_dtype(torch.bfloat16) is torch.bfloat16
-    assert app._normalize_dtype("bf16") is torch.bfloat16
-    assert app._normalize_dtype("bfloat16") is torch.bfloat16
-    assert app._normalize_dtype("torch.bfloat16") is torch.bfloat16
-    assert app._normalize_dtype("fp32") is torch.float32
-    assert app._normalize_dtype("float32") is torch.float32
-    assert app._normalize_dtype("torch.float32") is torch.float32
-
-
-def test_normalize_dtype_rejects_unknown():
-    with pytest.raises(ValueError, match="Unsupported Wan dtype"):
-        app._normalize_dtype("fp8")
 
 
 def test_latent_num_frames_formula():

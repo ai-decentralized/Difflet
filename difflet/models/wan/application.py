@@ -14,6 +14,7 @@ from difflet.backends.trainium.core.multi_component_application import (
     ComponentSpec,
     MultiComponentApplication,
 )
+from difflet.pipeline.compile_cache import torch_dtype
 from difflet.utils.diffusers_adapter import load_diffusers_config
 
 
@@ -127,16 +128,6 @@ def create_wan_vae_decoder_config(
     )
 
 
-def _normalize_dtype(dtype: Any) -> torch.dtype:
-    if isinstance(dtype, torch.dtype):
-        return dtype
-    if dtype in {"bf16", "bfloat16", "torch.bfloat16"}:
-        return torch.bfloat16
-    if dtype in {"fp32", "float32", "torch.float32"}:
-        return torch.float32
-    raise ValueError(f"Unsupported Wan dtype: {dtype!r}")
-
-
 def _latent_num_frames(num_frames: int) -> int:
     return (int(num_frames) - 1) // 4 + 1
 
@@ -154,7 +145,7 @@ class NeuronWanApplication(MultiComponentApplication):
         super().__init__()
         self.model_path = model_path
         self.parallel = parallel
-        self.dtype = _normalize_dtype(dtype)
+        self.dtype = torch_dtype(dtype)
         self.shape = shape
         self.kwargs = kwargs
         self.transformer_path = os.path.join(model_path, "transformer")

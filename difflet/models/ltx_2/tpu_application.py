@@ -30,22 +30,12 @@ from difflet.models.ltx_2.contract import (
     LTX2DiTInputBundle,
     validate_ltx_2_dit_inputs,
 )
+from difflet.pipeline.compile_cache import torch_dtype
 
 logger = logging.getLogger(__name__)
 
 _ENCODE_OK = 0
 _ENCODE_FAILED = 1
-
-
-def _normalize_dtype(dtype: Any) -> torch.dtype:
-    if isinstance(dtype, torch.dtype):
-        return dtype
-    text = str(dtype).lower().removeprefix("torch.")
-    if text in {"bf16", "bfloat16"}:
-        return torch.bfloat16
-    if text in {"fp16", "float16", "half"}:
-        return torch.float16
-    return torch.float32
 
 
 def _is_encoder_rank() -> bool:
@@ -245,7 +235,7 @@ class TpuLTX2Application(torch.nn.Module):
 
         self.model_path = model_path
         self.parallel = parallel
-        self.dtype = _normalize_dtype(dtype)
+        self.dtype = torch_dtype(dtype, torch.float32)
         self.shape = {
             "height": int(shape.get("height") or LTX_2_DEFAULT_HEIGHT),
             "width": int(shape.get("width") or LTX_2_DEFAULT_WIDTH),
