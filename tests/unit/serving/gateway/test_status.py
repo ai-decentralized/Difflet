@@ -16,7 +16,7 @@ QWEN = "Qwen/Qwen-Image"
 
 
 def _entry(model_id=FLUX, port=8100):
-    return FleetEntry(model_id=model_id, device=port - 8100, port=port, cache_dir=Path("/c"),
+    return FleetEntry(model_id=model_id, devices=(port - 8100,), port=port, cache_dir=Path("/c"),
                       serve_args=("--height", "1024", "--width", "1024"))
 
 

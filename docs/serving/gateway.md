@@ -21,7 +21,7 @@ Run these from the device venv: `up` starts each backend with the interpreter it
 ```bash
 difflet gateway up     --config fleet.yaml   # start the backends, one at a time
 nohup difflet gateway serve --config fleet.yaml > gateway.out 2>&1 &   # the endpoint
-difflet gateway status --config fleet.yaml   # model, device, port, status per backend
+difflet gateway status --config fleet.yaml   # model, backend, devices, port, status per backend
 difflet gateway down   --config fleet.yaml   # stop every backend
 difflet gateway page --api-base https://api.example.com --out site/index.html   # static page
 ```
@@ -54,7 +54,7 @@ runs_dir: /mnt/nvme/difflet-fleet/runs
 models:
   - model_id: black-forest-labs/FLUX.1-dev
     slug: flux
-    device: 0
+    devices: [0]
     port: 8100
     cache_dir: /mnt/nvme/difflet-fleet/cache/flux
     env: {HF_HUB_CACHE: /mnt/nvme/hub}
@@ -70,14 +70,15 @@ models:
 | `gateway.wait` | Estimated waits at which the page warns and the gateway refuses ([Wait thresholds](#wait-thresholds)); each field optional |
 | `runs_dir` | Parent of each backend's working directory (required) |
 | `model_id` | A checkpoint `difflet serve` serves (`model_id` with a trailing `/` routes the same) |
-| `device` | The Neuron device the backend gets, all its cores |
+| `devices` | The Neuron devices the backend gets, all their cores: a list, usually of one (`devices: [3]`; a bare `3` means the same). Several (`devices: [6, 7]`) run one backend on all of them, for a model whose layout needs more cores than one device has (Wan 2.2 A14B, `--tp-degree 8`); pick devices that are directly linked (`neuron-ls`'s connected devices; on trn3 the pairs 0+1, 2+3, …, 14+15), or the backend's first collective fails. No device may be in two entries. The former `device` key is refused with this hint |
 | `port` | The backend's port on `127.0.0.1` |
-| `cache_dir` | The backend's `--cache-dir`: compiled artifacts and generated videos |
+| `replicas` | Instead of `devices` and `port`: several backends of the model, `[{devices: [1], port: 8103}, {devices: [9], port: 8113}, ...]`, each with every other field of the entry. The gateway sends each request to the ready replica with the fewest requests running or waiting (the next one if it does not answer), the page and `/queue` show the model once with its replicas' queues added, and its estimated wait is that queue over its ready replicas. Replica N (from 2) runs as slug `<slug>-rN` with cache dir `<cache_dir>-rN`, whose entries link to the first replica's (compile cache, converted and quantized weights) except `serving/`, its own video storage: start the first replica alone when its caches are still to be built |
+| `cache_dir` | The backend's `--cache-dir`: compiled artifacts and generated videos (a replica's: see `replicas`) |
 | `serve_args` | Every other `difflet serve` flag; the shape flags here are what the page shows |
 | `slug` | Optional name of the working directory; default: the model id, lower-cased, with `/` and `.` as `-` |
 | `env` | Optional extra environment for this backend (`HF_HUB_CACHE`, `PYTHONPATH`, ...) |
 | `estimate` | Optional, measured: a request takes about `base_s + per_step_s * steps` seconds. The page shows it; the wait thresholds use it at the entry's default steps (`defaults`) |
-| `defaults` | Optional `{steps, guidance, negative_prompt}`: what the page sends when its Steps or Guidance field is empty, and the steps the estimates and wait thresholds assume. Unset, the backend's own default (the model's spec). `guidance` is refused for a model that takes none (Qwen-Image, MiniMax-H3). API requests that omit them still get the backend's default. `negative_prompt` (video models with guidance only) is different: the gateway adds it to every `/v1/videos` form that has no `negative_prompt` field, page and API alike, since the backends otherwise run CFG against an empty prompt; a client's own `negative_prompt`, even an empty one, is forwarded as sent. Wan 2.1 and LTX-2 ship one in their model cards |
+| `defaults` | Optional `{steps, guidance, negative_prompt, guidance_2}`: what the page sends when its Steps or Guidance field is empty, and the steps the estimates and wait thresholds assume. Unset, the backend's own default (the model's spec). `guidance` is refused for a model that takes none (Qwen-Image, MiniMax-H3). API requests that omit them still get the backend's default. `negative_prompt` (video models with guidance only) is different: the gateway adds it to every `/v1/videos` form that has no `negative_prompt` field, page and API alike, since the backends otherwise run CFG against an empty prompt; a client's own `negative_prompt`, even an empty one, is forwarded as sent. Wan 2.1 and LTX-2 ship one in their model cards. `guidance_2` (Wan 2.2 A14B only) is filled in the same way as `guidance_scale_2`, the low-noise stage's scale (the model card's 3.0; without it the backend reuses `guidance_scale`) |
 
 The file is refused, with the field named, when a field is unknown, a model, device, port or
 slug repeats, the gateway's port is also a backend's, `serve_args` sets `--host`, `--port`,
@@ -89,9 +90,16 @@ positive integer, or the waits are not `notice_s <= suggest_s <= reject_s`.
 Each backend is started as
 
 ```text
-taskset -c <the device's NUMA-node CPUs> <python> -m difflet.cli.main serve \
+taskset -c <its CPU share> <python> -m difflet.cli.main serve \
   --model-id <model_id> --host 127.0.0.1 --port <port> --cache-dir <cache_dir> <serve_args>
 ```
+
+Its CPU share: the CPUs of its (first) device's NUMA node, split evenly among the fleet's backends
+on that node in file order, as runs of whole cores (a core with its hyper-thread siblings); the
+first `cores % backends` get one core more, and the shares do not overlap, so one model's host work
+(prompt encoders, decoders) never takes another's CPUs. Shares are computed over the whole file,
+so restarting one backend keeps every other's. On trn3 (devices 0-7 on node 1, 8-15 on node 0, 48
+cores each) seven backends on a node get 6-7 cores (12-14 CPUs) each.
 
 with the launcher's environment, then the entry's `env`, then these, which always win:
 `NEURON_RT_VISIBLE_CORES=<the device's cores>`, `DIFFLET_BACKEND=neuron`, `NEURON_NUMA_PIN=0`,
@@ -104,15 +112,19 @@ directory is put first on `PATH` when it is not on it already.
 | Route | Behavior |
 |---|---|
 | `POST /v1/chat/completions` | Routed by the JSON body's `model` (an image model) |
+| `POST /v1/images/jobs` | A chat completion (the same body) as a job, for a client behind a proxy that ends a request early (Cloudflare: ~100 s): admitted like one, answered at once with `{"id": "image_job_...", "object": "image.job", "status": "pending", ...}`; the gateway holds the backend request until it ends. The page uses it |
+| `GET /v1/images/jobs/{id}` | The job, only for the client that created it (as for `DELETE /v1/videos/{id}`), else `404 image_job_not_found`: `status` `pending` (queued or running on its backend), `completed` with `result` (the backend's chat completion), or `failed` with `error` (the backend's error object plus its HTTP `status`). Kept 15 min after it ends; in the gateway's memory, so a gateway restart forgets it |
+| `DELETE /v1/images/jobs/{id}` | Cancels a pending job (the backend drops it while queued; a running one ends unseen) or forgets a finished one, for its client only; its slot frees at once |
 | `POST /v1/videos`, `POST /v1/videos/sync` | Routed by the form's `model` (a video model); the form bytes, keyframe files included, are forwarded unchanged |
-| `GET /v1/videos/{id}`, `GET /v1/videos/{id}/content`, `DELETE /v1/videos/{id}` | Asked of each video backend in turn; the first answer that is not `404` is returned |
+| `GET /v1/videos/{id}`, `GET /v1/videos/{id}/content` | Asked of each video backend in turn; the first answer that is not `404` is returned |
+| `DELETE /v1/videos/{id}` | Cancels a video job, only for the client that created it through this gateway (its `X-Difflet-Client` id, else its IP) while the gateway tracks it; any other id answers `404 video_not_found`, as an unknown one. The backend cancels a queued job and refuses a running one (`409 video_in_progress`); a cancelled job stops counting against `limits.client_active` at once. The page's Cancel uses it; operators can delete any job on the backend's own port |
 | `GET /v1/videos?model=...` | That model's job list; `model` is required and removed before forwarding (`limit`, `after` pass through) |
-| `GET /v1/models` | Every configured model with `difflet_kind`, `difflet_device`, `difflet_shapes` (`HxW` or `HxWxF`) and `difflet_status` |
+| `GET /v1/models` | Every configured model, once, with `difflet_kind`, `difflet_devices` (every device of every replica), `difflet_replicas` (each replica's devices), `difflet_shapes` (`HxW` or `HxWxF`) and `difflet_status` (its best replica's: ready, recovering, loading, down) |
 | `GET /ready` | `200` when every model is ready, else `503`; the body lists each model's status |
 | `GET /health` | `200` while the gateway runs |
-| `GET /ui/models` | The page's model list (`id`, `label`, `kind`, `device`, `shapes`, `status`, default `steps` and `guidance`, `estimate`), plus `wait` and `limits` |
+| `GET /ui/models` | The page's model list (`id`, `label`, `kind`, `devices`, `shapes`, `status`, default `steps` and `guidance`, `estimate`), plus `wait` and `limits` |
 | `GET /queue` | Per model, the requests running or waiting: held by the gateway, plus a video backend's queued or in-progress jobs |
-| `GET /` | The generation page |
+| `GET /` | The page: a "Try me" tab (the generation form) and a "Performance" tab (under construction; `/#performance` opens it) |
 | `GET /info` | Every model's kind, device, shapes, estimated time and status, and an example request per model |
 
 Backend answers, errors included, come back with their status and body unchanged. The gateway's
@@ -125,11 +137,14 @@ own errors use the backends' error format:
 | 400 | `wrong_endpoint` | A video model on chat completions, or an image model on `/v1/videos` |
 | 503 | `model_unavailable` | The backend does not answer: still loading (its process is up) or down. For a video id lookup: no backend owns the id and at least one did not answer |
 | 404 | `video_not_found` | No video backend knows the id |
+| 404 | `image_job_not_found` | No image job with that id for this client (unknown, someone else's, or forgotten) |
 | 413 | `request_too_large` | The body is larger than any backend accepts (40 MiB) |
 | 429 | `ip_rate_limited`, `client_rate_limited`, `client_busy`, `model_busy` | A generation refused by a limit ([Limits for a public page](#limits-for-a-public-page)); with `Retry-After` |
 
 The gateway never times a request out: a backend owns its queue and request timeouts, and a
-video can wait for hours in its queue. When the client disconnects while the backend is still
+video can wait for hours in its queue. An image backend's queue is bounded by its
+`--request-timeout` (its default queue limit since #210): behind the page's image jobs, give it
+one as long as its queue can take (the example fleet: 3600 s, past 100 queued × ~10 s). When the client disconnects while the backend is still
 working, the gateway closes the upstream request and the backend cancels it.
 
 ## Status
@@ -235,10 +250,12 @@ Every threshold the page and the messages show is the configured value, not a fi
   passes (24 h for videos). An image has no queue timeout unless `--queue-timeout` sets one: it
   waits until its `--request-timeout` (300 s) ends it with `504`. Different models run in parallel.
 - A backend serves only the shapes it was started with; any other gets `profile_mismatch`.
-- One backend per model, and no queue in the gateway.
+- No queue in the gateway: a model's requests queue in its backends, spread over its replicas
+  when they are sent; a request queued on one replica does not move to another that frees up.
 - A `difflet serve` process that dies stays down until `up` is run again (`difflet serve` does
   restart its own worker after a worker failure).
-- All backends on one NUMA node share its CPUs, and each worker rank sizes its thread count from
-  the host's CPU count, so host-side stages of several models running at once (text encoders, a
-  host VAE) contend for CPUs.
+- Each backend has its own CPU share, so a model's host work runs on fewer CPUs than a whole
+  node: a backend alone on the host is slower on its host-side stages than with the whole node,
+  and faster than when every model shares it (the 2026-11-29 load test: FLUX took 22 s instead of
+  8.5 s per image with six backends on one node's CPUs).
 - Linux only: the launcher uses `taskset` and `/proc`.

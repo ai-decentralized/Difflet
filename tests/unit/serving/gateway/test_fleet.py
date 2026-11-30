@@ -13,10 +13,12 @@ FLUX = "black-forest-labs/FLUX.1-dev"
 HV = "hunyuanvideo-community/HunyuanVideo"
 
 
-def _entry(model_id=FLUX, device=0, port=8100, serve_args=("--height", "1024", "--width", "1024"),
+def _entry(model_id=FLUX, devices=(0,), port=8100, serve_args=("--height", "1024", "--width", "1024"),
            **extra):
-    return {"model_id": model_id, "device": device, "port": port,
-            "cache_dir": f"/tmp/cache/{device}", "serve_args": list(serve_args), **extra}
+    devices = list(devices) if isinstance(devices, (list, tuple)) else devices
+    first = devices[0] if isinstance(devices, list) and devices else devices
+    return {"model_id": model_id, "devices": devices, "port": port,
+            "cache_dir": f"/tmp/cache/{first}", "serve_args": list(serve_args), **extra}
 
 
 def _load(tmp_path, *models, gateway=None):
@@ -29,7 +31,7 @@ def _load(tmp_path, *models, gateway=None):
 
 def test_load_example_fleet():
     config = load_fleet(EXAMPLE)
-    assert sorted(e.device for e in config.models) == list(range(len(config.models)))
+    assert sorted(d for e in config.models for d in e.devices) == list(range(len(config.models)))
     videos = [e.model_id for e in config.models if e.kind == "video"]
     assert videos[0] == "hunyuanvideo-community/HunyuanVideo"  # the page lists in file order
     assert videos[-1] == "Wan-AI/Wan2.1-T2V-14B-Diffusers"  # the slowest last
@@ -38,8 +40,8 @@ def test_load_example_fleet():
     assert all(e.estimate for e in config.models)  # every example backend was measured
     assert (config.host, config.port) == ("127.0.0.1", 8000)  # behind a TLS proxy on the host
     assert config.cors_origins == ("https://difflet.yottalabs.ai",)
-    assert config.limits == Limits(client_active=1, client_per_hour=20, ip_per_hour=2000)
-    assert config.wait == Wait(notice_s=1800, suggest_s=1800, reject_s=7200)
+    assert config.limits == Limits(client_active=3, client_per_hour=20, ip_per_hour=2000)
+    assert config.wait == Wait(notice_s=1800, suggest_s=1800, reject_s=10800)
 
 
 def test_gateway_section_defaults(tmp_path):
@@ -154,10 +156,10 @@ def test_video_shapes_from_shapes_flag(tmp_path):
     assert config.video_entries() == config.models
 
 
-@pytest.mark.parametrize("field", ["device", "port", "model_id", "slug"])
+@pytest.mark.parametrize("field", ["devices", "port", "model_id", "slug"])
 def test_duplicate_device_port_or_model_rejected(tmp_path, field):
     first = _entry(slug="a")
-    second = _entry(HV, device=1, port=8101, slug="b",
+    second = _entry(HV, devices=(1,), port=8101, slug="b",
                     serve_args=["--height", "320", "--width", "512", "--num-frames", "61"])
     second[field] = first[field]
     with pytest.raises(FleetConfigError, match=field):
@@ -240,3 +242,96 @@ def test_serving_output_modality(model_id):
 def test_serving_output_modality_unknown():
     with pytest.raises(ValueError):
         serving_output_modality("nobody/nothing")
+
+
+WAN22 = "Wan-AI/Wan2.2-T2V-A14B-Diffusers"
+_WAN_SHAPE = ("--height", "480", "--width", "832", "--num-frames", "81")
+
+
+def test_an_entry_on_several_devices(tmp_path):
+    (entry,) = _load(tmp_path, _entry(model_id=WAN22, devices=[6, 7], serve_args=_WAN_SHAPE)).models
+    assert (entry.devices, entry.device_label) == ((6, 7), "6+7")
+    (single,) = _load(tmp_path, _entry()).models  # devices: [0]
+    assert (single.devices, single.device_label) == ((0,), "0")
+    (bare,) = _load(tmp_path, _entry(devices=2)).models  # one device may be written bare
+    assert bare.devices == (2,)
+
+
+def test_the_old_device_key_names_its_replacement(tmp_path):
+    raw = _entry()
+    raw["device"] = raw.pop("devices")[0]
+    with pytest.raises(FleetConfigError, match=r"device is now devices, a list \(devices: \[3\]\)"):
+        _load(tmp_path, raw)
+
+
+@pytest.mark.parametrize("devices, match", [([], "empty list"), ([6, 6], "twice"),
+                                            ([6, "7"], "devices")])
+def test_bad_device_lists_rejected(tmp_path, devices, match):
+    with pytest.raises(FleetConfigError, match=match):
+        _load(tmp_path, _entry(model_id=WAN22, devices=devices, serve_args=_WAN_SHAPE))
+
+
+def test_a_device_shared_by_two_entries_is_rejected(tmp_path):
+    with pytest.raises(FleetConfigError, match="device 7 is in more than one backend's devices"):
+        _load(tmp_path, _entry(model_id=WAN22, devices=[6, 7], serve_args=_WAN_SHAPE),
+              _entry(devices=[7], port=8101))
+
+
+def test_guidance_2_default_for_wan22_only(tmp_path):
+    (entry,) = _load(tmp_path, _entry(model_id=WAN22, devices=[6, 7], serve_args=_WAN_SHAPE,
+                                      defaults={"guidance_2": 3})).models
+    assert entry.default_guidance_2 == 3.0
+    assert entry.form_defaults == {"guidance_scale_2": "3.0"}
+    wan21 = _entry(model_id="Wan-AI/Wan2.1-T2V-14B-Diffusers", serve_args=_WAN_SHAPE,
+                   defaults={"guidance_2": 3.0})
+    with pytest.raises(FleetConfigError, match="one denoising stage"):
+        _load(tmp_path, wan21)
+    with pytest.raises(FleetConfigError, match="guidance_2 must be a number"):
+        _load(tmp_path, _entry(model_id=WAN22, serve_args=_WAN_SHAPE, defaults={"guidance_2": -1}))
+
+
+def _replicated(model_id=WAN22, serve_args=_WAN_SHAPE, **extra):
+    """An entry whose backends are ``replicas``: 6+7 (port 8106), 12+13 (8116), 14+15 (8126)."""
+    return {"model_id": model_id, "slug": "wan22", "cache_dir": "/c/wan22",
+            "serve_args": list(serve_args),
+            "replicas": [{"devices": [6, 7], "port": 8106}, {"devices": [12, 13], "port": 8116},
+                         {"devices": [14, 15], "port": 8126}], **extra}
+
+
+def test_replicas_are_backends_of_one_model(tmp_path):
+    config = _load(tmp_path, _entry(), _replicated(estimate={"base_s": 1, "per_step_s": 2}))
+    backends = config.backends(WAN22)
+    assert [b.slug for b in backends] == ["wan22", "wan22-r2", "wan22-r3"]
+    assert [b.port for b in backends] == [8106, 8116, 8126]
+    assert [b.devices for b in backends] == [(6, 7), (12, 13), (14, 15)]
+    assert [b.replica for b in backends] == [0, 1, 2]
+    # each keeps its own video storage; replicas share the first one's caches
+    assert [str(b.cache_dir) for b in backends] == ["/c/wan22", "/c/wan22-r2", "/c/wan22-r3"]
+    assert [b.shared_cache for b in backends] == [None, Path("/c/wan22"), Path("/c/wan22")]
+    assert all(b.estimate == (1.0, 2.0) and b.serve_args == _WAN_SHAPE for b in backends)
+    assert config.entry(WAN22) is backends[0]
+    assert [e.model_id for e in config.model_entries()] == [FLUX, WAN22]
+    assert config.devices_label(WAN22) == "6+7, 12+13, 14+15"
+    assert config.devices_label(FLUX) == "0"
+    assert len(config.models) == 4 and config.backends(FLUX) == (config.entry(FLUX),)
+
+
+@pytest.mark.parametrize("change,message", [
+    ({"devices": [6, 7]}, "give devices and port, or replicas"),
+    ({"replicas": []}, "replicas: a non-empty list"),
+    ({"replicas": [{"devices": [6, 7]}]}, r"replicas\[0\]\.port is required"),
+    ({"replicas": [{"devices": [6, 7], "port": 8106, "slug": "x"}]}, "unknown field 'slug'"),
+    ({"replicas": [{"devices": [6, 7], "port": 8106}, {"devices": [7], "port": 8116}]},
+     "device 7 is in more than one backend's devices"),
+    ({"replicas": [{"devices": [6, 7], "port": 8106}, {"devices": [8], "port": 8106}]},
+     "port 8106 appears more than once"),
+])
+def test_bad_replicas_are_refused(tmp_path, change, message):
+    with pytest.raises(FleetConfigError, match=message):
+        _load(tmp_path, {**_replicated(), **change})
+
+
+def test_a_model_in_two_entries_is_still_refused(tmp_path):
+    with pytest.raises(FleetConfigError, match="model_id .* appears more than once"):
+        _load(tmp_path, _entry(), _entry(devices=[1], port=8101))
+

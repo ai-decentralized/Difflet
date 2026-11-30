@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -24,9 +25,9 @@ NOT_FOUND = {"error": {"message": "Video job was not found", "type": "invalid_re
 def _config(tmp_path, **gateway):
     image = ("--height", "1024", "--width", "1024")
     return FleetConfig(host="0.0.0.0", port=8000, runs_dir=tmp_path, models=(
-        FleetEntry(FLUX, 0, 8100, Path("/c/0"), image),
-        FleetEntry(HV, 3, 8103, Path("/c/3"), ("--shapes", "320x512x61,320x512x33")),
-        FleetEntry(LTX, 4, 8104, Path("/c/4"),
+        FleetEntry(FLUX, (0,), 8100, Path("/c/0"), image),
+        FleetEntry(HV, (3,), 8103, Path("/c/3"), ("--shapes", "320x512x61,320x512x33")),
+        FleetEntry(LTX, (4,), 8104, Path("/c/4"),
                    ("--height", "512", "--width", "768", "--num-frames", "121"))), **gateway)
 
 
@@ -173,9 +174,9 @@ def test_videos_sync_streams_bytes(tmp_path, backends):
 
 def _negative_config(tmp_path):
     return FleetConfig(host="0.0.0.0", port=8000, runs_dir=tmp_path, models=(
-        FleetEntry(HV, 3, 8103, Path("/c/3"), ("--shapes", "320x512x61"),
+        FleetEntry(HV, (3,), 8103, Path("/c/3"), ("--shapes", "320x512x61"),
                    default_negative_prompt="static, overexposed"),
-        FleetEntry(LTX, 4, 8104, Path("/c/4"),
+        FleetEntry(LTX, (4,), 8104, Path("/c/4"),
                    ("--height", "512", "--width", "768", "--num-frames", "121"))))
 
 
@@ -211,6 +212,22 @@ def test_video_form_gets_the_entry_negative_prompt(tmp_path, backends):
     assert post(content=sent, headers={"Content-Type": ctype}).content == sent  # the client's own
     sent, ctype = _multipart([("model", LTX), ("prompt", "a fox")])  # LTX-2: no default here
     assert post(content=sent, headers={"Content-Type": ctype}).content == sent
+
+
+def test_video_form_gets_every_entry_form_default(tmp_path, backends):
+    backends.routes[(8103, "POST", "/v1/videos/sync")] = httpx.Response(200, content=b"mp4")
+    config = FleetConfig(host="0.0.0.0", port=8000, runs_dir=tmp_path, models=(
+        FleetEntry(HV, (3,), 8103, Path("/c/3"), ("--shapes", "320x512x61"),
+                   default_negative_prompt="static", default_guidance_2=3.0),))
+    client = _client(tmp_path, backends, config=config, statuses={HV: "ready"})
+    multipart, ctype = _multipart([("model", HV), ("prompt", "a fox"), ("guidance_scale_2", "2.5")])
+    assert client.post("/v1/videos/sync", content=multipart,
+                       headers={"Content-Type": ctype}).status_code == 200
+    assert asyncio.run(_forwarded_form(backends.seen[-1])) == {  # the client's own value wins
+        "model": HV, "prompt": "a fox", "guidance_scale_2": "2.5", "negative_prompt": "static"}
+    assert client.post("/v1/videos/sync", data={"model": HV, "prompt": "a fox"}).status_code == 200
+    form = asyncio.run(_forwarded_form(backends.seen[-1]))
+    assert (form["negative_prompt"], form["guidance_scale_2"]) == ("static", "3.0")
 
 
 def test_backend_error_passed_through(tmp_path, backends):
@@ -262,12 +279,46 @@ def test_video_content_streams_from_owner(tmp_path, backends):
     assert backends.ports() == [8103]
 
 
-def test_video_delete_fan_out(tmp_path, backends):
+def test_video_delete_only_by_the_client_that_created_the_job(tmp_path, backends):
+    backends.routes[(8104, "POST", "/v1/videos")] = httpx.Response(200, json={"id": "video_gen_3"})
     backends.routes[(8104, "DELETE", "/v1/videos/video_gen_3")] = httpx.Response(
         200, json={"id": "video_gen_3", "deleted": True})
-    resp = _client(tmp_path, backends).delete("/v1/videos/video_gen_3")
+    backends.routes[(8104, "GET", "/v1/videos")] = httpx.Response(
+        200, json={"data": [{"id": "video_gen_3", "status": "queued"}]})
+    client = _client(tmp_path, backends)
+    form, ctype = _multipart([("model", LTX), ("prompt", "x")])
+    me, you = _as("me-123456", **{"Content-Type": ctype}), _as("you-123456")
+    assert client.post("/v1/videos", content=form, headers=me).status_code == 200
+
+    seen = len(backends.seen)
+    other = client.delete("/v1/videos/video_gen_3", headers=you)
+    assert other.status_code == 404 and _code(other) == "video_not_found"  # as an unknown id
+    assert client.delete("/v1/videos/video_gen_3").status_code == 404  # no client id: the IP's
+    assert len(backends.seen) == seen  # never reached a backend
+
+    resp = client.delete("/v1/videos/video_gen_3", headers=_as("me-123456"))
     assert resp.status_code == 200 and resp.json()["deleted"] is True
-    assert [r.method for r in backends.seen] == ["DELETE", "DELETE"]
+    assert [r.method for r in backends.seen[seen:]] == ["DELETE", "DELETE"]  # HV's 404, LTX-2's
+    # cancelled: no longer tracked, so a second cancel answers as an unknown id
+    assert client.delete("/v1/videos/video_gen_3", headers=_as("me-123456")).status_code == 404
+
+
+def test_video_delete_of_a_running_job_keeps_it_counted(tmp_path, backends):
+    backends.routes[(8104, "POST", "/v1/videos")] = httpx.Response(200, json={"id": "video_gen_4"})
+    conflict = {"error": {"message": "Video generation is already in progress",
+                          "type": "invalid_request_error", "code": "video_in_progress"}}
+    backends.routes[(8104, "DELETE", "/v1/videos/video_gen_4")] = httpx.Response(409, json=conflict)
+    backends.routes[(8104, "GET", "/v1/videos")] = httpx.Response(
+        200, json={"data": [{"id": "video_gen_4", "status": "in_progress"}]})
+    config = _config(tmp_path, limits=Limits(client_active=1, client_per_hour=20, ip_per_hour=2000))
+    client = _client(tmp_path, backends, config=config)
+    form, ctype = _multipart([("model", LTX), ("prompt", "x")])
+    me = _as("me-123456", **{"Content-Type": ctype})
+    assert client.post("/v1/videos", content=form, headers=me).status_code == 200
+    resp = client.delete("/v1/videos/video_gen_4", headers=_as("me-123456"))
+    assert resp.status_code == 409 and _code(resp) == "video_in_progress"
+    busy = client.post("/v1/videos", content=form, headers=me)
+    assert busy.status_code == 429 and _code(busy) == "client_busy"  # still running, still counted
 
 
 def test_unknown_video_id_404(tmp_path, backends):
@@ -314,7 +365,7 @@ def test_models_lists_config(tmp_path, backends):
     assert [m["id"] for m in data] == [FLUX, HV, LTX]
     assert data[0]["difflet_kind"] == "image" and data[0]["difflet_shapes"] == ["1024x1024"]
     assert data[1]["difflet_shapes"] == ["320x512x61", "320x512x33"]
-    assert data[1]["difflet_device"] == 3 and data[1]["difflet_status"] == "loading"
+    assert data[1]["difflet_devices"] == [3] and data[1]["difflet_status"] == "loading"
     assert backends.seen == []
 
 
@@ -486,7 +537,8 @@ def test_ui_models_lists_the_page_models_with_live_status(tmp_path, backends):
     assert body["wait"] == {"notice_s": 60, "suggest_s": 120, "reject_s": 300}
     assert body["limits"] == {"client_active": 1, "client_per_hour": 5, "ip_per_hour": 2000}
     flux, hv, ltx = body["models"]
-    assert flux == {"id": FLUX, "label": "FLUX.1-dev", "kind": "image", "device": 0,
+    assert flux == {"id": FLUX, "label": "FLUX.1-dev", "kind": "image", "devices": "0",
+                    "replicas": 1,
                     "shapes": [[1024, 1024, None]], "status": "ready", "steps": 28,
                     "guidance": 3.5, "estimate": None}
     assert (hv["id"], hv["status"], hv["shapes"]) == (HV, "loading", [[320, 512, 61], [320, 512, 33]])
@@ -658,7 +710,7 @@ def test_the_wait_threshold_assumes_the_fleet_default_steps(tmp_path, backends, 
     # at the fleet's 100 steps 3 x 110 = 330 s > 250 s.
     assert model_defaults(HV)[0] == 50
     config = FleetConfig(host="0.0.0.0", port=8000, runs_dir=tmp_path, models=(
-        FleetEntry(HV, 3, 8103, Path("/c/3"), ("--shapes", "320x512x61"), estimate=(10, 1.0),
+        FleetEntry(HV, (3,), 8103, Path("/c/3"), ("--shapes", "320x512x61"), estimate=(10, 1.0),
                    default_steps=default_steps),), wait=Wait(1, 1, 250))
     backends.routes[(8103, "GET", "/v1/videos")] = httpx.Response(200, json={"data": [
         {"id": f"video_gen_{i}", "status": "queued"} for i in range(3)]})
@@ -676,9 +728,9 @@ def test_model_busy_names_shorter_waits(tmp_path, backends):
     hv_each = 10 + 1.0 * model_defaults(HV)[0]
     image = ("--height", "1024", "--width", "1024")
     config = FleetConfig(host="0.0.0.0", port=8000, runs_dir=tmp_path, models=(
-        FleetEntry(FLUX, 0, 8100, Path("/c/0"), image),
-        FleetEntry(HV, 3, 8103, Path("/c/3"), ("--shapes", "320x512x61"), estimate=(10, 1.0)),
-        FleetEntry(LTX, 4, 8104, Path("/c/4"),
+        FleetEntry(FLUX, (0,), 8100, Path("/c/0"), image),
+        FleetEntry(HV, (3,), 8103, Path("/c/3"), ("--shapes", "320x512x61"), estimate=(10, 1.0)),
+        FleetEntry(LTX, (4,), 8104, Path("/c/4"),
                    ("--height", "512", "--width", "768", "--num-frames", "121"),
                    estimate=(5, 0.5))), wait=Wait(1, 1, int(2.5 * hv_each)))
     backends.routes[(8103, "GET", "/v1/videos")] = httpx.Response(200, json={"data": [
@@ -693,3 +745,326 @@ def test_model_busy_names_shorter_waits(tmp_path, backends):
     assert f"over {_duration(int(2.5 * hv_each))}" in message  # the configured threshold
     assert resp.headers["retry-after"] == str(round(hv_each))  # one request ahead must finish
     assert [r.method for r in backends.seen] == ["GET"] * len(backends.seen)  # nothing forwarded
+
+
+IMAGE_ANSWER = {"choices": [{"message": {"content": [
+    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}}]}
+
+
+def _image_jobs_app(tmp_path, answers, release, cancelled, **gateway):
+    """A gateway whose FLUX backend answers each chat completion with the next of ``answers``
+    (status, json) once ``release`` is set, setting ``cancelled`` when the gateway drops one."""
+    seen = []
+
+    async def backend(request: httpx.Request) -> httpx.Response:
+        await request.aread()
+        if request.url.path != "/v1/chat/completions":
+            return httpx.Response(404, json=NOT_FOUND)
+        seen.append(request)
+        try:
+            await release.wait()  # queued or generating
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        status, body = answers.pop(0)
+        return httpx.Response(status, json=body)
+
+    async def ready():
+        return {}
+
+    app = create_gateway_app(_config(tmp_path, **gateway), status_fn=ready,
+                             client=httpx.AsyncClient(transport=httpx.MockTransport(backend)))
+    return app, seen
+
+
+async def _until(check):
+    for _ in range(300):
+        if await check():
+            return True
+        await asyncio.sleep(0.01)
+    return False
+
+
+def test_image_job_is_held_by_the_gateway_and_read_by_its_client_only(tmp_path, clock):
+    async def run():
+        release, cancelled = asyncio.Event(), asyncio.Event()
+        app, seen = _image_jobs_app(tmp_path, [(200, IMAGE_ANSWER)], release, cancelled)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://gw") as client:
+            async def queue():
+                clock[0] += gateway_app._POLL_CACHE_S  # past the shared poll window
+                return (await client.get("/queue")).json()["models"][FLUX]
+
+            async def sent():
+                return bool(seen)
+
+            body = json.dumps(_chat()).encode()
+            made = await client.post("/v1/images/jobs", content=body, headers=_as(
+                "me-123456", **{"Content-Type": "application/json", "Authorization": "Bearer x"}))
+            assert made.status_code == 200
+            job = made.json()
+            assert job["id"].startswith("image_job_") and job["status"] == "pending"
+            assert job["model"] == FLUX and job["object"] == "image.job"
+            assert await _until(sent)
+            assert seen[0].content == body  # the chat completion, forwarded unchanged
+            assert "authorization" not in seen[0].headers
+            assert await queue() == 1  # counted while queued or running
+            path = f"/v1/images/jobs/{job['id']}"
+            assert _code(await client.get(path, headers=_as("you-123456"))) == "image_job_not_found"
+            assert _code(await client.get(path)) == "image_job_not_found"  # no id: not the owner
+            assert (await client.get(path, headers=_as("me-123456"))).json()["status"] == "pending"
+            release.set()
+
+            async def done():
+                state = (await client.get(path, headers=_as("me-123456"))).json()
+                return state["status"] == "completed"
+
+            assert await _until(done)
+            answer = (await client.get(path, headers=_as("me-123456"))).json()
+            assert answer["result"] == IMAGE_ANSWER and "error" not in answer
+            assert await queue() == 0
+            clock[0] += gateway_app._IMAGE_JOB_KEEP_S + 1  # a finished job is kept for a while
+            assert _code(await client.get(path, headers=_as("me-123456"))) == "image_job_not_found"
+            assert not cancelled.is_set()
+
+    asyncio.run(run())
+
+
+def test_image_job_holds_a_slot_until_cancelled_and_cancel_drops_the_backend_request(tmp_path):
+    async def run():
+        release, cancelled = asyncio.Event(), asyncio.Event()
+        app, seen = _image_jobs_app(tmp_path, [(200, IMAGE_ANSWER)], release, cancelled,
+                                    limits=Limits(client_active=1))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://gw") as client:
+            async def sent():
+                return bool(seen)
+
+            me = _as("me-123456")
+            first = (await client.post("/v1/images/jobs", json=_chat(), headers=me)).json()
+            busy = await client.post("/v1/images/jobs", json=_chat(), headers=me)
+            assert busy.status_code == 429 and _code(busy) == "client_busy"
+            assert busy.json()["error"]["message"].startswith("You already have 1 request running")
+            assert _code(await client.post("/v1/chat/completions", json=_chat(),
+                                           headers=me)) == "client_busy"
+            assert await _until(sent)
+            path = f"/v1/images/jobs/{first['id']}"
+            assert _code(await client.delete(path, headers=_as("you-123456"))) == \
+                "image_job_not_found"
+            gone = await client.delete(path, headers=me)
+            assert gone.status_code == 200 and gone.json()["deleted"] is True
+            assert cancelled.is_set()  # the backend request was dropped
+            assert _code(await client.get(path, headers=me)) == "image_job_not_found"
+            again = await client.post("/v1/images/jobs", json=_chat(), headers=me)
+            assert again.status_code == 200  # the slot freed at once
+            release.set()
+
+    asyncio.run(run())
+
+
+def test_image_job_failure_carries_the_backend_error_and_only_success_counts_per_hour(tmp_path):
+    async def run():
+        release, cancelled = asyncio.Event(), asyncio.Event()
+        release.set()
+        full = {"error": {"message": "the queue is full", "type": "rate_limit_error",
+                          "code": "queue_full"}}
+        app, _ = _image_jobs_app(tmp_path, [(429, full), (200, IMAGE_ANSWER)], release, cancelled,
+                                 limits=Limits(client_per_hour=1))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://gw") as client:
+            me = _as("me-123456")
+
+            async def finished(job_id):
+                async def check():
+                    state = (await client.get(f"/v1/images/jobs/{job_id}", headers=me)).json()
+                    return state["status"] != "pending"
+
+                assert await _until(check)
+                return (await client.get(f"/v1/images/jobs/{job_id}", headers=me)).json()
+
+            failed = await finished((await client.post("/v1/images/jobs", json=_chat(),
+                                                       headers=me)).json()["id"])
+            assert failed["status"] == "failed" and "result" not in failed
+            assert failed["error"]["code"] == "queue_full" and failed["error"]["status"] == 429
+            done = await finished((await client.post("/v1/images/jobs", json=_chat(),
+                                                     headers=me)).json()["id"])
+            assert done["status"] == "completed"  # the failed one did not count against the hour
+            over = await client.post("/v1/images/jobs", json=_chat(), headers=me)
+            assert _code(over) == "client_rate_limited"
+
+    asyncio.run(run())
+
+
+def test_image_job_routes_like_a_chat_completion(tmp_path, backends):
+    client = _client(tmp_path, backends)
+    assert _code(client.post("/v1/images/jobs", json=_chat(HV))) == "wrong_endpoint"
+    assert _code(client.post("/v1/images/jobs", json={"messages": []})) == "model_required"
+    backends.down.add(8100)
+
+    async def ready():
+        return {}
+
+    async def run():
+        app = create_gateway_app(_config(tmp_path), status_fn=ready,
+                                 client=httpx.AsyncClient(transport=httpx.MockTransport(backends)))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://gw") as gw:
+            me = _as("me-123456")
+            job = (await gw.post("/v1/images/jobs", json=_chat(), headers=me)).json()
+
+            async def failed():
+                state = (await gw.get(f"/v1/images/jobs/{job['id']}", headers=me)).json()
+                return state["status"] == "failed"
+
+            assert await _until(failed)
+            state = (await gw.get(f"/v1/images/jobs/{job['id']}", headers=me)).json()
+            assert state["error"]["code"] == "model_unavailable"
+
+    asyncio.run(run())
+
+
+def _with_replicas(entry, *placements):
+    """``entry`` and one replica per (devices, port), as a fleet file's ``replicas`` makes them."""
+    return (entry,) + tuple(
+        replace(entry, devices=devices, port=port, replica=i, slug=f"{entry.slug}-r{i + 1}",
+                cache_dir=Path(f"{entry.cache_dir}-r{i + 1}"), shared_cache=entry.cache_dir)
+        for i, (devices, port) in enumerate(placements, start=1))
+
+
+def _replicated_config(tmp_path, **gateway):
+    image = ("--height", "1024", "--width", "1024")
+    return FleetConfig(host="0.0.0.0", port=8000, runs_dir=tmp_path, models=(
+        *_with_replicas(FleetEntry(FLUX, (0,), 8100, Path("/c/0"), image), ((8,), 8110)),
+        *_with_replicas(FleetEntry(HV, (3,), 8103, Path("/c/3"), ("--shapes", "320x512x61"),
+                                   estimate=(10, 1.0)), ((9,), 8113))), **gateway)
+
+
+def _listing(*statuses):
+    return httpx.Response(200, json={"data": [{"id": f"video_gen_{i}", "status": s}
+                                              for i, s in enumerate(statuses)]})
+
+
+def test_a_video_goes_to_the_replica_with_the_fewest_jobs_and_counts_per_model(
+        tmp_path, backends):
+    backends.routes[(8103, "GET", "/v1/videos")] = _listing("queued", "in_progress")
+    backends.routes[(8113, "GET", "/v1/videos")] = _listing()
+    backends.routes[(8113, "POST", "/v1/videos")] = httpx.Response(200, json={"id": "video_gen_b"})
+    client = _client(tmp_path, backends, config=_replicated_config(tmp_path),
+                     statuses={FLUX: "ready", HV: "ready"})
+    body, ctype = _multipart([("model", HV), ("prompt", "x")])
+    made = client.post("/v1/videos", content=body, headers={"Content-Type": ctype})
+    assert made.status_code == 200 and made.json()["id"] == "video_gen_b"
+    assert [r.url.port for r in backends.seen if r.method == "POST"] == [8113]
+    assert client.get("/queue").json()["models"] == {FLUX: 0, HV: 2}  # both replicas' jobs
+    models = {m["id"]: m for m in client.get("/v1/models").json()["data"]}
+    assert list(models) == [FLUX, HV]  # one row per model
+    assert models[HV]["difflet_devices"] == [3, 9]
+    assert models[HV]["difflet_replicas"] == [[3], [9]]
+    ui = {m["id"]: m for m in client.get("/ui/models").json()["models"]}
+    assert (ui[HV]["devices"], ui[HV]["replicas"]) == ("3, 9", 2)
+    assert (ui[FLUX]["devices"], ui[FLUX]["replicas"]) == ("0, 8", 2)
+
+
+def test_held_requests_spread_over_a_models_replicas(tmp_path):
+    release = asyncio.Event()
+    ports = []
+
+    async def backend(request: httpx.Request) -> httpx.Response:
+        await request.aread()
+        if request.url.path != "/v1/chat/completions":
+            return httpx.Response(404, json=NOT_FOUND)
+        ports.append(request.url.port)
+        await release.wait()
+
+        async def answer():  # streamed like a real socket, as the Backends fixture does
+            yield json.dumps(IMAGE_ANSWER).encode()
+
+        return httpx.Response(200, headers={"content-type": "application/json"}, content=answer())
+
+    async def ready():
+        return {FLUX: "ready", HV: "ready"}
+
+    app = create_gateway_app(_replicated_config(tmp_path), status_fn=ready,
+                             client=httpx.AsyncClient(transport=httpx.MockTransport(backend)))
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://gw") as client:
+            async def sent(n):
+                async def check():
+                    return len(ports) >= n
+                return check
+
+            first = asyncio.create_task(client.post("/v1/chat/completions", json=_chat(),
+                                                    headers=_as("me-123456")))
+            assert await _until(await sent(1))
+            second = asyncio.create_task(client.post("/v1/chat/completions", json=_chat(),
+                                                     headers=_as("you-123456")))
+            assert await _until(await sent(2))
+            assert ports == [8100, 8110]  # the second went to the idle replica
+            release.set()
+            assert [(await t).status_code for t in (first, second)] == [200, 200]
+
+    asyncio.run(run())
+
+
+def test_a_replica_that_does_not_answer_is_skipped(tmp_path, backends):
+    backends.routes[(8110, "POST", "/v1/chat/completions")] = httpx.Response(200, json={"ok": 1})
+    backends.down.add(8100)
+    client = _client(tmp_path, backends, config=_replicated_config(tmp_path),
+                     statuses={FLUX: "ready", HV: "ready"})
+    assert client.post("/v1/chat/completions", json=_chat()).status_code == 200
+    assert [r.url.port for r in backends.seen if r.method == "POST"] == [8100, 8110]
+    backends.down.add(8110)
+    assert _code(client.post("/v1/chat/completions", json=_chat())) == "model_unavailable"
+
+
+def test_ready_replicas_go_first_and_a_model_is_as_ready_as_its_best_replica(
+        tmp_path, backends, monkeypatch):
+    async def states(config, client):
+        return {"black-forest-labs-flux-1-dev": "loading",
+                "black-forest-labs-flux-1-dev-r2": "ready",
+                "hunyuanvideo-community-hunyuanvideo": "down",
+                "hunyuanvideo-community-hunyuanvideo-r2": "recovering"}
+
+    monkeypatch.setattr(gateway_app, "backend_statuses", states)
+    backends.routes[(8110, "POST", "/v1/chat/completions")] = httpx.Response(200, json={"ok": 1})
+    app = create_gateway_app(_replicated_config(tmp_path),
+                             client=httpx.AsyncClient(transport=httpx.MockTransport(backends)))
+    client = TestClient(app)
+    assert client.post("/v1/chat/completions", json=_chat()).status_code == 200
+    assert [r.url.port for r in backends.seen if r.method == "POST"] == [8110]
+    ui = {m["id"]: m["status"] for m in client.get("/ui/models").json()["models"]}
+    assert ui == {FLUX: "ready", HV: "recovering"}
+
+
+@pytest.mark.parametrize("queued,refused", [((3, 1), False), ((3, 3), True)])
+def test_the_wait_spreads_over_the_models_ready_replicas(tmp_path, backends, queued, refused):
+    hv_each = 10 + 1.0 * model_defaults(HV)[0]
+    config = _replicated_config(tmp_path, wait=Wait(1, 1, int(2.5 * hv_each)))
+    for port, n in zip((8103, 8113), queued):
+        backends.routes[(port, "GET", "/v1/videos")] = _listing(*["queued"] * n)
+    backends.routes[(8113, "POST", "/v1/videos")] = httpx.Response(200, json={"id": "video_gen_x"})
+    client = _client(tmp_path, backends, config=config, statuses={FLUX: "ready", HV: "ready"})
+    body, ctype = _multipart([("model", HV), ("prompt", "x")])
+    resp = client.post("/v1/videos", content=body, headers={"Content-Type": ctype})
+    if refused:  # 6 ahead over 2 replicas: 3 requests' time, over 2.5
+        assert _code(resp) == "model_busy"
+        assert resp.headers["retry-after"] == str(round(hv_each / 2))  # one finish saves half
+    else:  # 4 ahead over 2 replicas: 2 requests' time; one replica alone would refuse 3
+        assert resp.status_code == 200
+        assert [r.url.port for r in backends.seen if r.method == "POST"] == [8113]
+
+
+def test_a_video_list_merges_the_replicas_newest_first(tmp_path, backends):
+    backends.routes[(8103, "GET", "/v1/videos")] = httpx.Response(200, json={
+        "object": "list", "has_more": False,
+        "data": [{"id": "a", "created_at": 30}, {"id": "b", "created_at": 10}]})
+    backends.routes[(8113, "GET", "/v1/videos")] = httpx.Response(200, json={
+        "object": "list", "has_more": False, "data": [{"id": "c", "created_at": 20}]})
+    client = _client(tmp_path, backends, config=_replicated_config(tmp_path),
+                     statuses={FLUX: "ready", HV: "ready"})
+    listed = client.get("/v1/videos", params={"model": HV, "limit": 2}).json()
+    assert [j["id"] for j in listed["data"]] == ["a", "c"] and listed["has_more"] is True
+    everything = client.get("/v1/videos", params={"model": HV}).json()
+    assert [j["id"] for j in everything["data"]] == ["a", "c", "b"]

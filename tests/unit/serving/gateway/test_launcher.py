@@ -17,10 +17,10 @@ FLUX = "black-forest-labs/FLUX.1-dev"
 HV = "hunyuanvideo-community/HunyuanVideo"
 
 
-def _entry(model_id=FLUX, device=0, port=8100, **kw):
+def _entry(model_id=FLUX, devices=(0,), port=8100, **kw):
     args = ("--tp-degree", "4", "--height", "1024", "--width", "1024")
-    return FleetEntry(model_id=model_id, device=device, port=port,
-                      cache_dir=Path(f"/c/{device}"), serve_args=args, **kw)
+    return FleetEntry(model_id=model_id, devices=devices, port=port,
+                      cache_dir=Path(f"/c/{devices[0]}"), serve_args=args, **kw)
 
 
 def _config(tmp_path, *entries):
@@ -88,7 +88,7 @@ def popen(monkeypatch):
 
 
 def test_backend_env_device_2():
-    env = backend_env(_entry(device=2), {"DIFFLET_API_KEY": "secret", "HOME": "/h"},
+    env = backend_env(_entry(devices=(2,)), {"DIFFLET_API_KEY": "secret", "HOME": "/h"},
                       visible_cores="8-11", cc_dir=None)
     assert env["NEURON_RT_VISIBLE_CORES"] == "8-11"
     assert env["DIFFLET_API_KEY"] == ""
@@ -144,7 +144,7 @@ def test_up_refuses_busy_device(tmp_path, fake_host, popen):
 
 def test_up_ignores_fleet_own_pids(tmp_path, fake_host, popen, monkeypatch):
     sock, port = _closed_port()
-    other, mine = _entry(HV, device=1, port=8101), _entry(port=port)
+    other, mine = _entry(HV, devices=(1,), port=8101), _entry(port=port)
     config = _config(tmp_path, mine, other)
     config.run_dir(other).mkdir(parents=True)
     config.pid_file(other).write_text(str(os.getpid()))
@@ -186,7 +186,7 @@ def test_up_waits_for_port_then_next(tmp_path, fake_host, popen):
         sockets[port].listen()
 
     popen.on_poll = listen
-    config = _config(tmp_path, _entry(port=port_a), _entry(HV, device=9, port=port_b))
+    config = _config(tmp_path, _entry(port=port_a), _entry(HV, devices=(9,), port=port_b))
     up(config)
     assert listened == [(port_a, 1), (port_b, 2)]
     first, second = popen.calls
@@ -225,3 +225,94 @@ def test_down_terms_then_kills(tmp_path, monkeypatch):
     assert sent[0] == (4242, signal.SIGTERM)
     assert sent[-1] == (4242, signal.SIGKILL)
     assert not pid_file.exists()
+
+
+def test_up_runs_an_entry_on_all_its_devices(tmp_path, fake_host, popen):
+    sock, port = _closed_port()
+    popen.on_poll = lambda proc: sock.listen()
+    config = _config(tmp_path, _entry(port=port, devices=(10, 11)))
+    up(config)
+    (launch,) = popen.calls
+    assert launch.kwargs["env"]["NEURON_RT_VISIBLE_CORES"] == "40-47"
+    assert launch.argv[:3] == ["taskset", "-c", "0-95"]  # devices 10 and 11: NUMA node 1
+    sock.close()
+
+
+def test_up_refuses_an_entry_when_any_of_its_devices_is_busy(tmp_path, fake_host, popen):
+    fake_host[11] = [{"pid": 999998, "comm": "python", "uid": 1, "NEURON_RT_VISIBLE_CORES": "44-47"}]
+    with pytest.raises(LauncherError, match=r"device 10\+11 .*999998"):
+        up(_config(tmp_path, _entry(devices=(10, 11))))
+    assert popen.calls == []
+
+
+def _siblings(cpu):
+    """A trn3-like numbering: CPU c and c + 96 are one core's two threads."""
+    return cpu % 96
+
+
+def test_cpu_shares_split_a_node_into_whole_cores():
+    node1 = list(range(48, 56)) + list(range(144, 152))  # 8 cores, two threads each
+    entries = [_entry(devices=(0,), slug="a"), _entry(devices=(1,), port=8101, slug="b"),
+               _entry(devices=(2,), port=8102, slug="c"), _entry(devices=(8,), port=8108, slug="d")]
+    shares = launcher.cpu_shares(entries, {0: 1, 1: 1, 2: 1, 8: 0},
+                                 {1: node1, 0: [0, 1, 96, 97]}, _siblings)
+    # 8 cores over 3 backends: 3, 3, 2, each core with its sibling; node 0's backend alone
+    assert shares == {"a": [48, 49, 50, 144, 145, 146], "b": [51, 52, 53, 147, 148, 149],
+                      "c": [54, 55, 150, 151], "d": [0, 1, 96, 97]}
+    given = [c for slug in "abc" for c in shares[slug]]
+    assert sorted(given) == sorted(node1)  # disjoint, and the whole node handed out
+
+
+def test_cpu_shares_more_backends_than_cores_share_them_round_robin():
+    entries = [_entry(devices=(d,), port=8100 + d, slug=f"s{d}") for d in range(3)]
+    shares = launcher.cpu_shares(entries, {0: 0, 1: 0, 2: 0}, {0: [0, 1]}, lambda c: c)
+    assert shares == {"s0": [0], "s1": [1], "s2": [0]}
+
+
+def test_cpu_shares_of_a_device_with_no_known_node_is_every_cpu():
+    shares = launcher.cpu_shares([_entry(slug="x")], {0: None}, {0: [2, 3], 1: [0, 1]},
+                                 lambda c: c)
+    assert shares == {"x": [0, 1, 2, 3]}
+
+
+def test_a_replica_links_its_first_replicas_caches_but_not_its_video_storage(tmp_path):
+    primary = tmp_path / "c"
+    for sub in ("neuron", "weights-bf16", "serving/videos"):
+        (primary / sub).mkdir(parents=True)
+    replica = _entry(devices=(1,), port=8101, slug="flux-r2", replica=1,
+                     shared_cache=primary)
+    replica = FleetEntry(**{**replica.__dict__, "cache_dir": tmp_path / "c-r2"})
+    launcher.link_shared_cache(replica)
+    links = sorted(p.name for p in replica.cache_dir.iterdir())
+    assert links == ["neuron", "weights-bf16"]  # its own serving/ comes with its first video
+    assert all((replica.cache_dir / name).is_symlink() for name in links)
+    assert (replica.cache_dir / "neuron").resolve() == (primary / "neuron").resolve()
+    (primary / "quantized").mkdir()  # built later: linked at the next start
+    launcher.link_shared_cache(replica)  # existing links are kept
+    assert sorted(p.name for p in replica.cache_dir.iterdir()) == [
+        "neuron", "quantized", "weights-bf16"]
+    first = FleetEntry(**{**_entry().__dict__, "cache_dir": tmp_path / "first"})
+    launcher.link_shared_cache(first)  # a first replica keeps its cache dir as it is
+    assert not first.cache_dir.exists()
+
+
+def test_up_pins_backends_on_one_node_to_disjoint_shares_and_links_replicas(
+        tmp_path, fake_host, popen, monkeypatch):
+    monkeypatch.setattr(launcher, "_core_of", lambda cpu: cpu)  # no hyper-threads
+    (tmp_path / "c" / "neuron").mkdir(parents=True)
+    (sock_a, port_a), (sock_b, port_b) = _closed_port(), _closed_port()
+    sockets = {port_a: sock_a, port_b: sock_b}
+    popen.on_poll = lambda proc: sockets[int(proc.argv[proc.argv.index("--port") + 1])].listen()
+    first = FleetEntry(**{**_entry(port=port_a).__dict__, "cache_dir": tmp_path / "c"})
+    second = FleetEntry(**{**first.__dict__, "devices": (1,), "port": port_b, "replica": 1,
+                           "slug": f"{first.slug}-r2", "cache_dir": tmp_path / "c-r2",
+                           "shared_cache": tmp_path / "c"})
+    up(_config(tmp_path, first, second))
+    a, b = popen.calls
+    assert a.argv[:3] == ["taskset", "-c", "48-71"]  # devices 0 and 1 share node 0: half each
+    assert b.argv[:3] == ["taskset", "-c", "72-95"]
+    assert b.argv[b.argv.index("--cache-dir") + 1] == str(tmp_path / "c-r2")
+    assert (tmp_path / "c-r2" / "neuron").is_symlink()
+    for sock in sockets.values():
+        sock.close()
+

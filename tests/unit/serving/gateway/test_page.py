@@ -20,12 +20,12 @@ def _config(*entries):
 
 
 def _flux():
-    return FleetEntry(model_id=FLUX, device=0, port=8100, cache_dir=Path("/c"),
+    return FleetEntry(model_id=FLUX, devices=(0,), port=8100, cache_dir=Path("/c"),
                       serve_args=("--tp-degree", "4", "--height", "1024", "--width", "1024"))
 
 
 def _hv(shapes="320x512x61,320x512x33"):
-    return FleetEntry(model_id=HV, device=3, port=8103, cache_dir=Path("/c"),
+    return FleetEntry(model_id=HV, devices=(3,), port=8103, cache_dir=Path("/c"),
                       serve_args=("--tp-degree", "4", "--shapes", shapes))
 
 
@@ -116,6 +116,35 @@ def test_page_is_a_generation_form_that_never_reloads():
     assert models[HV]["shapes"][0] == [320, 512, 61]
 
 
+def test_page_has_a_try_me_tab_and_a_performance_tab():
+    page = render_page(_config(_flux(), _hv()), {FLUX: "ready"})
+    nav = page.split('<nav class="pages" role="tablist">', 1)[1].split("</nav>", 1)[0]
+    assert 'data-page="try" aria-selected="true">Try me</button>' in nav
+    assert 'data-page="performance" aria-selected="false">Performance</button>' in nav
+    try_me = page.split('<section data-page="try" id="page-try">', 1)[1].split("</section>", 1)[0]
+    assert 'id="run"' in try_me and 'id="results"' in try_me  # the generation page, unchanged
+    assert ('<section data-page="performance" id="page-performance" hidden>\n'
+            '<div class="empty">Under construction.</div>\n</section>') in page
+    assert "selectPage(location.hash.slice(1))" in page  # a #performance link opens that tab
+
+
+def test_page_runs_several_requests_with_cancel_and_keeps_its_results():
+    page = render_page(_config(_flux(), _hv()), {FLUX: "ready"})
+    # the form stays free up to the gateway's limit; each request is a card with Cancel
+    assert "const activeLimit = () => (LIMITS && LIMITS.client_active) || 1;" in page
+    assert "$('run').disabled = full ||" in page and 'id="slots"' in page
+    assert "track(m, { prompt: prompt, seed: seed, steps: steps, guidance: guidance }, null, null);" in page
+    # an image is a job too, so a long queue outlasts the proxy's ~100 s request limit
+    assert "API + '/v1/images/jobs'" in page and "/v1/chat/completions'" not in page
+    assert "(image ? submitImage : submitVideo)(m, params)" in page
+    assert "fetch(path, { method: 'DELETE', headers: mine })" in page  # cancel: either kind
+    assert "kind: p.kind || 'video'" in page  # a pending job from before images were jobs
+    # finished results kept in this browser; running video jobs resumed after a reload
+    assert "indexedDB.open('difflet', 1)" in page and "const HISTORY_MAX = 60;" in page
+    assert "const PENDING_KEY = 'difflet-pending-videos';" in page and "resumePending();" in page
+    assert 'id="clear-history"' in page and 'id="history-note"' in page
+
+
 def test_page_carries_the_difflet_logo_and_powered_by():
     for page in (render_page(_config(_flux()), {FLUX: "ready"}),
                  render_page(None, {}, api_base="https://api.example"),  # static copy too
@@ -127,9 +156,9 @@ def test_page_carries_the_difflet_logo_and_powered_by():
 
 
 def test_page_models_carry_the_backend_defaults():
-    qwen = FleetEntry(model_id=QWEN, device=1, port=8101, cache_dir=Path("/c"),
+    qwen = FleetEntry(model_id=QWEN, devices=(1,), port=8101, cache_dir=Path("/c"),
                       serve_args=("--height", "1024", "--width", "1024"))
-    h3 = FleetEntry(model_id=H3, device=5, port=8105, cache_dir=Path("/c"),
+    h3 = FleetEntry(model_id=H3, devices=(5,), port=8105, cache_dir=Path("/c"),
                     serve_args=("--height", "256", "--width", "448", "--num-frames", "124"))
     models = _models(render_page(_config(_flux(), qwen, h3), {}))
 
@@ -160,13 +189,13 @@ def test_an_empty_steps_or_guidance_field_sends_the_default():
 
 
 def test_page_shows_the_measured_estimate():
-    flux = FleetEntry(model_id=FLUX, device=0, port=8100, cache_dir=Path("/c"),
+    flux = FleetEntry(model_id=FLUX, devices=(0,), port=8100, cache_dir=Path("/c"),
                       serve_args=("--height", "1024", "--width", "1024"), estimate=(1.5, 0.25))
     page = render_page(_config(flux, _hv()), {FLUX: "ready"})
 
     assert _models(page)[FLUX]["estimate"] == {"base": 1.5, "per_step": 0.25}
     assert _models(page)[HV]["estimate"] is None
-    assert 'id="progress"' in page
+    assert "const bar = document.createElement('progress');" in page  # each request's own
     info = render_info(_config(flux, _hv()), {FLUX: "ready"}, base_url=BASE)
     assert "<td>~8 s (28 steps)</td>" in info  # 1.5 + 0.25 * 28 = 8.5, FLUX's default steps
 
