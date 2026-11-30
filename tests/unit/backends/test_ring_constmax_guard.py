@@ -30,18 +30,6 @@ def test_qwen_image_keeps_its_outlier_layers_off_the_const_max_ring():
         "transformer_blocks.0.attn", "transformer_blocks.52.attn", "transformer_blocks.58.attn"]
 
 
-def test_hunyuan_video_15_installs_each_layers_flag():
-    from difflet.backends.neuron.hunyuan_video15.transformer import _install_ring_constmax_ok
-
-    layers = json.loads(TABLES["hunyuan_video_15"].read_text())["layers"]
-    blocks = [SimpleNamespace(attn=SimpleNamespace()) for _ in layers]
-    model = SimpleNamespace(transformer_blocks=blocks)
-    _install_ring_constmax_ok(model)
-    got = [b.attn.ring_constmax_ok for b in model.transformer_blocks]
-    assert got == [layers[f"transformer_blocks.{i}.attn"]["ok"] for i in range(len(layers))]
-    assert not all(got)
-
-
 def test_wan_installs_its_experts_flags_and_defaults_without_a_table():
     from difflet.models.wan.modeling_wan import add_ring_constmax_ok_
 

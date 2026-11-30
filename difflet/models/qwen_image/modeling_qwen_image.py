@@ -2,7 +2,8 @@
 
 Extracted verbatim from ``difflet/backends/trainium/qwen_image/transformer.py``
 so a second hardware backend can reuse it. Nothing here imports a backend:
-only ``torch``, pure-torch diffusers pieces, and ``difflet.ops`` — the same
+only ``torch``, pure-torch diffusers pieces, ``difflet.ops`` and the torch-only
+``difflet.layers.attn_constmax`` — the same
 shape Wan and HunyuanVideo already use. The Trainium file keeps the pieces
 that genuinely are Trainium (``InferenceConfig``, ``ModelWrapper``,
 ``NeuronApplicationBase``) and re-exports everything below, so every existing
@@ -27,6 +28,7 @@ from pathlib import Path
 import torch
 from torch import nn
 
+from difflet.layers.attn_constmax import install_constmax_sigma, install_ring_constmax_ok
 from difflet.ops.collectives import safe_tensor_parallel_size
 from difflet.ops import (
     ColumnParallelLinear,
@@ -717,25 +719,11 @@ class _QwenImageTransformerTraceModule(nn.Module):
                 cp_group=self.cp_group,
                 cp_mode=self.cp_mode,
             )
-        # Experiment E1 (evidence at 713d53d9): each joint
-        # attention whose layer passes the table's gap rule carries its score sigma as a [128, 1]
-        # buffer (a graph input, so the routed blocks share one graph) for the neuron backend's
-        # const-max route; the layers that fail it stay on attention_cte. Table:
-        # scripts/attn_constmax/table.py.
-        # Ring CP, always: the const-max ring kernels' Cauchy-Schwarz shift can overshoot
-        # the true row maximum by the table's gap (hard_bound - softmax_max) and underflow; layers
-        # past the gap limit ("ok": false) keep the running-max ring.
-        ring_table = json.loads(
-            Path(__file__).with_name("attn_constmax.json").read_text())["layers"]
-        for i, block in enumerate(self.transformer.transformer_blocks):
-            block.attn.ring_constmax_ok = bool(ring_table[f"transformer_blocks.{i}.attn"]["ok"])
+        # Table: scripts/attn_constmax/table.py.
+        table = json.loads(Path(__file__).with_name("attn_constmax.json").read_text())["layers"]
+        install_ring_constmax_ok(self.transformer, table)
         if os.environ.get("DIFFLET_EXP_ATTN_CONSTMAX") == "1":
-            table = json.loads(Path(__file__).with_name("attn_constmax.json").read_text())["layers"]
-            for i, block in enumerate(self.transformer.transformer_blocks):
-                row = table[f"transformer_blocks.{i}.attn"]
-                if row["ok"]:
-                    block.attn.register_buffer("constmax_sigma", torch.full((128, 1), row["sigma"]),
-                                               persistent=False)
+            install_constmax_sigma(self.transformer, table)
 
     def forward(
         self,

@@ -45,6 +45,7 @@ def test_constmax_env_threads_the_table_sigma(monkeypatch, env):
     attns = {"transformer_blocks.0.attn": model.transformer_blocks[0].attn,
              "transformer_blocks.1.attn": model.transformer_blocks[1].attn,
              "single_transformer_blocks.0.attn": model.single_transformer_blocks[0].attn}
+    assert [a.ring_constmax_ok for a in attns.values()] == [True, False, True]  # ring CP guard
     assert len(seen) == 4  # token refiner, dual 0, dual 1, single 0
     if not env:
         assert not any(hasattr(a, "constmax_sigma") for a in attns.values())

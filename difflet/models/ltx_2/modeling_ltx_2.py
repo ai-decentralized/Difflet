@@ -27,6 +27,7 @@ import torch
 from torch import nn
 
 from difflet.common.tp_reduce import config_reduce_dtype
+from difflet.layers.attn_constmax import install_constmax_sigma
 from difflet.models.ltx_2.coords import (  # shared with CUDA; old names kept
     make_audio_coords as _make_audio_coords,
     make_video_coords as _make_video_coords,
@@ -497,17 +498,10 @@ class _LTX2TransformerTraceModule(nn.Module):
                 self.tp_rank_util,
                 reduce_dtype=config_reduce_dtype(config),
             )
-        # Experiment E1 (evidence at 713d53d9): each video
-        # self-attention whose layer passes the table's gap rule carries its score sigma as a
-        # [128, 1] buffer for the neuron backend's const-max route; the layers that fail it (the
-        # per-layer allowlist) stay on attention_cte. Table: scripts/attn_constmax/table.py.
+        # Video self-attentions only. Table: scripts/attn_constmax/table.py.
         if os.environ.get("DIFFLET_EXP_ATTN_CONSTMAX") == "1":
             table = json.loads(Path(__file__).with_name("attn_constmax.json").read_text())["layers"]
-            for i, block in enumerate(self.transformer.transformer_blocks):
-                row = table[f"transformer_blocks.{i}.attn1"]
-                if row["ok"]:
-                    block.attn1.register_buffer("constmax_sigma", torch.full((128, 1), row["sigma"]),
-                                                persistent=False)
+            install_constmax_sigma(self.transformer, table, attn="attn1")
 
     def forward(
         self,
