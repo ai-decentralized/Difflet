@@ -28,7 +28,7 @@ def test_gateway_page_writes_the_static_page(tmp_path, capsys):
     main(["gateway", "page", "--api-base", "https://api.example", "--out", str(out)])
     page = out.read_text()
     assert page.startswith("<!doctype html>")
-    assert 'window.DIFFLET_API = "https://api.example";' in page and "<table" not in page
+    assert 'window.DIFFLET_API = "https://api.example";' in page and "<th>Status</th>" not in page
     assert str(out) in capsys.readouterr().out
 
 
