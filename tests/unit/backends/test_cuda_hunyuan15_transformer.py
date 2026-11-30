@@ -265,6 +265,29 @@ def test_hv15_checkpoint_key_errors_are_fatal(tmp_path, error):
         fresh.load(str(tmp_path / "compiled"), skip_warmup=True)
 
 
+def test_hv15_cfg_parallel_component_is_refused_without_its_world_two_group(tmp_path, monkeypatch):
+    # The CLI parent compiles before torchrun starts the ranks: the manifest records the cfg=2
+    # mesh the ranks load. Without the world-2 group, load refuses before reading weights.
+    from difflet.backends.cuda.hunyuan_video_15 import transformer
+    from difflet.backends.cuda.ops_impl import parallel_mesh
+
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    monkeypatch.setattr(transformer, "build_weight_map", lambda *a: pytest.fail("weights read"))
+    component = transformer.CudaHunyuanVideo15TransformerApplication(
+        model_path=str(tmp_path), config=_config(), device="cpu", cfg_parallel=True
+    )
+    parallel_mesh.destroy_parallel_mesh()  # process-global: start from nothing, end at nothing
+    try:
+        component.compile(tmp_path / "cache")
+        manifest = json.loads((tmp_path / "cache" / "cuda_manifest.json").read_text())
+        assert manifest["mesh"] == {"dp": 1, "cfg": 2, "cp": 1, "tp": 1}
+        with pytest.raises(RuntimeError, match=r"torchrun --nproc_per_node=2"):
+            component.load(tmp_path / "cache")
+    finally:
+        parallel_mesh.destroy_parallel_mesh()
+    assert component.module is None and not component.is_loaded
+
+
 def test_hv15_compile_scope_and_example_contract(tmp_path, monkeypatch):
     seen = []
 

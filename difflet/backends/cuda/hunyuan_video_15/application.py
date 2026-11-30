@@ -84,6 +84,7 @@ class CudaHunyuanVideo15Application(GpuApplication):
             config=self.config,
             device=self.device,
             torch_compile=self.torch_compile,
+            cfg_parallel=self.parallel.cfg_parallel_enabled,
         )
         self.adapter = HunyuanVideo15DiTAdapter(self.transformer)
 
@@ -137,6 +138,8 @@ class CudaHunyuanVideo15Application(GpuApplication):
     ):
         from diffusers import ClassifierFreeGuidance
 
+        from difflet.backends.cuda.hunyuan_video_15.guidance import CfgParallelGuidance
+
         if self.pipe is None:
             raise RuntimeError("application is not loaded; call load() first")
         if not isinstance(prompt, str):
@@ -156,7 +159,10 @@ class CudaHunyuanVideo15Application(GpuApplication):
                 raise ValueError(f"latents must have shape {expected}")
         elif seed is not None:
             generator = torch.Generator(device=self.device).manual_seed(int(seed))
-        self.pipe.guider = ClassifierFreeGuidance.from_config(
+        guider = (
+            CfgParallelGuidance if self.parallel.cfg_parallel_enabled else ClassifierFreeGuidance
+        )
+        self.pipe.guider = guider.from_config(
             {**self._guider_config, "guidance_scale": float(guidance_scale)}
         )
         output = self.pipe(
