@@ -124,7 +124,7 @@ directory is put first on `PATH` when it is not on it already.
 | `GET /health` | `200` while the gateway runs |
 | `GET /ui/models` | The page's model list (`id`, `label`, `kind`, `devices`, `shapes`, `status`, default `steps` and `guidance`, `estimate`), plus `wait` and `limits` |
 | `GET /queue` | Per model, the requests running or waiting: held by the gateway, plus a video backend's queued or in-progress jobs |
-| `GET /` | The page: a "Try me" tab (the generation form) and a "Performance" tab (under construction; `/#performance` opens it) |
+| `GET /` | The page: the generation form and the results |
 | `GET /info` | Every model's kind, device, shapes, estimated time and status, and an example request per model |
 
 Backend answers, errors included, come back with their status and body unchanged. The gateway's

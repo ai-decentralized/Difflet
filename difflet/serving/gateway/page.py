@@ -124,11 +124,6 @@ a { color: var(--accent); }
 @media (max-width: 860px) { .layout { grid-template-columns: 1fr; } }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
   padding: 1rem; }
-.pages { display: flex; gap: 1.5rem; border-bottom: 1px solid var(--line); margin-bottom: 1.25rem; }
-.pages button { padding: .5rem 0; border: 0; border-bottom: 2px solid transparent; background: none;
-  color: var(--muted); font: inherit; font-weight: 600; cursor: pointer; margin-bottom: -1px; }
-.pages button:hover { color: var(--fg); }
-.pages button[aria-selected="true"] { color: var(--fg); border-bottom-color: var(--accent); }
 .tabs { display: flex; gap: .25rem; margin-bottom: 1rem; }
 .tabs button { flex: 1; padding: .5rem; border: 1px solid var(--line); border-radius: 8px;
   background: var(--bg); color: var(--fg); font: inherit; cursor: pointer; }
@@ -691,25 +686,6 @@ async function refresh() {
   } catch (e) { /* keep the last known state */ }
 }
 
-function selectPage(name) {
-  const page = document.getElementById('page-' + name) ? name : 'try';
-  for (const b of document.querySelectorAll('.pages button')) {
-    b.setAttribute('aria-selected', String(b.dataset.page === page));
-  }
-  for (const section of document.querySelectorAll('section[data-page]')) {
-    section.hidden = section.dataset.page !== page;
-  }
-}
-
-for (const b of document.querySelectorAll('.pages button')) {
-  b.onclick = () => {
-    history.replaceState(null, '', b.dataset.page === 'try' ? location.pathname + location.search
-      : '#' + b.dataset.page);
-    selectPage(b.dataset.page);
-  };
-}
-window.addEventListener('hashchange', () => selectPage(location.hash.slice(1)));
-selectPage(location.hash.slice(1));
 for (const b of document.querySelectorAll('.tabs button')) b.onclick = () => selectTab(b.dataset.kind);
 $('model').onchange = renderModelInfo;
 $('steps').addEventListener('input', renderModelInfo);
@@ -763,12 +739,7 @@ def render_page(config: FleetConfig | None, statuses: Mapping[str, str], *,
     examples are on ``/info`` (``render_info``)."""
     ui = ({"models": [], "wait": None, "limits": None} if config is None
           else ui_models(config, statuses))
-    return _top("Difflet models") + f"""<nav class="pages" role="tablist">
-<button type="button" role="tab" data-page="try" aria-selected="true">Try me</button>
-<button type="button" role="tab" data-page="performance" aria-selected="false">Performance</button>
-</nav>
-<section data-page="try" id="page-try">
-<div class="layout">
+    return _top("Difflet models") + f"""<div class="layout">
 <div class="panel">
 <div class="tabs" role="tablist">
 <button type="button" role="tab" data-kind="image" aria-selected="true">Text-to-Image</button>
@@ -806,10 +777,6 @@ id="clear-history" hidden>clear history</button></div>
 <div class="results" id="results"><div class="empty">Results appear here.</div></div>
 </div>
 </div>
-</section>
-<section data-page="performance" id="page-performance" hidden>
-<div class="empty">Under construction.</div>
-</section>
 <script type="application/json" id="ui">{_json(ui)}</script>
 <script type="application/json" id="example-prompts">{_json(EXAMPLE_PROMPTS)}</script>
 <script>window.DIFFLET_API = {_json(api_base.rstrip("/"))};
