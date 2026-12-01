@@ -60,7 +60,7 @@ Three entry points share one engine:
 
 | Backend | `DIFFLET_BACKEND` | Status | Models | Parallelism | Details |
 |---|---|---|---|---|---|
-| NVIDIA GPUs | `cuda` | ✅ Supported (subset) | FLUX.1-dev, Qwen-Image, Wan 2.1/2.2; HunyuanVideo and LTX-2 experimental | DP, CFG-parallel (Wan) | [GPU features](#nvidia-gpus) |
+| NVIDIA GPUs | `cuda` | ✅ Supported (subset) | FLUX.1-dev, Qwen-Image, Wan 2.1/2.2; HunyuanVideo and LTX-2 experimental | DP, CFG-parallel (Wan, HunyuanVideo 1.5) | [GPU features](#nvidia-gpus) |
 | AWS Trainium2 (AOT) | `trainium` | ✅ Supported | All [supported models](#supported-models) | TP, CP, SP, CFG-parallel, DP | [Trainium features](#trainium) |
 | AWS Trainium2 / Trainium3 (native PyTorch) | `neuron` | ✅ Supported | FLUX.1-dev, Qwen-Image, Wan 2.1/2.2, HunyuanVideo 1.0/1.5, LTX-2 | TP, CP, SP, CFG-parallel, DP; FP8 (`--quant mxfp8`) on Trainium3 | [Native backend results](docs/verification/neuron-backend-results.md) |
 | Cloud TPU | `tpu` | 🧪 Experimental | FLUX.1-dev, Qwen-Image, Wan, HunyuanVideo, LTX-2 (`difflet serve` and the benchmark runners) | TP | [v5e benchmarks](benchmark/v5e/RESULTS.md) |
@@ -126,7 +126,7 @@ see the per-model limits below.
 | Wan 2.1 ¹¹ | ✅ video | ✅ video | ✅ | ❌ | ✅ ⁵ | ✅ ⁶ | ❌ | ❌ |
 | HunyuanVideo (original) | ⚠️ experimental ⁷ | ⚠️ experimental ⁷ | ⚠️ execution observed ⁷ | ❌ | ✅ ⁵ | — ¹ | ❌ | ❌ |
 | LTX-2 | ⚠️ video, CPU checks ⁸ | ⚠️ video, CPU checks ⁸ | ⚠️ Python qualified ⁸ | ❌ | ✅ ⁵ | ❌ | ❌ | ❌ |
-| HunyuanVideo 1.5 | ⚠️ experimental ⁹ | ⚠️ experimental ⁹ | ✅ ⁹ | ❌ | ✅ ⁵ | ❌ | ❌ | ❌ |
+| HunyuanVideo 1.5 | ⚠️ experimental ⁹ | ⚠️ experimental ⁹ | ✅ ⁹ | ❌ | ✅ ⁵ | ✅ ⁶ | ❌ | ❌ |
 | MiniMax-H3 | ✅ video + audio ¹⁰ | ✅ video + audio ¹⁰ | ✅ | ❌ | ✅ ⁵ | — ¹⁰ | ❌ | ❌ |
 
 An option the GPU backend does not support is refused with a message naming it, not ignored.
@@ -155,7 +155,9 @@ TeaCache (adaptive), TAEF1, and `--host-vae` are refused on GPUs for these model
    setting; see the [LTX-2 CUDA guide](docs/verification/ltx2-cuda.md).
 9. Experimental single-GPU BF16 text-to-video for
    `hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v`, separate from the Trainium
-   HunyuanVideo 1.5 path. Classifier-free guidance runs both branches in sequence on one GPU.
+   HunyuanVideo 1.5 path. Classifier-free guidance runs both branches in sequence on one GPU,
+   or one per GPU with `--cfg-parallel`: on two RTX PRO 6000 a 480×848×121 video finishes
+   1.94× faster.
    On one RTX PRO 6000, eager and compiled output meet a relative accuracy bar against
    vLLM-Omni and warm latency is within 10% of it; see the
    [HunyuanVideo 1.5 CUDA guide](docs/verification/hunyuanvideo15-cuda.md).

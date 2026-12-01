@@ -180,9 +180,10 @@ scripts/cpu-gate.sh                              # CPU-host gate (no SDK, no GPU
 ```
 
 What the GPU flow supports: one request shape per process; data-parallel replicas (`--dp`,
-`serve --dp-degree`, one GPU each); CFG-parallel for Wan (`difflet run` only). Refused with a
-message naming the option: tensor and sequence parallelism, context parallelism, bucketed
-`--shapes`, TeaCache except Qwen-Image's probe-free `--teacache-cadence`, TAEF1, `--host-vae`.
+`serve --dp-degree`, one GPU each); CFG-parallel for Wan and HunyuanVideo 1.5 (`difflet run`
+only). Refused with a message naming the option: tensor and sequence parallelism, context
+parallelism, bucketed `--shapes`, TeaCache except Qwen-Image's probe-free
+`--teacache-cadence`, TAEF1, `--host-vae`.
 Adding TP or CP means implementing the collectives or ring/Ulysses attention in
 `backends/cuda/ops_impl/` and adding the mode to the platform's `parallel_modes`; the model
 files already express them through `difflet.ops`.
@@ -267,7 +268,7 @@ mesh `{dp, cfg, cp, tp}` (tp innermost, dp outermost):
   HunyuanVideo) and Qwen-Image run a single forward pass and reject it. HunyuanVideo 1.5 is
   not guidance-distilled: its guider runs classifier-free guidance at 6.0 on every step, and
   `--cfg-parallel` (TP2 × CFG2) is its default layout on Trainium. On CUDA it runs both CFG
-  branches in sequence on one GPU, and `--cfg-parallel` is refused.
+  branches in sequence on one GPU, or one per GPU with `--cfg-parallel` (`difflet run` only).
 - `sp_enabled` — Megatron-style sequence parallelism: shards the otherwise-replicated
   norm/modulation/residual regions along the sequence axis across the *existing*
   tensor-parallel group (reduce-scatter replaces the row-parallel all-reduce). Adds no mesh
