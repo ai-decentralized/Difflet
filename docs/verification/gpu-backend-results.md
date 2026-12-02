@@ -7,7 +7,8 @@ NVLink), torch 2.11.0+cu128; Flux with two replicas on 2 × A100 80 GB. Wan 2.1'
 against diffusers and its speed are from one A100 80 GB (SXM4); its DiT parity, its Python, CLI,
 staged-CLI, `--dp 2`, `--cfg-parallel` and HTTP cells, its fused-against-unfused comparison and
 Wan 2.2's checks with the fused eager blocks are from H200s. The video models' `serve --dp-degree 2`
-table is from two H200 141 GB, and from two B200 180 GB for MiniMax-H3.
+table is from two H200 141 GB, and from two B200 180 GB for MiniMax-H3. Wan's context parallelism
+is from two RTX PRO 6000 Server Edition cards on PCIe.
 
 Statuses: **PASS** (ran end to end) / **LIMIT** (works with a documented constraint) / **N/A**
 (refused by design) / **NOT MEASURED** (not refused, not run).
@@ -27,7 +28,9 @@ Statuses: **PASS** (ran end to end) / **LIMIT** (works with a documented constra
 | `serve --dp-degree 2` | PASS | PASS on 2 × A100 | PASS on 2 × H200, frames bit-identical, 1.97× | PASS on 2 × H200, frames bit-identical, 1.99× |
 | `--cfg-parallel` (2 GPUs) | N/A: one pass per step | N/A: guidance-distilled | PASS, bit-identical | PASS, bit-identical |
 | `--dp` × `--cfg-parallel` | N/A | N/A | NOT MEASURED (needs 4 GPUs) | NOT MEASURED |
-| CP, TP, `--sp` | N/A: refused | N/A: refused | N/A: refused | N/A: refused |
+| `--cp-degree 2`, ulysses / gather_kv | N/A: refused | N/A: refused | PASS, bit-identical, 1.83× at 81 frames | PASS, bit-identical, 1.83× at 81 frames |
+| `--cp-mode ring`, CP × `--cfg-parallel` | N/A: refused | N/A: refused | N/A: refused | N/A: refused |
+| TP, `--sp` | N/A: refused | N/A: refused | N/A: refused | N/A: refused |
 
 Wan 2.1 (`Wan-AI/Wan2.1-T2V-14B-Diffusers`) runs Wan 2.2's application with its one transformer
 and Wan 2.2's spec defaults (40 steps, guidance 4.0); every Wan 2.1 number here uses its model
@@ -121,9 +124,48 @@ MiniMax-H3's frames, audio and sample rate were all compared. Its requests take 
 so the fixed per-job cost (writing the MP4 with its audio track, and the client polling) weighs
 more and its speedup is the lowest of the six.
 
+## Context parallelism for Wan
+
+`difflet run --cp-degree 2 --cp-mode ulysses` (or `gather_kv`) runs one request on two GPUs under
+`torchrun`, each holding half of the video tokens. Ulysses trades the sequence shard for a head
+shard with one all-to-all each way around every attention; gather-KV all-gathers K and V. Each
+card keeps the whole model (both experts for Wan 2.2), so CP shortens a request but does not lower
+memory per card: 73.1 GiB per card at 480×832×81, against 71.8 GiB on one. Eager, BF16, torch
+2.11.0+cu128, two RTX PRO 6000 Server Edition cards on PCIe (no NVLink).
+
+Accuracy, against one GPU at the same seed:
+
+- 480×832×9: Wan 2.2 seeds 0–2 (40 steps, guidance 4.0 / 3.0) in both modes, Wan 2.1 seeds 0–5
+  (50 steps, guidance 5.0) with Ulysses and seeds 0–2 with gather-KV: every video bit-identical.
+- 480×832×81, seed 0, Ulysses: bit-identical for Wan 2.2 and Wan 2.1; three repeats of the Wan 2.2
+  request gave the same frames.
+- One DiT forward of each Wan 2.2 expert at 9 and 81 frames (UMT5 text, timesteps 951.3 and
+  497.7): CP equals one GPU in both modes.
+
+A CP rank's GEMMs see half of the rows. At 9 frames that made cuBLAS run the 5120→64 output
+projection as a split-K GEMM that sums its partials in BF16, and Wan 2.1 seed 1 moved to 22.7 dB
+from one GPU's video, under its 24.3 dB noise floor (diffusers against itself with a BF16-rounded
+timestep). A CP forward now runs with `torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction`
+off, which keeps one GPU's kernel; every number in this section is with that setting. One GPU's
+forward does not change with it.
+
+| Model | Shape, steps | One GPU | `--cp-degree 2 --cp-mode ulysses` | Speedup |
+|---|---|---|---|---|
+| Wan 2.2 | 480×832×81, 40 | 394.6 s | 216.2 s | 1.83× |
+| Wan 2.1 | 480×832×81, 50 | 492.4 s | 269.2 s | 1.83× |
+
+Wan 2.2 is the median of three warm requests, Wan 2.1 one warm request. These two cards have PCIe
+peer-to-peer access; with `NCCL_P2P_DISABLE=1` (exchanges through host memory) Wan 2.2 took
+217.5 s (1.81×), and two cards without peer-to-peer support gave 1.76× before the FP32-reduction
+change. Ulysses sends the heads in four blocks, so one block's all-to-all overlaps the previous
+block's attention: 37 ms per 81-frame attention call against 48 ms in one block. Gather-KV
+measured 1.38× at 81 frames on the cards without peer-to-peer, before the same change.
+
 ## Remaining qualification
 
-1. Wan `--dp` × `--cfg-parallel` (needs four GPUs; allowed by construction).
+1. Wan `--dp` × `--cfg-parallel` and `--dp` × `--cp-degree 2` (need four GPUs; allowed by
+   construction). `--torch-compile` with CP ran before the FP32-reduction change and was not
+   re-run after it.
 2. FLUX.1-dev with two replicas on two RTX PRO 6000s (measured on 2 × A100 instead).
 3. The fused Flux `proj_out` (`fuse_proj_out`, off by default): about 1% faster per DiT forward,
    but seed 0's e2e PSNR moved from 41.58 dB to 31.56 dB in eager mode (42.27 dB compiled). A

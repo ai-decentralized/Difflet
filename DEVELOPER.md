@@ -172,6 +172,8 @@ DIFFLET_BACKEND=cuda difflet run --model-id black-forest-labs/FLUX.1-dev --promp
     --output /tmp/f.png --guidance-scale 3.5
 DIFFLET_BACKEND=cuda difflet run --model-id Wan-AI/Wan2.2-T2V-A14B-Diffusers --prompt "..." \
     --output /tmp/w.mp4 [--cfg-parallel]        # --cfg-parallel: two GPUs under torchrun
+DIFFLET_BACKEND=cuda difflet run --model-id Wan-AI/Wan2.2-T2V-A14B-Diffusers --prompt "..." \
+    --output /tmp/w.mp4 --cp-degree 2 --cp-mode ulysses   # one sequence shard per GPU
 DIFFLET_BACKEND=cuda difflet run --model-id Wan-AI/Wan2.1-T2V-14B-Diffusers --prompt "..." \
     --output /tmp/w21.mp4 --steps 50 --guidance-scale 5.0   # Wan 2.1's model-card settings
 DIFFLET_BACKEND=cuda difflet serve --model-id <id> [--dp-degree 2] [--torch-compile]
@@ -180,12 +182,15 @@ scripts/cpu-gate.sh                              # CPU-host gate (no SDK, no GPU
 ```
 
 What the GPU flow supports: one request shape per process; data-parallel replicas (`--dp`,
-`serve --dp-degree`, one GPU each); CFG-parallel for Wan (`difflet run` only). Refused with a
-message naming the option: tensor and sequence parallelism, context parallelism, bucketed
-`--shapes`, TeaCache except Qwen-Image's probe-free `--teacache-cadence`, TAEF1, `--host-vae`.
-Adding TP or CP means implementing the collectives or ring/Ulysses attention in
-`backends/cuda/ops_impl/` and adding the mode to the platform's `parallel_modes`; the model
-files already express them through `difflet.ops`.
+`serve --dp-degree`, one GPU each); CFG-parallel and context parallelism (`--cp-mode ulysses`
+or `gather_kv`) for Wan (`difflet run` only). Refused with a message naming the option: tensor
+and sequence parallelism, context parallelism for a model whose spec lists no `cp_modes` and
+ring attention, CP together with `--cfg-parallel`, bucketed `--shapes`, TeaCache except
+Qwen-Image's probe-free `--teacache-cadence`, TAEF1, `--host-vae`. Adding TP means implementing
+the tensor-parallel collectives in `backends/cuda/ops_impl/` and adding the mode to the
+platform's `parallel_modes`; adding CP for another model means listing its modes in its
+`ModelSpec.cp_modes` (and, for a joint text + image attention, implementing
+`joint_ulysses_attention`). The model files already express both through `difflet.ops`.
 
 Design points worth knowing:
 
