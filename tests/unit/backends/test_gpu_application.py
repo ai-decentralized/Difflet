@@ -16,7 +16,7 @@ from difflet.backends.gpu import application as ab
 from difflet.backends.cuda.ops_impl import linear as L
 from difflet.backends.cuda.ops_impl import parallel_mesh as pm
 from difflet.models.spec import gpu_model_spec, gpu_model_specs
-from difflet.pipeline.parallel_config import DiffletParallelConfig
+from difflet.pipeline.parallel_config import CP_MODES, DiffletParallelConfig
 from difflet.pipeline.parallel_mesh import MeshSpec
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
@@ -146,8 +146,9 @@ class _Block(nn.Module):
 
 
 class _App(ab.GpuComponent):
-    def __init__(self, device=DEVICE, **kwargs):
-        super().__init__(config=MeshSpec(tp=1), device=device, dtype=torch.float32, **kwargs)
+    def __init__(self, device=DEVICE, mesh=None, **kwargs):
+        mesh = mesh or MeshSpec(tp=1)
+        super().__init__(config=mesh, device=device, dtype=torch.float32, **kwargs)
 
     def build_module(self):
         pm.init_parallel_mesh(self.config)
@@ -258,6 +259,26 @@ def test_load_then_forward_runs_the_module(tmp_path):
     assert torch.allclose(out, app.module(x))
 
 
+@pytest.mark.parametrize("cp,reduced_precision", [(1, True), (2, False)])
+def test_a_context_parallel_forward_keeps_gemm_reductions_in_fp32(tmp_path, cp, reduced_precision):
+    """A CP rank's warm-up and forward run with reduced-precision GEMM reductions off, so its
+    shorter GEMMs keep one GPU's kernel; one process at cp=1 keeps torch's default, and the
+    setting is restored after the forward either way."""
+    matmul = torch.backends.cuda.matmul
+    assert matmul.allow_bf16_reduced_precision_reduction  # torch's default
+    seen = []
+    app = _App(mesh=MeshSpec(cp=cp))
+    app.compile(str(tmp_path))
+    app.load(str(tmp_path), skip_warmup=True)
+    app.module.register_forward_pre_hook(
+        lambda *_: seen.append(matmul.allow_bf16_reduced_precision_reduction)
+    )
+    app.warmup()
+    app(torch.randn(2, 8, device=DEVICE))
+    assert seen == [reduced_precision, reduced_precision]
+    assert matmul.allow_bf16_reduced_precision_reduction
+
+
 def test_load_accepts_and_ignores_trainium_rank_range(tmp_path):
     app = _App()
     app.compile(str(tmp_path))
@@ -306,7 +327,6 @@ def test_registry_routes_cuda_to_an_application_that_needs_its_transformer(tmp_p
     "parallel,expected",
     [
         ({"tp_degree": 2}, "tensor parallelism.*not supported"),
-        ({"tp_degree": 1, "cp_degree": 2}, "context parallelism.*not supported"),
         ({"tp_degree": 1, "sp_enabled": True}, "sequence parallelism.*not supported"),
     ],
 )
@@ -315,6 +335,22 @@ def test_unsupported_parallel_modes_are_refused_before_any_load(
 ):
     with pytest.raises(NotImplementedError, match=expected):
         _build(tmp_path, model, parallel=DiffletParallelConfig(**parallel))
+
+
+@pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize("cp_mode", CP_MODES)
+def test_context_parallel_runs_only_in_the_spec_cp_modes(tmp_path, model, cp_mode):
+    spec = gpu_model_spec(model)
+    parallel = DiffletParallelConfig(tp_degree=1, cp_degree=2, cp_mode=cp_mode)
+    if cp_mode in spec.cp_modes:
+        assert _build(tmp_path, model, parallel=parallel).parallel is parallel
+    elif spec.cp_modes:
+        # The message names the mode and the ones the model runs.
+        with pytest.raises(NotImplementedError, match=f"--cp-mode {cp_mode} .*runs --cp-mode"):
+            _build(tmp_path, model, parallel=parallel)
+    else:
+        with pytest.raises(NotImplementedError, match="context parallelism.*not supported"):
+            _build(tmp_path, model, parallel=parallel)
 
 
 @pytest.mark.parametrize("model", MODELS)

@@ -5,7 +5,8 @@ On a GPU platform the whole model (encoders, DiT, decoder) lives in one process,
 ``ModelSpec`` supplies the defaults, the refusals and the output kind; nothing here is
 per-model code. Selected by ``difflet.cli.main._get_orchestrator`` on a GPU platform.
 
-When the parallel config needs more than one process (a CFG model's ``--cfg-parallel``),
+When the parallel config needs more than one process (a CFG model's ``--cfg-parallel``, or
+``--cp-degree`` for a model that runs context parallelism),
 ``generate()`` re-execs itself under ``torchrun`` (``runner.run_torchrun``) and each rank runs
 ``generate`` in-process; only rank 0 writes. As a data-parallel worker (``--requests-dir``,
 spawned by ``difflet/cli/dp/router.py``) ``generate()`` loads once and generates every request
@@ -29,6 +30,7 @@ from difflet.backends.gpu.policy import (
     cfg_parallel_refusal,
     guidance_scale_2_refusal,
     is_set,
+    parallel_mode_label,
     unsupported_parallel,
 )
 from difflet.models.spec import ModelSpec
@@ -46,6 +48,8 @@ def gpu_pipeline_kwargs(
     load: bool,
     num_frames: int | None = None,
     cfg_parallel: bool = False,
+    cp_degree: int | None = None,
+    cp_mode: str | None = None,
     torch_compile: bool = False,
 ) -> dict:
     """The ``DiffletPipeline.from_pretrained`` kwargs for ``spec`` on the GPU flow, shared by
@@ -57,7 +61,10 @@ def gpu_pipeline_kwargs(
     kwargs = dict(
         backend=gpu_platform().name,
         parallel=DiffletParallelConfig(
-            tp_degree=tp_degree or 1, cfg_parallel_enabled=bool(cfg_parallel)
+            tp_degree=tp_degree or 1,
+            cp_degree=cp_degree or 1,
+            cp_mode=cp_mode or "gather_kv",
+            cfg_parallel_enabled=bool(cfg_parallel),
         ),
         dtype="bf16",
         height=height or spec.default_height,
@@ -116,13 +123,12 @@ class GpuOrchestrator(ModelOrchestrator):
     def refuse_unsupported(self) -> None:
         """Exit for every option the platform or the model does not support, before anything
         is downloaded or loaded."""
-        from difflet.platforms.base import PARALLEL_MODE_FLAGS
-
         args = self.args
         parallel = SimpleNamespace(
             tp_degree=getattr(args, "tp_degree", None),
             sp_enabled=getattr(args, "sp_enabled", False),
             cp_degree=getattr(args, "cp_degree", None),
+            cp_mode=getattr(args, "cp_mode", None),
             cfg_parallel_enabled=getattr(args, "cfg_parallel", False),
         )
         for mode in unsupported_parallel(self.spec, parallel, self.platform):
@@ -130,7 +136,7 @@ class GpuOrchestrator(ModelOrchestrator):
                 # main._validate_cfg_parallel rejects it first for the distilled models; this
                 # is the backstop for a direct orchestrator caller.
                 raise SystemExit(f"{self.tag} {cfg_parallel_refusal(self.spec)}")
-            self._refuse(PARALLEL_MODE_FLAGS[mode])
+            self._refuse(parallel_mode_label(self.spec, parallel, mode))
         for attribute, label in self.spec.refused_cli_flags:
             if is_set(getattr(args, attribute, None)):
                 self._refuse(label)
@@ -185,6 +191,8 @@ class GpuOrchestrator(ModelOrchestrator):
             force_compile=bool(getattr(args, "force", False)),
             load=load,
             cfg_parallel=bool(getattr(args, "cfg_parallel", False)),
+            cp_degree=getattr(args, "cp_degree", None),
+            cp_mode=getattr(args, "cp_mode", None),
         )
         application_kwargs = self.application_kwargs()
         if application_kwargs:
