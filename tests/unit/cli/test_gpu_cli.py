@@ -220,11 +220,13 @@ _REFUSED_VALUES = {
 def _refusals():
     for spec in SPECS:
         cases = [
-            ({"tp_degree": 2}, PARALLEL_MODE_FLAGS["tp"]),
-            ({"sp_enabled": True}, PARALLEL_MODE_FLAGS["sp"]),
             ({"cp_degree": 2}, PARALLEL_MODE_FLAGS["cp"]),
             *(({attr: _REFUSED_VALUES[attr]}, label) for attr, label in spec.refused_cli_flags),
         ]
+        if not spec.accepts_tensor_parallel:
+            cases.append(({"tp_degree": 2}, PARALLEL_MODE_FLAGS["tp"]))
+        if not spec.accepts_sequence_parallel:
+            cases.append(({"sp_enabled": True}, PARALLEL_MODE_FLAGS["sp"]))
         if not spec.accepts_cfg_parallel:
             # A true-CFG model has the pair to split; the split is what is missing.
             refusal = "not implemented" if spec.guidance == "cfg" else "does not apply"
@@ -247,6 +249,32 @@ def test_unsupported_flags_are_refused_by_name_before_any_load(spec, over, expec
         _orch(spec, **over).generate()
     assert f"[{spec.model_type}/cuda]" in str(exc.value) and expected in str(exc.value)
     assert recorder == []
+
+
+@pytest.mark.parametrize(
+    "spec", [s for s in SPECS if s.accepts_tensor_parallel], ids=lambda s: s.model_type
+)
+def test_tensor_parallel_re_execs_under_torchrun_and_each_rank_builds_the_tp_config(
+    spec, recorder, monkeypatch, tmp_path
+):
+    launches = []
+    monkeypatch.setattr(
+        "difflet.cli.runner.run_torchrun", lambda world, argv, env=None: launches.append(world)
+    )
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    over = dict(tp_degree=2, sp_enabled=spec.accepts_sequence_parallel)
+    _orch(spec, **over).generate(argv=["difflet", "run", "--tp-degree", "2"])
+    assert launches == [2] and recorder == []  # the parent only launches the ranks
+
+    # Inside a rank: the pipeline gets the TP (and SP) config; only rank 0 writes.
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setenv("RANK", "1")
+    out = tmp_path / f"out{_ext(spec)}"
+    _orch(spec, output=str(out), **over).generate()
+    ((_, kw),) = recorder
+    assert kw["parallel"].tp_degree == 2 and kw["parallel"].world_size == 2
+    assert kw["parallel"].sp_enabled is spec.accepts_sequence_parallel
+    assert not out.exists()
 
 
 @pytest.mark.parametrize(

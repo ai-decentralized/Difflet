@@ -32,7 +32,7 @@ def is_set(value: Any) -> bool:
 
 def unsupported_parallel(spec: ModelSpec, parallel: Any, platform: Platform) -> list[str]:
     """The parallel modes ``parallel`` asks for that the platform does not implement, plus
-    CFG-parallel for a model that does not accept it."""
+    the CFG-parallel, tensor-parallel and sequence-parallel modes the model does not accept."""
     modes = platform.unsupported_parallel_modes(parallel)
     if (
         getattr(parallel, "cfg_parallel_enabled", False)
@@ -40,6 +40,12 @@ def unsupported_parallel(spec: ModelSpec, parallel: Any, platform: Platform) -> 
         and "cfg" not in modes
     ):
         modes.append("cfg")
+    for mode, requested, accepted in (
+        ("tp", int(getattr(parallel, "tp_degree", 1) or 1) > 1, spec.accepts_tensor_parallel),
+        ("sp", bool(getattr(parallel, "sp_enabled", False)), spec.accepts_sequence_parallel),
+    ):
+        if requested and not accepted and mode not in modes:
+            modes.append(mode)
     return modes
 
 

@@ -63,6 +63,11 @@ class ModelSpec:
     #: load).
     guidance_scale_2_checkpoint_ids: tuple[str, ...] = ()
     accepts_cfg_parallel: bool = False
+    #: The application runs ``--tp-degree > 1`` (one process per GPU under ``torchrun``,
+    #: the DiT's linears sharded across the TP group); otherwise it is refused before any load.
+    accepts_tensor_parallel: bool = False
+    #: The application runs ``--sp``, Megatron sequence parallelism inside the TP group.
+    accepts_sequence_parallel: bool = False
     accepts_negative_prompt: bool = False
     #: The keyframes a request may condition on (``"first"``, ``"last"``): ``difflet run
     #: --first-frame/--last-frame`` and a served video request's ``first_frame``/``last_frame``
