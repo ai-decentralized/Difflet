@@ -323,21 +323,6 @@ def test_registry_routes_cuda_to_an_application_that_needs_its_transformer(tmp_p
 
 
 @pytest.mark.parametrize("model", MODELS)
-@pytest.mark.parametrize(
-    "parallel,expected",
-    [
-        ({"tp_degree": 2}, "tensor parallelism.*not supported"),
-        ({"tp_degree": 1, "sp_enabled": True}, "sequence parallelism.*not supported"),
-    ],
-)
-def test_unsupported_parallel_modes_are_refused_before_any_load(
-    tmp_path, model, parallel, expected
-):
-    with pytest.raises(NotImplementedError, match=expected):
-        _build(tmp_path, model, parallel=DiffletParallelConfig(**parallel))
-
-
-@pytest.mark.parametrize("model", MODELS)
 @pytest.mark.parametrize("cp_mode", CP_MODES)
 def test_context_parallel_runs_only_in_the_spec_cp_modes(tmp_path, model, cp_mode):
     spec = gpu_model_spec(model)
@@ -368,6 +353,29 @@ def test_ulysses_refuses_a_cp_degree_that_does_not_divide_the_heads_before_any_l
     uneven = DiffletParallelConfig(cp_degree=heads + 1, cp_mode="ulysses")
     with pytest.raises(ValueError, match=f"{heads} attention heads over .* = {heads + 1} ranks"):
         _build(tmp_path, model, parallel=uneven)
+
+
+@pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize(
+    "parallel,accepts,expected",
+    [
+        ({"tp_degree": 2}, "accepts_tensor_parallel", "tensor parallelism.*not supported"),
+        (
+            {"tp_degree": 1, "sp_enabled": True},
+            "accepts_sequence_parallel",
+            "sequence parallelism.*not supported",
+        ),
+    ],
+)
+def test_tensor_and_sequence_parallel_run_only_where_the_spec_accepts_them(
+    tmp_path, model, parallel, accepts, expected
+):
+    config = DiffletParallelConfig(**parallel)
+    if getattr(gpu_model_spec(model), accepts):
+        assert _build(tmp_path, model, parallel=config).parallel is config
+    else:
+        with pytest.raises(NotImplementedError, match=expected):
+            _build(tmp_path, model, parallel=config)
 
 
 @pytest.mark.parametrize("model", MODELS)

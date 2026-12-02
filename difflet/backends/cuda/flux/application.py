@@ -45,6 +45,7 @@ class CudaFluxApplication(GpuApplication):
             height=self.shape["height"],
             width=self.shape["width"],
             tp_degree=int(self.parallel.tp_degree),
+            sp_enabled=bool(self.parallel.sp_enabled),
             torch_dtype=self.dtype,
         )
         self.transformer = CudaFluxTransformerApplication(

@@ -6,11 +6,11 @@ On a GPU platform the whole model (encoders, DiT, decoder) lives in one process,
 per-model code. Selected by ``difflet.cli.main._get_orchestrator`` on a GPU platform.
 
 When the parallel config needs more than one process (a CFG model's ``--cfg-parallel``, or
-``--cp-degree`` for a model that runs context parallelism),
-``generate()`` re-execs itself under ``torchrun`` (``runner.run_torchrun``) and each rank runs
-``generate`` in-process; only rank 0 writes. As a data-parallel worker (``--requests-dir``,
-spawned by ``difflet/cli/dp/router.py``) ``generate()`` loads once and generates every request
-it claims.
+``--cp-degree`` for a model that runs context parallelism, or ``--tp-degree`` for a model that
+runs tensor parallelism), ``generate()`` re-execs itself under ``torchrun``
+(``runner.run_torchrun``) and each rank runs ``generate`` in-process; only rank 0 writes. As a
+data-parallel worker (``--requests-dir``, spawned by ``difflet/cli/dp/router.py``)
+``generate()`` loads once and generates every request it claims.
 
 Importing this module must not import torch: ``difflet serve``'s parent process imports
 ``gpu_pipeline_kwargs`` from it.
@@ -50,6 +50,7 @@ def gpu_pipeline_kwargs(
     cfg_parallel: bool = False,
     cp_degree: int | None = None,
     cp_mode: str | None = None,
+    sp_enabled: bool = False,
     torch_compile: bool = False,
 ) -> dict:
     """The ``DiffletPipeline.from_pretrained`` kwargs for ``spec`` on the GPU flow, shared by
@@ -65,6 +66,7 @@ def gpu_pipeline_kwargs(
             cp_degree=cp_degree or 1,
             cp_mode=cp_mode or "gather_kv",
             cfg_parallel_enabled=bool(cfg_parallel),
+            sp_enabled=bool(sp_enabled),
         ),
         dtype="bf16",
         height=height or spec.default_height,
@@ -203,6 +205,7 @@ class GpuOrchestrator(ModelOrchestrator):
             cfg_parallel=bool(getattr(args, "cfg_parallel", False)),
             cp_degree=getattr(args, "cp_degree", None),
             cp_mode=getattr(args, "cp_mode", None),
+            sp_enabled=bool(getattr(args, "sp_enabled", False)),
         )
         application_kwargs = self.application_kwargs()
         if application_kwargs:

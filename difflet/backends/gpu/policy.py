@@ -38,8 +38,8 @@ def _cp_mode(parallel: Any) -> str:
 
 def unsupported_parallel(spec: ModelSpec, parallel: Any, platform: Platform) -> list[str]:
     """The parallel modes ``parallel`` asks for that the platform does not implement, plus
-    CFG-parallel for a model that does not accept it and context parallelism in a ``--cp-mode``
-    the model does not run (``ModelSpec.cp_modes``)."""
+    CFG-parallel, tensor-parallel and sequence-parallel modes the model does not accept, and
+    context parallelism in a ``--cp-mode`` the model does not run (``ModelSpec.cp_modes``)."""
     modes = platform.unsupported_parallel_modes(parallel)
     if (
         getattr(parallel, "cfg_parallel_enabled", False)
@@ -53,6 +53,12 @@ def unsupported_parallel(spec: ModelSpec, parallel: Any, platform: Platform) -> 
         and "cp" not in modes
     ):
         modes.append("cp")
+    for mode, requested, accepted in (
+        ("tp", int(getattr(parallel, "tp_degree", 1) or 1) > 1, spec.accepts_tensor_parallel),
+        ("sp", bool(getattr(parallel, "sp_enabled", False)), spec.accepts_sequence_parallel),
+    ):
+        if requested and not accepted and mode not in modes:
+            modes.append(mode)
     return modes
 
 
