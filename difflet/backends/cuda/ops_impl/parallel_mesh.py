@@ -9,10 +9,10 @@ or NxD runtime. Without a launcher the world is what the config's factors ask fo
 At world size 1 no ``torch.distributed`` process group exists and the
 group accessors return replica lists. At world size > 1 (one
 process per GPU under ``torchrun``) ``init_parallel_mesh`` builds one
-``torch.distributed`` group per replica list of every non-trivial cfg/cp/dp axis
+``torch.distributed`` group per replica list of every non-trivial cfg/cp/dp/tp axis
 — the process group itself (NCCL on GPUs) is initialised by
-``CudaBackend.prepare_runtime`` — and ``get_cfg_group``/``get_cp_group`` return
-this rank's group. Tensor parallel across processes is not supported yet.
+``CudaBackend.prepare_runtime`` — and ``get_cfg_group``/``get_cp_group``/``get_tp_group``
+return this rank's group.
 """
 
 from __future__ import annotations
@@ -27,9 +27,8 @@ _MESH_SPEC: MeshSpec | None = None
 # axis -> the torch.distributed group of this rank on that axis (world size > 1 only).
 _AXIS_GROUPS: dict = {}
 
-# Axes that get a torch.distributed group (Trainium's recipe); tp is refused.
-_GROUP_AXES = ("cfg", "cp", "dp")
-_TP_UNSUPPORTED = "tensor parallelism (tp > 1) is not supported on the CUDA backend yet"
+# Axes that get a torch.distributed group (Trainium's recipe).
+_GROUP_AXES = ("cfg", "cp", "dp", "tp")
 
 
 def _launched_world_size() -> int | None:
@@ -95,14 +94,11 @@ def init_parallel_mesh(config) -> None:
         return
     dist_world = _distributed_world_size()
     multi_process = dist_world is not None and spec.world_size > 1
-    if multi_process:
-        if spec.tp > 1:
-            raise NotImplementedError(f"mesh {spec}: {_TP_UNSUPPORTED}")
-        if spec.world_size != dist_world:
-            raise ValueError(
-                f"mesh spec {spec} has world size {spec.world_size} but the "
-                f"torch.distributed process group has world size {dist_world}"
-            )
+    if multi_process and spec.world_size != dist_world:
+        raise ValueError(
+            f"mesh spec {spec} has world size {spec.world_size} but the "
+            f"torch.distributed process group has world size {dist_world}"
+        )
     groups = {}
     if multi_process:
         rank = _runtime_ordinal()
@@ -160,6 +156,10 @@ def get_cp_group():
     return _axis_group("cp")
 
 
+def get_tp_group():
+    return _axis_group("tp")
+
+
 # No named accessor for the dp axis here, by design (see
 # tests/unit/test_no_dp_parasites.py); it stays reachable via axis_replica_groups.
 
@@ -204,6 +204,7 @@ __all__ = [
     "get_cp_group",
     "get_cp_mesh",
     "get_mesh_spec",
+    "get_tp_group",
     "get_tp_groups",
     "get_tp_rank",
     "get_tp_size",
