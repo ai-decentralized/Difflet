@@ -2,9 +2,9 @@
 
 Mirrors tests/unit/backends/test_tpu_collectives.py. At world size 1 every collective
 is the identity and no ``torch.distributed`` group exists. At world size > 1 the mesh
-builds ``torch.distributed`` groups for the cfg/cp/dp axes (exercised here with a
-fake ``torch.distributed`` and for real under gloo in test_cuda_multirank.py), and
-tensor parallel still raises.
+builds ``torch.distributed`` groups for the cfg/cp/dp/tp axes; they run for real under
+gloo in test_cuda_multirank.py and test_cuda_tp_collectives.py. Without a process group
+the mesh holds replica lists only, and a collective across ranks says so.
 """
 
 import pytest
@@ -112,8 +112,26 @@ def test_reduce_from_tensor_model_parallel_region_takes_a_process_group():
     t = torch.arange(8.0).reshape(2, 4)
     assert C.reduce_from_tensor_model_parallel_region(t, process_group=None) is t
     assert C.reduce_from_tensor_model_parallel_region(t, process_group=[[0]]) is t
-    with pytest.raises(NotImplementedError, match="not supported"):
+    # Replica lists of another mesh name no group this process can run on.
+    with pytest.raises(RuntimeError, match="no torch.distributed group"):
         C.reduce_from_tensor_model_parallel_region(t, process_group=[[0, 1]])
+
+
+def test_tp_collectives_without_a_process_group_name_the_fix():
+    # A mesh initialised before torch.distributed knows the TP size but has no group.
+    pm.init_parallel_mesh(MeshSpec(tp=2))
+    t = torch.arange(8.0).reshape(2, 4)
+    for fn in (
+        lambda x: C.gather_tp_dim(x, dim=-1),
+        C.reduce_tp,
+        lambda x: C.gather_from_sequence_parallel_region(x, dim=0),
+        lambda x: C.reduce_scatter_to_sequence_parallel_region(x, dim=0),
+        C.reduce_from_tensor_model_parallel_region,
+        lambda x: C.reduce_from_tensor_model_parallel_region(x, pm.get_tp_groups()),
+        lambda x: C.gather_from_tensor_model_parallel_region_with_dim(x, 1),
+    ):
+        with pytest.raises(RuntimeError, match="before init_parallel_mesh"):
+            fn(t)
 
 
 def test_world_size_one_creates_no_process_group(monkeypatch):
