@@ -22,6 +22,7 @@ encoders, scheduler and decoder are wired around the transformer. Its ``ModelSpe
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import json
 import logging
@@ -40,9 +41,10 @@ from difflet.models.spec import ModelSpec, gpu_model_spec
 from difflet.backends.gpu.policy import (
     cfg_parallel_refusal,
     gpu_platform,
+    parallel_mode_label,
     unsupported_parallel,
 )
-from difflet.platforms.base import PARALLEL_MODE_FLAGS, Platform
+from difflet.platforms.base import Platform
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +81,19 @@ def compile_blocks(
             blocks[i] = torch.compile(block, dynamic=dynamic, fullgraph=False, **compiler_kwargs)
             count += 1
     return count
+
+
+@contextlib.contextmanager
+def _fp32_gemm_reductions():
+    """BF16 GEMMs inside the block keep their split-K partial sums in FP32
+    (``allow_bf16_reduced_precision_reduction`` off), restored on exit."""
+    matmul = torch.backends.cuda.matmul
+    previous = matmul.allow_bf16_reduced_precision_reduction
+    matmul.allow_bf16_reduced_precision_reduction = False
+    try:
+        yield
+    finally:
+        matmul.allow_bf16_reduced_precision_reduction = previous
 
 
 class GpuComponent(torch.nn.Module):
@@ -144,6 +159,20 @@ class GpuComponent(torch.nn.Module):
 
     def _mesh(self):
         return parallel_mesh.get_mesh_spec()
+
+    def _forward_scope(self):
+        """What the module's forward (and warm-up) runs under.
+
+        A context-parallel rank's GEMMs see 1/cp of the sequence's rows. For a short, skinny
+        GEMM cuBLAS then picks a split-K kernel that sums its partial products in BF16, which
+        one GPU's full-length GEMM does not: Wan's 5120-to-64 output projection at 480x832x9
+        is one. With reduced-precision reductions off the rank keeps one GPU's kernel, and its
+        rows are bit-identical to one GPU's; one GPU's own output does not change with the
+        setting at Wan's shapes. Only the forward is scoped: encoders around it keep the
+        default."""
+        if self._mesh().cp == 1:
+            return contextlib.nullcontext()
+        return _fp32_gemm_reductions()
 
     def _prepare_module(self) -> torch.nn.Module:
         if self.module is None:
@@ -233,7 +262,7 @@ class GpuComponent(torch.nn.Module):
         except NotImplementedError:
             return
         passes = self.warmup_passes_when_compiled if self.torch_compile else 1
-        with torch.no_grad():
+        with torch.no_grad(), self._forward_scope():
             for _ in range(passes):
                 self.module(*(self._to_device(t) for t in example))
 
@@ -243,7 +272,8 @@ class GpuComponent(torch.nn.Module):
     def forward(self, *args, **kwargs):
         if self.module is None or not self.is_loaded:
             raise RuntimeError("model is not loaded; call load() first")
-        return self.module(*args, **kwargs)
+        with self._forward_scope():
+            return self.module(*args, **kwargs)
 
     # ------------------------------------------------------------ manifest
 
@@ -299,8 +329,8 @@ def _refuse_parallel(spec: ModelSpec, parallel: Any, platform: Platform) -> None
     if mode == "cfg":
         raise NotImplementedError(cfg_parallel_refusal(spec))
     raise NotImplementedError(
-        f"{PARALLEL_MODE_FLAGS[mode]} is not supported for {spec.display_name} on the "
-        f"{platform.display_name} backend yet"
+        f"{parallel_mode_label(spec, parallel, mode)} is not supported for "
+        f"{spec.display_name} on the {platform.display_name} backend yet"
     )
 
 

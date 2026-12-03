@@ -167,6 +167,8 @@ def refuse_unsupported_profile(profile: ServingProfile, spec: ModelSpec) -> None
         _refuse(spec, PARALLEL_MODE_FLAGS[mode])
     if parallel.cfg_parallel_enabled:
         _refuse(spec, "--cfg-parallel (one CFG branch per GPU, a `difflet run` feature)")
+    if parallel.cp_degree > 1:
+        _refuse(spec, "--cp-degree > 1 (one sequence shard per GPU, a `difflet run` feature)")
     for attribute, label in spec.refused_serving_options:
         if is_set(getattr(profile, attribute, None)):
             _refuse(spec, label)

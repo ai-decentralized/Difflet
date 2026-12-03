@@ -11,7 +11,7 @@ from typing import Any
 
 from difflet.models.spec import ModelSpec
 from difflet.platforms import current_platform, get_platform
-from difflet.platforms.base import Platform
+from difflet.platforms.base import PARALLEL_MODE_FLAGS, Platform
 
 
 def gpu_platform() -> Platform:
@@ -30,9 +30,14 @@ def is_set(value: Any) -> bool:
     return True
 
 
+def _cp_mode(parallel: Any) -> str:
+    return getattr(parallel, "cp_mode", None) or "gather_kv"
+
+
 def unsupported_parallel(spec: ModelSpec, parallel: Any, platform: Platform) -> list[str]:
     """The parallel modes ``parallel`` asks for that the platform does not implement, plus
-    CFG-parallel for a model that does not accept it."""
+    CFG-parallel for a model that does not accept it and context parallelism in a ``--cp-mode``
+    the model does not run (``ModelSpec.cp_modes``)."""
     modes = platform.unsupported_parallel_modes(parallel)
     if (
         getattr(parallel, "cfg_parallel_enabled", False)
@@ -40,7 +45,25 @@ def unsupported_parallel(spec: ModelSpec, parallel: Any, platform: Platform) -> 
         and "cfg" not in modes
     ):
         modes.append("cfg")
+    if (
+        int(getattr(parallel, "cp_degree", 1) or 1) > 1
+        and _cp_mode(parallel) not in spec.cp_modes
+        and "cp" not in modes
+    ):
+        modes.append("cp")
     return modes
+
+
+def parallel_mode_label(spec: ModelSpec, parallel: Any, mode: str) -> str:
+    """How a refused mode from ``unsupported_parallel`` is named in messages: by its flag, and
+    for a model that runs context parallelism in other ``--cp-mode``s, by the mode with the
+    ones it runs."""
+    if mode == "cp" and spec.cp_modes:
+        return (
+            f"--cp-mode {_cp_mode(parallel)} ({spec.display_name} runs --cp-mode "
+            f"{' or '.join(spec.cp_modes)})"
+        )
+    return PARALLEL_MODE_FLAGS[mode]
 
 
 def cfg_parallel_refusal(spec: ModelSpec) -> str:
@@ -72,5 +95,6 @@ __all__ = [
     "gpu_platform",
     "guidance_scale_2_refusal",
     "is_set",
+    "parallel_mode_label",
     "unsupported_parallel",
 ]

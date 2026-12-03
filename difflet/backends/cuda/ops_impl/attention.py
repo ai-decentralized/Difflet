@@ -13,13 +13,21 @@ Contract (shared with the CPU oracle and the TPU backend, ``difflet/ops/attentio
 * ``tp_q``/``tp_k``/``tp_out`` are Trainium kernel hints: accepted and ignored.
 * Inputs may be ``(B, H, S, D)`` or ``(B*H, S, D)``; SDPA accepts either batch shape.
 
-Kernel selection (flash / cuDNN / efficient / math) is torch's. No ``flash-attn`` dependency. The context-parallel modes raise (not supported yet).
+Kernel selection (flash / cuDNN / efficient / math) is torch's. No ``flash-attn`` dependency.
+
+Ulysses context parallelism (``ulysses_attention``) trades the sequence shard for a head shard
+with one ``torch.distributed`` all-to-all over the CP group each way, and runs ``attention`` on
+the local heads over the whole sequence. Ring attention and the joint (text + image) Ulysses
+variant raise (not supported yet).
 """
 
 from __future__ import annotations
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
+
+from difflet.backends.cuda.ops_impl.parallel_mesh import get_cp_group, get_mesh_spec
 
 _CP_DEFERRED = (
     "context-parallel attention is not supported on the CUDA backend yet; run with cp_degree=1"
@@ -114,8 +122,86 @@ def joint_ring_attention(*args, **kwargs):
     raise NotImplementedError(f"joint_ring_attention: {_CP_DEFERRED}")
 
 
-def ulysses_attention(*args, **kwargs):
-    raise NotImplementedError(f"ulysses_attention: {_CP_DEFERRED}")
+#: How many head blocks ``ulysses_attention`` pipelines its exchange in: the all-to-alls of one
+#: block run on the communicator's stream while the previous block attends, so on cards without
+#: NVLink most of the exchange hides behind attention. Fewer blocks when the head count does not
+#: split evenly (``_head_blocks``).
+ULYSSES_HEAD_BLOCKS = 4
+
+
+class _AllToAll:
+    """One all-to-all over ``group`` (``parts`` ranks), started asynchronously: chunk ``j`` of
+    ``x`` along ``split_dim`` goes to the group's ``j``-th rank, and ``wait()`` concatenates the
+    chunks received along ``concat_dim`` in group-rank order.
+
+    That order is what makes the Ulysses swap exact with no rank-dependent indexing: rank ``r``
+    receives head block ``r`` of every rank's sequence block, and the blocks in rank order are
+    the whole sequence in its original order. The inverse swap restores head order the same way.
+    """
+
+    def __init__(self, x, *, split_dim: int, concat_dim: int, group, parts: int):
+        self._send = torch.stack(x.chunk(parts, dim=split_dim))  # row j goes to rank j
+        self._recv = torch.empty_like(self._send)
+        self._work = dist.all_to_all_single(self._recv, self._send, group=group, async_op=True)
+        self._concat_dim = concat_dim
+
+    def wait(self):
+        self._work.wait()
+        return torch.cat(self._recv.unbind(0), dim=self._concat_dim)
+
+
+def _check_ulysses_heads(heads: int, cp: int) -> None:
+    if heads % cp:
+        raise ValueError(
+            f"cp_mode='ulysses' needs this rank's head count ({heads}) divisible by "
+            f"cp_degree ({cp}): num_attention_heads must be divisible by tp_degree * cp_degree"
+        )
+
+
+def _head_blocks(heads: int, cp: int) -> int:
+    """The most head blocks, up to ``ULYSSES_HEAD_BLOCKS``, that each split across ``cp``
+    ranks evenly."""
+    return max(n for n in range(1, ULYSSES_HEAD_BLOCKS + 1) if heads % (n * cp) == 0)
+
+
+def ulysses_attention(q, k, v, *, scale: float, causal: bool = False):
+    """Ulysses context-parallel self-attention over a sequence sharded on the CP group.
+
+    ``q, k, v``: ``[B, H, S/cp, d]`` (``H`` this rank's heads) to ``[B, H, S/cp, d]``. One
+    all-to-all trades the sequence shard for a head shard, ``[B, H/cp, S, d]``, so ``attention``
+    sees the whole sequence; a second restores the caller's layout. Exact: one dense softmax
+    over the full sequence, the same math as gather-KV. Non-causal only: a caller that shards a
+    joint ``[text ‖ image]`` sequence (Flux) gets every token back but not in global order, so a
+    causal mask would land on the wrong positions.
+
+    The heads go through in blocks (``ULYSSES_HEAD_BLOCKS``): every block's q, k and v exchange
+    is started up front and runs in order on the communicator's stream, each block attends as
+    soon as its own exchange is done, and its output exchange starts right after. Attention is
+    per head, so the blocks give the same result as one exchange of all heads.
+    """
+    if causal:
+        raise NotImplementedError("ulysses_attention supports non-causal attention only")
+    cp = get_mesh_spec().cp
+    if cp == 1:
+        return attention(q, k, v, scale=scale)
+    _check_ulysses_heads(q.shape[1], cp)
+    group = get_cp_group()
+    blocks = _head_blocks(q.shape[1], cp)
+    exchanges = [
+        [_AllToAll(t, split_dim=1, concat_dim=2, group=group, parts=cp) for t in block]
+        for block in zip(q.chunk(blocks, dim=1), k.chunk(blocks, dim=1), v.chunk(blocks, dim=1))
+    ]
+    outputs = [
+        _AllToAll(
+            attention(*(x.wait() for x in exchange), scale=scale),
+            split_dim=2,
+            concat_dim=1,
+            group=group,
+            parts=cp,
+        )
+        for exchange in exchanges
+    ]
+    return torch.cat([out.wait() for out in outputs], dim=1)
 
 
 def joint_ulysses_attention(*args, **kwargs):

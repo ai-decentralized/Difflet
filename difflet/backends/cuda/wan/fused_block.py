@@ -11,12 +11,13 @@ different order, so results agree with the modeling within bf16 rounding, not bi
 ``fuse_blocks`` replaces each block's ``forward`` with ``fused_block_forward`` at load. The
 CUDA transformer does this for a bf16 model in eager mode only: the kernels round where bf16
 does, and under ``--torch-compile`` inductor fuses the same chains itself. The fused forward
-is written for one layout, which the CUDA backend runs today: tp=1 without sequence or context
-parallelism, the interleaved rotary, no const-max attention sigma, an affine cross-attention
-norm, and one timestep per sample. The shared modeling supports more than that, so
-``fuse_blocks`` checks each block at load (``_fits``) and leaves any other block on the
-modeling's forward, and ``fused_block_forward`` hands a per-token timestep, or one timestep
-for a whole batch, back to it.
+is written for one layout, which the CUDA backend runs today: tp=1 without sequence
+parallelism, context parallelism in the modes the backend implements (``ulysses``,
+``gather_kv``), the interleaved rotary, no const-max attention sigma, an affine
+cross-attention norm, and one timestep per sample. The shared modeling supports more than
+that, so ``fuse_blocks`` checks each block at load (``_fits``) and leaves any other block on
+the modeling's forward, and ``fused_block_forward`` hands a per-token timestep, or one
+timestep for a whole batch, back to it.
 """
 
 from __future__ import annotations
@@ -25,6 +26,15 @@ import types
 
 import torch
 import torch.nn.functional as F
+
+from difflet.backends.cuda.ops_impl.attention import ulysses_attention
+from difflet.backends.cuda.ops_impl.collectives import (
+    gather_from_tensor_model_parallel_region_with_dim,
+)
+
+#: The context-parallel modes ``_attend`` runs; the modeling also has ring, which the CUDA
+#: backend does not implement.
+_CP_MODES = ("ulysses", "gather_kv")
 
 try:
     import triton
@@ -221,10 +231,29 @@ def rms_norm_rotary(
     return out
 
 
+def _attend(attn, q, k, v) -> torch.Tensor:
+    """SDPA on ``[B, heads, S, head_dim]`` views. A context-parallel self-attention holds one
+    sequence shard of q, k and v and attends the whole sequence as the modeling does:
+    ``ulysses`` swaps the sequence shard for a head shard and back, ``gather_kv``
+    all-gathers K and V over the CP group. Cross-attention keys come from the replicated text,
+    so it is never context-parallel."""
+    scale = attn.head_dim**-0.5
+    if attn.context_parallel_enabled and not attn.is_cross_attention:
+        if attn.cp_mode == "ulysses":
+            return ulysses_attention(q, k, v, scale=scale)
+        k, v = (
+            gather_from_tensor_model_parallel_region_with_dim(
+                t, gather_dim=2, process_group=attn.cp_group
+            )
+            for t in (k, v)
+        )
+    return F.scaled_dot_product_attention(q, k, v, scale=scale)
+
+
 def _attention(attn, hidden_states, kv_source, rotary_emb) -> torch.Tensor:
-    """``WanAttention.forward`` at tp=1 without sequence or context parallelism: the q/k RMS
-    norm (with the rotary for self-attention) in one kernel each, and SDPA on the head views
-    so q, k and v are not copied into a head-major layout."""
+    """``WanAttention.forward`` at tp=1 without sequence parallelism: the q/k RMS norm (with
+    the rotary for self-attention) in one kernel each, and attention on the head views so q,
+    k and v are not copied into a head-major layout (``_attend``)."""
     q = attn.to_q(hidden_states)
     k = attn.to_k(kv_source)
     v = attn.to_v(kv_source)
@@ -239,7 +268,7 @@ def _attention(attn, hidden_states, kv_source, rotary_emb) -> torch.Tensor:
     q, k, v = (
         t.unflatten(-1, (attn.local_heads, attn.head_dim)).transpose(1, 2) for t in (q, k, v)
     )
-    out = F.scaled_dot_product_attention(q, k, v, scale=attn.head_dim**-0.5)
+    out = _attend(attn, q, k, v)
     out = out.transpose(1, 2).reshape(batch, out.shape[2], -1)
     return attn.to_out[1](attn.to_out[0](out))
 
@@ -273,7 +302,7 @@ def _fits(block) -> bool:
         if (
             attn.tp_degree != 1
             or attn.sp_enabled
-            or attn.context_parallel_enabled
+            or (attn.context_parallel_enabled and attn.cp_mode not in _CP_MODES)
             or attn.rope_layout != "interleaved"
             or hasattr(attn, "constmax_sigma")
         ):

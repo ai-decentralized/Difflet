@@ -63,6 +63,10 @@ class ModelSpec:
     #: load).
     guidance_scale_2_checkpoint_ids: tuple[str, ...] = ()
     accepts_cfg_parallel: bool = False
+    #: The context-parallel attention modes (``--cp-mode``) the model runs with ``--cp-degree >
+    #: 1`` on the GPU flow; empty refuses context parallelism. A subset of the registry's
+    #: ``cp_modes``, which describe the Trainium backends.
+    cp_modes: tuple[str, ...] = ()
     accepts_negative_prompt: bool = False
     #: The keyframes a request may condition on (``"first"``, ``"last"``): ``difflet run
     #: --first-frame/--last-frame`` and a served video request's ``first_frame``/``last_frame``

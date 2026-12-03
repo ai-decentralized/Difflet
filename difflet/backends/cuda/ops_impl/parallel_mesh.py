@@ -110,12 +110,23 @@ def init_parallel_mesh(config) -> None:
             if spec.axis_size(axis) == 1:
                 continue
             for ranks in spec.axis_groups(axis):
-                group = torch.distributed.new_group(ranks)
+                group = _new_group(axis, ranks)
                 if rank in ranks:
                     groups[axis] = group
     # Publish spec and groups together: a failed new_group leaves no half-built mesh.
     _AXIS_GROUPS.update(groups)
     _MESH_SPEC = spec
+
+
+def _new_group(axis: str, ranks: list[int]):
+    """One axis group. On NCCL the cp group runs on a high-priority stream: its exchanges overlap
+    the attention they feed (``ulysses_attention``), and on a high-priority stream their kernels
+    are scheduled ahead of the attention blocks running beside them instead of waiting for
+    them to retire."""
+    if axis == "cp" and torch.distributed.get_backend() == "nccl":
+        options = torch.distributed.ProcessGroupNCCL.Options(is_high_priority_stream=True)
+        return torch.distributed.new_group(ranks, pg_options=options)
+    return torch.distributed.new_group(ranks)
 
 
 def _require_spec() -> MeshSpec:

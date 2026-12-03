@@ -20,6 +20,12 @@ on one GPU, driven by the backend-neutral ``WanOrchestrator``.
 it. Loop latents stay on the host in fp32 —
 UniPC's corrector collapses in bf16 — and the DiT/VAE callables move tensors to the device per
 call and return host tensors.
+
+**Context parallel.** With ``cp_degree > 1`` (``difflet run`` re-execs itself under
+``torchrun``) every process runs the whole pipeline on the same inputs, and each expert's
+forward splits the patch sequence over the CP group (``cp_mode`` ``ulysses`` or
+``gather_kv``, ``SPEC.cp_modes``) and all-gathers its output, so every rank's loop sees the
+full prediction.
 """
 
 from __future__ import annotations
@@ -165,6 +171,7 @@ class CudaWanApplication(GpuApplication):
             config=self.config,
             device=self.device,
             torch_compile=self.torch_compile,
+            cp_degree=self._cp_degree(),
         )
         if not self.enable_transformer_2:
             return
@@ -177,6 +184,7 @@ class CudaWanApplication(GpuApplication):
                 config=self._expert_config(self.transformer_2_path),
                 device=self.device,
                 torch_compile=self.torch_compile,
+                cp_degree=self._cp_degree(),
             )
         elif _read_boundary_ratio(self.model_path) is not None:
             # boundary_ratio marks a two-expert (Wan 2.2) snapshot; without transformer_2
@@ -187,6 +195,9 @@ class CudaWanApplication(GpuApplication):
                 "partial download. Re-download the snapshot, or pass "
                 "enable_transformer_2=False to run the high-noise expert alone."
             )
+
+    def _cp_degree(self) -> int:
+        return int(self.parallel.cp_degree)
 
     def _expert_config(self, transformer_path: str) -> WanDiTConfig:
         parallel = self.parallel
@@ -203,7 +214,10 @@ class CudaWanApplication(GpuApplication):
             batch_size=2 if cfg_parallel else self.batch_size,
             tp_degree=int(getattr(parallel, "tp_degree", 1) or 1),
             torch_dtype=self.dtype,
-            context_parallel_enabled=int(getattr(parallel, "cp_degree", 1) or 1) > 1,
+            # Context parallel: each process holds one sequence shard of every forward and
+            # the modeling scatters and gathers it; the orchestrator's calls are unchanged.
+            context_parallel_enabled=self._cp_degree() > 1,
+            cp_mode=parallel.cp_mode,
             cfg_parallel_enabled=cfg_parallel,
             sp_enabled=bool(getattr(parallel, "sp_enabled", False)),
         )
