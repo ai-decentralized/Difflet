@@ -5,8 +5,8 @@ On a GPU platform the whole model (encoders, DiT, decoder) lives in one process,
 ``ModelSpec`` supplies the defaults, the refusals and the output kind; nothing here is
 per-model code. Selected by ``difflet.cli.main._get_orchestrator`` on a GPU platform.
 
-When the parallel config needs more than one process (a CFG model's ``--cfg-parallel``),
-``generate()`` re-execs itself under ``torchrun`` (``runner.run_torchrun``) and each rank runs
+When the parallel config needs more than one process (a CFG model's ``--cfg-parallel``, or
+``--tp-degree`` for a model that runs tensor parallelism), ``generate()`` re-execs itself under ``torchrun`` (``runner.run_torchrun``) and each rank runs
 ``generate`` in-process; only rank 0 writes. As a data-parallel worker (``--requests-dir``,
 spawned by ``difflet/cli/dp/router.py``) ``generate()`` loads once and generates every request
 it claims.
@@ -46,6 +46,7 @@ def gpu_pipeline_kwargs(
     load: bool,
     num_frames: int | None = None,
     cfg_parallel: bool = False,
+    sp_enabled: bool = False,
     torch_compile: bool = False,
 ) -> dict:
     """The ``DiffletPipeline.from_pretrained`` kwargs for ``spec`` on the GPU flow, shared by
@@ -57,7 +58,9 @@ def gpu_pipeline_kwargs(
     kwargs = dict(
         backend=gpu_platform().name,
         parallel=DiffletParallelConfig(
-            tp_degree=tp_degree or 1, cfg_parallel_enabled=bool(cfg_parallel)
+            tp_degree=tp_degree or 1,
+            cfg_parallel_enabled=bool(cfg_parallel),
+            sp_enabled=bool(sp_enabled),
         ),
         dtype="bf16",
         height=height or spec.default_height,
@@ -185,6 +188,7 @@ class GpuOrchestrator(ModelOrchestrator):
             force_compile=bool(getattr(args, "force", False)),
             load=load,
             cfg_parallel=bool(getattr(args, "cfg_parallel", False)),
+            sp_enabled=bool(getattr(args, "sp_enabled", False)),
         )
         application_kwargs = self.application_kwargs()
         if application_kwargs:

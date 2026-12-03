@@ -19,6 +19,8 @@ SPEC = ModelSpec(
     default_steps=28,  # FluxPipeline's default
     guidance="distilled",
     default_guidance_scale=3.5,  # FluxPipeline's default
+    accepts_tensor_parallel=True,
+    accepts_sequence_parallel=True,
     refused_cli_flags=(
         ("shapes", "--shapes (bucketed request shapes)"),
         ("teacache_cadence", f"--teacache-cadence {_TEACACHE}"),
@@ -34,7 +36,9 @@ SPEC = ModelSpec(
     refused_serving_options=(("teacache_speedup", f"--teacache-speedup {_TEACACHE}"),),
     refused_application_kwargs=("taef1", "taef1_path", "shapes", "sp_enabled"),
     refused_application_kwarg_prefixes=("teacache_",),
-    refused_application_kwargs_reason="one request shape at tp=1; no TeaCache, TAEF1 or SP",
+    refused_application_kwargs_reason=(
+        "one request shape; no TeaCache or TAEF1; SP is set in the parallel config (--sp)"
+    ),
     prompt_budgets=(
         PromptBudget(
             tokenizer_subdir="tokenizer_2",

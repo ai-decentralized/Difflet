@@ -3,8 +3,10 @@
 The module is the backend-neutral ``NeuronFluxTransformer2DModel``, whose
 ``difflet.ops`` calls bind to the selected backend at import time. It is built on the
 meta device, materialized in the requested dtype, and filled from the diffusers
-``transformer/`` safetensors through ``convert_flux_hf_state_dict`` (at tp=1 the full
-tensors load as they are).
+``transformer/`` safetensors through ``convert_flux_hf_state_dict``; each rank keeps its
+tensor-parallel shards (at tp=1 the full tensors load as they are). Under ``torchrun`` with
+``--tp-degree N`` the modeling's Megatron layers run their collectives over the TP group, and
+``--sp`` shards the image stream of the double-stream blocks across it.
 
 ``FluxDiTAdapter`` gives the application the call signature ``FluxPipeline`` uses for
 its transformer (ids instead of a rope tensor, optional guidance, ``return_dict``),
@@ -19,6 +21,8 @@ import torch
 from diffusers.models.modeling_outputs import Transformer2DModelOutput
 
 from difflet.backends._torch_megatron.checkpoint import build_weight_map
+from difflet.backends._torch_megatron.weights import load_sharded_state_dict
+from difflet.backends.cuda.ops_impl import parallel_mesh
 from difflet.backends.gpu.application import GpuComponent
 from difflet.layers.embeddings import FluxPosEmbed
 from difflet.models.flux.dit_config import FluxDiTConfig
@@ -50,6 +54,9 @@ class CudaFluxTransformerApplication(GpuComponent):
         self.dit_config = config
         # The single block's proj_out as one gemm (``proj_out.py``): off by default.
         self.fuse_proj_out = bool(fuse_proj_out)
+        if self.fuse_proj_out and int(config.tp_degree) > 1:
+            # The fused gemm would drop the all-reduce of the split projections' partials.
+            raise ValueError("fuse_proj_out runs at --tp-degree 1 only")
 
     def build_module(self) -> torch.nn.Module:
         from accelerate import init_empty_weights
@@ -80,7 +87,11 @@ class CudaFluxTransformerApplication(GpuComponent):
             clone=False,
         )
         del state  # frees the fused ``proj_out`` tensors the split copies replaced
-        module.load_state_dict(converted, strict=True)
+        # Each parameter keeps this rank's slice along the dim its layer declares; the
+        # replicated ones (norms, biases of row-parallel layers) load whole.
+        load_sharded_state_dict(
+            module, converted, tp_size=self._mesh().tp, tp_rank=parallel_mesh.get_tp_rank()
+        )
 
     def apply_load_time_swaps(self, module: torch.nn.Module) -> None:
         if not self.fuse_proj_out:
