@@ -9,6 +9,8 @@ staged-CLI, `--dp 2`, `--cfg-parallel` and HTTP cells, its fused-against-unfused
 Wan 2.2's checks with the fused eager blocks are from H200s. The video models' `--dp 2` and
 `serve --dp-degree 2` tables are from two H200 141 GB, and from two B200 180 GB for MiniMax-H3.
 Wan's context parallelism is from two RTX PRO 6000 Server Edition cards on PCIe.
+FLUX.1-dev's tensor-parallel numbers are from four RTX PRO 6000 Server Edition cards on
+one host (PCIe through the host bridge, NCCL peer-to-peer, no NVLink), torch 2.11.0+cu128.
 
 Statuses: **PASS** (ran end to end) / **LIMIT** (works with a documented constraint) / **N/A**
 (refused by design) / **NOT MEASURED** (not refused, not run).
@@ -30,7 +32,7 @@ Statuses: **PASS** (ran end to end) / **LIMIT** (works with a documented constra
 | `--dp` × `--cfg-parallel` | N/A | N/A | NOT MEASURED (needs 4 GPUs) | NOT MEASURED |
 | `--cp-degree 2`, ulysses / gather_kv | N/A: refused | N/A: refused | PASS, bit-identical, 1.83× at 81 frames | PASS, bit-identical, 1.83× at 81 frames |
 | `--cp-mode ring`, CP × `--cfg-parallel` | N/A: refused | N/A: refused | N/A: refused | N/A: refused |
-| TP, `--sp` | N/A: refused | N/A: refused | N/A: refused | N/A: refused |
+| TP, `--sp` | N/A: refused | PASS on 2 GPUs (and 4) | N/A: refused | N/A: refused |
 
 Wan 2.1 (`Wan-AI/Wan2.1-T2V-14B-Diffusers`) runs Wan 2.2's application with its one transformer
 and Wan 2.2's spec defaults (40 steps, guidance 4.0); every Wan 2.1 number here uses its model
@@ -89,6 +91,53 @@ takes 19.3 s per warm request against 26.5 s in diffusers, peak 68.5 GiB against
 The Qwen-Image prompt trim took its DiT forward from 516 ms to 323 ms; the fused across-heads
 q/k RMSNorm took Wan's from 614 ms to 536 ms. Two GPUs: Wan `--cfg-parallel` 26.1 s against
 50.9 s on one GPU (1.95×); Qwen `--dp 2` ran four requests in 58 s against 190 s serially.
+
+## Tensor parallelism: FLUX.1-dev
+
+`difflet run --tp-degree 2` (and `--sp`) on two RTX PRO 6000s against one card of the same kind,
+1024², 28 steps, guidance 3.5, one prompt, eager unless noted. Output is compared with stock
+diffusers from the same on-device noise, as the single-GPU gate does: per seed, diffusers against
+itself with its bf16 gemm reductions flipped is the noise floor; gate A takes the mean PSNR over
+seeds (at least the floor's mean − 1.21 dB, cosine deviation at most 1.3225× the floor's), gate
+B every seed against the floor's worst seed.
+
+| PSNR against diffusers, seeds 0–7 | min | mean | max | gates A / B |
+|---|---|---|---|---|
+| diffusers vs itself (the floor) | 36.72 | 39.75 | 43.37 | — |
+| One GPU | 32.40 | 40.00 | 44.89 | pass / miss on seed 0 |
+| `--tp-degree 2` | 38.38 | 41.30 | 43.22 | pass / pass |
+| `--tp-degree 2 --sp` | 36.51 | 40.86 | 43.95 | pass / pass |
+
+Flux's sampling magnifies rounding-level differences on some seeds: on seed 0, one GPU (and every
+compiled configuration) lands 32 dB from diffusers while two GPUs land at 42.7 dB, so TP's
+difference from one card there is the one-card image's, not an error TP adds. Compiled, over
+seeds 0–2 against a floor of 37.67–41.11 dB, one GPU reads 32.06–38.08 dB (mean 35.94), TP2
+32.25–37.59 (35.40) and TP2 with SP 31.90–39.14 (35.93): TP tracks the compiled single-card path.
+
+At the DiT level (one forward on the parity inputs, seeds 0–2, rel_l1 against the fp32 reference as
+a multiple of diffusers' bf16 error, gate 1.15×): one GPU 0.96–0.99×, TP2 1.02–1.05×, TP2 with SP
+1.01–1.06×, TP4 1.01–1.05×. Block by block, TP2 differs from one GPU from the first block on
+(2.5e-3 to 3.5e-3 rel_l1) and stays under 1.0e-2 through all 57 blocks (median 6.1e-3 on seed 0),
+against 3.2e-3 for one card with its bf16 reduction flag flipped: each row-parallel sum becomes two
+bf16 partials and a bf16 add, the same kind of change, and it does not compound.
+
+| Warm request (DiT forward) | Eager | Compiled | Peak memory per card |
+|---|---|---|---|
+| diffusers | 8.30 s | — | 33.8 GiB |
+| One GPU | 8.61 s (302 ms) | 6.93 s (240 ms) | 33.8 GiB |
+| `--tp-degree 2` | 6.70 s (235 ms), 1.29× | 5.50 s (191 ms), 1.26× | 22.8 GiB |
+| `--tp-degree 2 --sp` | 6.87 s (241 ms), 1.25× | 5.85 s (204 ms), 1.18× | 22.8 GiB |
+| `--tp-degree 4` | 5.96 s (213 ms), 1.44× | — | 17.3 GiB |
+
+The text encoders and the VAE stay whole on every card; the DiT's share drops from 24.1 GiB to 12.9
+GiB at TP2. One TP2 forward moves 2.0 GiB in 117 all-reduces; a 28 MB all-reduce took 0.83 ms
+between these cards, so of the ~84 ms a TP2 forward spends above half of one card's, about 64 ms is
+those all-reduces, which are not overlapped with compute. With SP the same bytes move as
+reduce-scatters and all-gathers, which at 1024² costs a little time and saves almost no memory. On
+cards connected by NVLink the all-reduces would take under 10 ms and TP2 would come close to
+halving the DiT forward; on hosts where NCCL goes through host memory (about 12 GB/s on the earlier
+two-card PRO 6000 hosts) they would take ~180 ms, and TP2 would likely be slower than one card.
+Both are estimates from the measured bytes, not runs.
 
 ## Original HunyuanVideo
 
