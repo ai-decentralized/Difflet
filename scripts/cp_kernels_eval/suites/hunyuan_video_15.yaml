@@ -1,0 +1,18 @@
+# CP-kernel eval 2026-12-05 (HunyuanVideo 1.5 480x848x121, 50 steps, CFG 6.0, no MXFP8; A/B at TP2xCFG2). Setup = the reference doc's (seed 42, same shape, steps, prompt, guidance);
+# the variants differ only in the optimization flags. Run one cell: seqx.sh <devices> <model> <variant> (README.md).
+# A is only the baseline when run from a tree whose attention_cte uses the Vector Engine exp (main has no switch).
+# TeaCache: B, C1, C2 use --teacache-cadence 2 (the earlier doc's E2); B_E1, C1_E1, C2_E1 use --teacache-online-delta 0.6 (E1).
+description: HunyuanVideo 1.5 480x848x121, 50 steps, CFG 6.0, no MXFP8; A/B at TP2xCFG2
+metrics: [e2e_warm, dit_step, memory, quality]
+recipes: [hunyuan_video_15]
+variants:
+  A:  {args: {vae-cores: 1, tp-degree: 2, cfg-parallel: true, attention: cte}}
+  B:  {args: {vae-cores: 1, tp-degree: 2, cfg-parallel: true, attention: const-max, teacache-cadence: 2}}
+  B_E1:  {args: {vae-cores: 1, tp-degree: 2, cfg-parallel: true, attention: const-max, teacache-online-delta: 0.6}}
+  C1: {args: {vae-cores: 1, attention: const-max, teacache-cadence: 2, tp-degree: 2, cp-degree: 2, cp-mode: gather_kv}}
+  C1_E1: {args: {vae-cores: 1, attention: const-max, teacache-online-delta: 0.6, tp-degree: 2, cp-degree: 2, cp-mode: gather_kv}}
+  C2: {args: {vae-cores: 1, attention: const-max, teacache-cadence: 2, tp-degree: 2, cp-degree: 2, cp-mode: ring}}
+  C2_E1: {args: {vae-cores: 1, attention: const-max, teacache-online-delta: 0.6, tp-degree: 2, cp-degree: 2, cp-mode: ring}}
+order: sequential
+repeats: 2
+quality_ref: none   # dump only; scored offline against the CPU fp32 reference and against A/B

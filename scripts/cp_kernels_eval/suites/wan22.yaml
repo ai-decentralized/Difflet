@@ -1,0 +1,27 @@
+# CP-kernel eval 2026-12-05 (Wan 2.2 480x832x81, 40 steps, CFG 4.0/3.0, dual expert). Setup = the reference doc's (seed 42, same shape, steps, prompt, guidance);
+# the variants differ only in the optimization flags. Run one cell: seqx.sh <devices> <model> <variant> (README.md).
+# A is only the baseline when run from a tree whose attention_cte uses the Vector Engine exp (main has no switch).
+# TeaCache: B, C1, C2 use --teacache-cadence 2 (the earlier doc's E2); B_E1, C1_E1, C2_E1 use --teacache-online-delta 0.6 (E1).
+description: Wan 2.2 480x832x81, 40 steps, CFG 4.0/3.0, dual expert
+metrics: [e2e_warm, dit_step, memory, quality]
+recipes: [wan22_official]
+variants:
+  A:  {args: {attention: cte}}
+  B:  {args: {quant: mxfp8, attention: const-max, teacache-cadence: 2}}
+  B_E1:  {args: {quant: mxfp8, attention: const-max, teacache-online-delta: 0.6}}
+  C1: {args: {quant: mxfp8, attention: const-max, teacache-cadence: 2, tp-degree: 2, cp-degree: 2, cp-mode: gather_kv}}
+  C1_E1: {args: {quant: mxfp8, attention: const-max, teacache-online-delta: 0.6, tp-degree: 2, cp-degree: 2, cp-mode: gather_kv}}
+  C2: {args: {quant: mxfp8, attention: const-max, teacache-cadence: 2, tp-degree: 2, cp-degree: 2, cp-mode: ring}}
+  C2_E1: {args: {quant: mxfp8, attention: const-max, teacache-online-delta: 0.6, tp-degree: 2, cp-degree: 2, cp-mode: ring}}
+  # Extra cells (cellx.sh) for a model whose TP2 x CP2 cell does not fit one device: C at TP4 x CP4
+  # (16 cores, 4 devices) and its baselines A and B at TP8 (8 cores, 2 devices). Same flags otherwise.
+  A8: {args: {attention: cte, tp-degree: 8}}
+  B8: {args: {quant: mxfp8, attention: const-max, teacache-cadence: 2, tp-degree: 8}}
+  B8_E1: {args: {quant: mxfp8, attention: const-max, teacache-online-delta: 0.6, tp-degree: 8}}
+  C1x4: {args: {quant: mxfp8, attention: const-max, teacache-cadence: 2, tp-degree: 4, cp-degree: 4, cp-mode: gather_kv}}
+  C1x4_E1: {args: {quant: mxfp8, attention: const-max, teacache-online-delta: 0.6, tp-degree: 4, cp-degree: 4, cp-mode: gather_kv}}
+  C2x4: {args: {quant: mxfp8, attention: const-max, teacache-cadence: 2, tp-degree: 4, cp-degree: 4, cp-mode: ring}}
+  C2x4_E1: {args: {quant: mxfp8, attention: const-max, teacache-online-delta: 0.6, tp-degree: 4, cp-degree: 4, cp-mode: ring}}
+order: sequential
+repeats: 2
+quality_ref: none   # dump only; scored offline against the CPU fp32 reference and against A/B

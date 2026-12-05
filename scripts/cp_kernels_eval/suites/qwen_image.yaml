@@ -1,0 +1,18 @@
+# CP-kernel eval 2026-12-05 (Qwen-Image 1024x1024, 50 steps, no true CFG). Setup = the reference doc's (seed 42, same shape, steps, prompt, guidance);
+# the variants differ only in the optimization flags. Run one cell: seqx.sh <devices> <model> <variant> (README.md).
+# A is only the baseline when run from a tree whose attention_cte uses the Vector Engine exp (main has no switch).
+# TeaCache: B, C1, C2 use --teacache-cadence 2 (the earlier doc's E2); B_E1, C1_E1, C2_E1 use --teacache-online-delta 0.6 (E1).
+description: Qwen-Image 1024x1024, 50 steps, no true CFG
+metrics: [e2e_warm, dit_step, memory, quality]
+recipes: [qwen_image]
+variants:
+  A:  {args: {true-cfg-scale: false, negative-prompt: false, attention: cte}}
+  B:  {args: {true-cfg-scale: false, negative-prompt: false, quant: mxfp8, attention: const-max, teacache-cadence: 2}}
+  B_E1:  {args: {true-cfg-scale: false, negative-prompt: false, quant: mxfp8, attention: const-max, teacache-online-delta: 0.6}}
+  C1: {args: {true-cfg-scale: false, negative-prompt: false, quant: mxfp8, attention: const-max, teacache-cadence: 2, tp-degree: 2, cp-degree: 2, cp-mode: gather_kv}}
+  C1_E1: {args: {true-cfg-scale: false, negative-prompt: false, quant: mxfp8, attention: const-max, teacache-online-delta: 0.6, tp-degree: 2, cp-degree: 2, cp-mode: gather_kv}}
+  C2: {args: {true-cfg-scale: false, negative-prompt: false, quant: mxfp8, attention: const-max, teacache-cadence: 2, tp-degree: 2, cp-degree: 2, cp-mode: ring}}
+  C2_E1: {args: {true-cfg-scale: false, negative-prompt: false, quant: mxfp8, attention: const-max, teacache-online-delta: 0.6, tp-degree: 2, cp-degree: 2, cp-mode: ring}}
+order: sequential
+repeats: 2
+quality_ref: none   # dump only; scored offline against the CPU fp32 reference and against A/B
