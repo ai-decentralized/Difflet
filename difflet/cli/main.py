@@ -8,7 +8,7 @@ import sys
 from difflet import envs
 from difflet.cli.quant import add_quant_flags as _add_quant_flags
 from difflet.cli.quant import validate_quant
-from difflet.pipeline.parallel_config import CP_MODES
+from difflet.pipeline.parallel_config import CP_KERNELS, CP_MODES, cp_kernel_switches
 from difflet.quant.spec import ATTN_QUANT_ENV
 
 VALID_MODELS = {
@@ -84,7 +84,8 @@ def _add_parallel_flags(p: argparse.ArgumentParser) -> None:
         "'ring' rotates the K,V shards; 'ulysses' all-to-alls the "
         "sequence shard into a head shard. Both need --cp-degree > 1; "
         "'ulysses' additionally needs the model's head count divisible "
-        "by tp_degree * cp_degree.",
+        "by tp_degree * cp_degree. On --backend neuron, --cp-kernel picks what gather_kv and "
+        "ring run.",
     )
     p.add_argument(
         "--tp-reduce-dtype",
@@ -374,8 +375,23 @@ def _add_serve_profile_flags(p: argparse.ArgumentParser) -> None:
         help="DiT attention kernel of this serving profile on the native neuron backend "
         "(default: cte). 'const-max': nkilib attention_const_max with each layer's committed "
         "score bound for the layers its table allows (the rest stay on cte); FLUX.1-dev, "
-        "Qwen-Image, Wan 2.1, HunyuanVideo, LTX-2 and MiniMax-H3. Set for every rank before it loads; "
+        "Qwen-Image, Wan 2.1, HunyuanVideo, LTX-2 and MiniMax-H3. With --cp-mode gather_kv at "
+        "--cp-degree > 1 those layers run the gather-KV const-max kernel (--cp-kernel) on the "
+        "models that have it. Set for every rank before it loads; "
         f"do not export {CONSTMAX_ENV} yourself.",
+    )
+    p.add_argument(
+        "--cp-kernel",
+        dest="cp_kernel",
+        choices=list(CP_KERNELS),
+        default=None,
+        help="What runs the context-parallel attention of this serving profile on the native "
+        "neuron backend (default: the kernel of the profile's --cp-mode where a call is "
+        "eligible). --cp-mode gather_kv: 'graph' or 'const-max' (the gather-KV const-max kernel; "
+        "needs --attention const-max). --cp-mode ring: 'loop', 'running-max' (Wan, FLUX.1-dev), "
+        "'const-max', 'const-max-nosplit' (HunyuanVideo, HunyuanVideo-1.5); at most 16,384 rows "
+        "per rank. Part of the profile identity. Set for every rank before it loads; do "
+        "not export the DIFFLET_NEURON_* kernel switches yourself.",
     )
     p.add_argument(
         "--quant",
@@ -591,12 +607,37 @@ def _add_backend_flags(p: argparse.ArgumentParser) -> None:
         "the layers its table allows (the rest stay on cte); 0.50-0.95x the DiT step on the "
         "seven DiTs; against CPU fp32 within bf16's distance except HunyuanVideo-1.5 "
         "(-1.5 dB), one prompt and seed per model. "
+        "With --cp-mode gather_kv at --cp-degree > 1 those layers run the gather-KV const-max "
+        "kernel (--cp-kernel) on the models that have it. "
         "'mx_attention': Difflet's MXFP8 attention kernel for self/joint attention (QK^T and PV "
         "on nc_matmul_mx, K smoothed; the softmax and cross-attention stay bf16); trn3, compile "
         "mode, models with MXFP8 target layers; slower than cte and costs quality on some "
         "models; independent of --quant. Pass it to compile and generate alike. Exported to "
         f"every stage: const-max as {CONSTMAX_ENV}=1, mx_attention as {ATTN_QUANT_ENV}=mxfp8 "
         "(each clears the other's).",
+    )
+    p.add_argument(
+        "--cp-kernel",
+        dest="cp_kernel",
+        choices=list(CP_KERNELS),
+        default=None,
+        help="What runs the context-parallel attention on --backend neuron at --cp-degree > 1 "
+        "(default: the kernel of the chosen --cp-mode where a call is eligible). With --cp-mode "
+        "gather_kv: 'graph', K and V all-gathered in the graph, then --attention's kernel; "
+        "'const-max', the gather-KV const-max kernel (the all-gather inside the kernel) for the "
+        "layers the table allows: the default under --attention const-max, which it needs; Wan, "
+        "HunyuanVideo, HunyuanVideo-1.5, Qwen-Image. With --cp-mode ring: 'loop', the permute "
+        "loop (one attention kernel call and one K/V hand-off per step); 'running-max', the "
+        "running-max ring kernel (Wan, FLUX.1-dev); 'const-max', the const-max ring kernel for "
+        "the layers the table allows (the default; the joint const-max ring kernel on "
+        "Qwen-Image, HunyuanVideo and HunyuanVideo-1.5); 'const-max-nosplit', that joint kernel "
+        "with every rank computing all text queries. A ring kernel takes at most 16,384 rows "
+        "per rank; a call over that runs the permute loop. A value that does not apply to the "
+        "model or the --cp-mode is refused. Pass it to compile and generate alike. Exported to "
+        "every stage as DIFFLET_NEURON_GATHER_KV_KERNEL, DIFFLET_NEURON_RING_KERNEL, "
+        "DIFFLET_NEURON_RING_CONSTMAX, DIFFLET_NEURON_JOINT_RING_KERNEL and "
+        "DIFFLET_NEURON_JOINT_RING_TEXT_SPLIT (each 0 or 1); without the flag the environment "
+        "is kept.",
     )
 
 
@@ -605,6 +646,7 @@ def _apply_backend_flags(args: argparse.Namespace) -> None:
     command spawns (--attention const-max as DIFFLET_EXP_ATTN_CONSTMAX=1, mx_attention as
     DIFFLET_ATTN_QUANT=mxfp8, each unsetting the other; cte by unsetting both). The neuron
     attention reads both once, at its import, so this runs before anything imports a backend.
+    --cp-kernel is ``_apply_cp_kernel``'s: it needs the CP degree --mode resolves after this.
 
     Stages inherit the environment; nothing goes through the orchestrators'
     ``_shared_cli_args``, whose flags the stage-parser drift test pins
@@ -670,6 +712,34 @@ def _apply_backend_flags(args: argparse.Namespace) -> None:
     elif attention == "cte":
         os.environ.pop(CONSTMAX_ENV, None)
         os.environ.pop(ATTN_QUANT_ENV, None)
+
+
+def _apply_cp_kernel(args: argparse.Namespace) -> None:
+    """Check --cp-kernel against the backend, the model, --cp-mode, the resolved CP degree and
+    --attention, then export its five switches for every process this command spawns (stages
+    and DP workers inherit them, as --attention's). Exits with code 2 before anything is
+    exported. Without the flag nothing is checked or written: a DP worker's command line
+    carries no --cp-kernel and must keep what its router exported."""
+    kernel = getattr(args, "cp_kernel", None)
+    if kernel is None:
+        return
+    if (getattr(args, "backend", None) or os.environ.get("DIFFLET_BACKEND")) != "neuron":
+        print("Error: --cp-kernel runs on the neuron backend only (pass --backend neuron).",
+              file=sys.stderr)
+        raise SystemExit(2)
+    try:
+        switches = cp_kernel_switches(
+            kernel,
+            model_type=_MODEL_TYPE.get(args.model_id),
+            cp_mode=args.cp_mode or "gather_kv",
+            cp_degree=args.cp_degree or 1,
+            # From the environment, as the ranks will read it: an ambient value counts.
+            const_max=os.environ.get(CONSTMAX_ENV) == "1",
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        raise SystemExit(2)
+    os.environ.update(switches)
 
 
 _TPU_CLI_UNSUPPORTED = (
@@ -1534,8 +1604,9 @@ def check_command_args(args: argparse.Namespace) -> None:
             )
             _validate_cfg_parallel(args)  # re-run with resolved flags
             _validate_sp(args)
-        # After mode resolution: --mode rewrites dp/cfg/cp, so the core budget
-        # has to be checked against the values that will actually be compiled.
+        # After mode resolution: --mode rewrites dp/cfg/cp, so --cp-kernel and the core
+        # budget have to be checked against the values that will actually be compiled.
+        _apply_cp_kernel(args)
         _validate_capacity(args)
 
     if args.command == "compile":

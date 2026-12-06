@@ -121,6 +121,7 @@ def resolve_serving_model(options: ServeOptions) -> ResolvedServingModel:
         teacache_calibration=options.teacache_calibration,
         torch_compile=bool(getattr(options, "torch_compile", False)),
         attention=getattr(options, "attention", None),
+        cp_kernel=getattr(options, "cp_kernel", None),
         quant=getattr(options, "quant", None),
     )
     if on_gpu and entry.name == "hunyuan_video":
