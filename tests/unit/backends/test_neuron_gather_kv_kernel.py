@@ -184,3 +184,17 @@ def test_cpu_backend_declines_joint():
     q, k, v, kt, vt = _joint_inputs()
     assert cpu_attention.joint_gather_kv_attention(q, k, v, kt, vt, scale=0.25,
                                                    constmax_sigma=torch.ones(128, 1)) is None
+
+
+def test_the_cli_switch_names_are_the_attention_modules():
+    """--cp-kernel repeats the five names as strings (the CLI imports no backend module); the
+    serving rank check reads each switch's module attribute by the name's suffix."""
+    from difflet.pipeline.parallel_config import CP_KERNEL_ENVS
+
+    assert CP_KERNEL_ENVS == (
+        neuron_attention.GATHER_KV_KERNEL_ENV, neuron_attention.RING_KERNEL_ENV,
+        neuron_attention.RING_CONSTMAX_ENV, neuron_attention.JOINT_RING_KERNEL_ENV,
+        neuron_attention.JOINT_RING_TEXT_SPLIT_ENV)
+    for name in CP_KERNEL_ENVS:
+        assert isinstance(getattr(neuron_attention, "_" + name.removeprefix("DIFFLET_NEURON_")),
+                          bool)

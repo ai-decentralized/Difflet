@@ -84,6 +84,9 @@ CASES = [
     (HV, [], ["--vae-dtype", "fp32"], ["vae"]),
     (HV, [], ["--vae-exec-mode", "eager"], ["vae"]),
     (HV, ["--device-vae"], ["--device-vae", "--vae-dtype", "fp32"], []),
+    # --cp-kernel: not keyed (NEFFs are keyed by graph content), as --attention const-max.
+    (WAN, CP2, [*CP2, "--cp-kernel", "graph"], []),
+    (HV, [*CP2, "--cp-mode", "ring"], [*CP2, "--cp-mode", "ring", "--cp-kernel", "loop"], []),
 ]
 
 
