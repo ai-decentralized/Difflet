@@ -13,6 +13,15 @@ variants:
   C1_E1: {args: {true-cfg-scale: false, negative-prompt: false, quant: mxfp8, attention: const-max, teacache-online-delta: 0.6, tp-degree: 2, cp-degree: 2, cp-mode: gather_kv}}
   C2: {args: {true-cfg-scale: false, negative-prompt: false, quant: mxfp8, attention: const-max, teacache-cadence: 2, tp-degree: 2, cp-degree: 2, cp-mode: ring}}
   C2_E1: {args: {true-cfg-scale: false, negative-prompt: false, quant: mxfp8, attention: const-max, teacache-online-delta: 0.6, tp-degree: 2, cp-degree: 2, cp-mode: ring}}
+  # Extra cells: C at TP4 x CP4 (16 cores, 4 devices) and its baselines A and B at TP8
+  # (8 cores, 2 devices). Same flags otherwise.
+  A8: {args: {true-cfg-scale: false, negative-prompt: false, attention: cte, tp-degree: 8}}
+  B8: {args: {true-cfg-scale: false, negative-prompt: false, quant: mxfp8, attention: const-max, teacache-cadence: 2, tp-degree: 8}}
+  B8_E1: {args: {true-cfg-scale: false, negative-prompt: false, quant: mxfp8, attention: const-max, teacache-online-delta: 0.6, tp-degree: 8}}
+  C1x4: {args: {true-cfg-scale: false, negative-prompt: false, quant: mxfp8, attention: const-max, teacache-cadence: 2, tp-degree: 4, cp-degree: 4, cp-mode: gather_kv}}
+  C1x4_E1: {args: {true-cfg-scale: false, negative-prompt: false, quant: mxfp8, attention: const-max, teacache-online-delta: 0.6, tp-degree: 4, cp-degree: 4, cp-mode: gather_kv}}
+  C2x4: {args: {true-cfg-scale: false, negative-prompt: false, quant: mxfp8, attention: const-max, teacache-cadence: 2, tp-degree: 4, cp-degree: 4, cp-mode: ring}}
+  C2x4_E1: {args: {true-cfg-scale: false, negative-prompt: false, quant: mxfp8, attention: const-max, teacache-online-delta: 0.6, tp-degree: 4, cp-degree: 4, cp-mode: ring}}
 order: sequential
 repeats: 2
 quality_ref: none   # dump only; scored offline against the CPU fp32 reference and against A/B

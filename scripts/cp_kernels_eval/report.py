@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CP-kernel eval 2026-12-05: every cell's results.json + quality.json and doc_ab.json into
+"""CP-kernel eval 2026-12-05 / 12-06: every cell's results.json + quality.json and doc_ab.json into
 <work root>/report/data.json (each number with its source) and report/tables.md. Re-run it as cells
 finish. doc_ab.json (the reference doc's arm A / B numbers) is read from this file's directory.
 
@@ -11,10 +11,13 @@ number of it is emitted), except the known collector artifact: Wan 2.2's skipped
 as n - round(loop time / full step), which can land on either side of a rounding boundary for the
 two requests. That cell is used, with the reference doc's skip count, only after this script has
 re-hashed both outputs and found every [teacache] stats line of timed.log identical.
+A CONTEXT cell is no arm: collect.py's "no CP kernel" flag is what it shows, and it is used, in
+table 3b only, when that flag is its only problem.
 """
 import hashlib
 import json
 import re
+import statistics
 import sys
 import time
 from pathlib import Path
@@ -24,15 +27,54 @@ NAMES = {"qwen_image": "Qwen-Image", "flux": "FLUX.1-dev", "hunyuan_video": "Hun
          "ltx_2": "LTX-2"}
 ONE = {"qwen_image": ("C1", "C2"), "flux": ("C2",), "hunyuan_video": ("C2",),  # one-device C arms
        "hunyuan_video_15": ("C1", "C2"), "wan21": ("C1", "C2"), "wan22": ("C1", "C2"), "ltx_2": ()}
-EXTRA = ("wan22", "hunyuan_video")  # models with multi-device cells
-XARMS = (("A8", None), ("B8", "E1"), ("B8", "E2"), ("C1x4", "E1"), ("C1x4", "E2"),
-         ("C2x4", "E1"), ("C2x4", "E2"))
-RINGMAX = {"hunyuan_video": ("C2", "C2x4"), "hunyuan_video_15": ("C2",)}  # cells of main-ringmax
+E12 = ("E1", "E2")
+_STD = (("A8", (None,), "TP8", 8, "main-vexp"), ("B8", E12, "TP8", 8, "main"),
+        ("C1x4", E12, "TP4xCP4", 16, "main"), ("C2x4", E12, "TP4xCP4", 16, "main"))
+# Beyond one device, per model: (variant, TeaCache modes, layout, cores, tree). A8 first; the "B"
+# variants are the 8-core baselines. Batch 1 (12-05): wan22, hunyuan_video; batch 2 (12-06): the rest.
+BEYOND = {
+    "wan22": _STD,
+    "hunyuan_video": (*_STD[:3], ("C2x4", E12, "TP4xCP4", 16, "main-ringmax")),
+    "qwen_image": _STD,
+    "flux": (*_STD[:2], _STD[3]),  # no C1x4: FLUX's gather_kv path does not use the gather-KV kernel
+    "wan21": _STD,
+    "hunyuan_video_15": (  # no TP4xCP4, no TP8xCP2: FAILED below
+        *_STD[:2], ("B8c", E12, "TP4xCFG2", 8, "main"),
+        ("C1t4x2", E12, "TP4xCP2", 8, "main"), ("C2t4x2", E12, "TP4xCP2", 8, "main-ringmax"),
+        ("C1t4x2c", E12, "TP4xCP2xCFG2", 16, "main"),
+        ("C2t4x2c", E12, "TP4xCP2xCFG2", 16, "main-ringmax"))}
+SPEC = {(m, a): (lay, n, tree) for m, arms in BEYOND.items() for a, _, lay, n, tree in arms}
+RINGMAX = {"hunyuan_video": ("C2",), "hunyuan_video_15": ("C2",)}  # one-device cells of main-ringmax
+CONTEXT = {  # cells that are no arm (rel without _E1): (what it is, layout, cores, arm of that layout)
+    "out/main/hunyuan_video_15-C2t4x2": (
+        "ring, permute loop (main's 16,384-row limit)", "TP4xCP2", 8, "C2t4x2"),
+    "out/main-cpk/hunyuan_video_15-C1t4x2cg": (
+        "gather_kv, K/V gathered in the graph (--cp-kernel graph, main + draft PR #232)",
+        "TP4xCP2xCFG2", 16, "C1t4x2c")}
+NO_KERNEL = re.compile(r"--cp-mode (gather_kv|ring): no \S+(?: / \S+)? among the \d+ NKI traces")
+_SEMA = (r"encd\.c:4751: .*encd_mesh_inc_sema.*Assertion `UINT16_MAX - "
+         r"channel->tp_inc_record\.m2s_val > max_tx_n' failed")
+_TP8CP2 = ("the compile finishes, then every rank aborts at the first graph execution on a Neuron runtime "
+           "assertion (runtime/lib/tdrv/encd.c:4751, encd_mesh_inc_sema)")
+FAILED = (  # HunyuanVideo 1.5 cells that did not run: (cell, layout, why, its compile.log's line)
+    ("out/main/hunyuan_video_15-C1x4", "TP4xCP4 gather_kv",
+     "49,290 image tokens are not a multiple of 4; gather_kv floors the shard (only ulysses checks "
+     "divisibility) and the compile fails on the attention's reshape",
+     r"shape '\[4, \d+, -1\]' is invalid for input of size \d+"),
+    ("out/main/hunyuan_video_15-C2x4", "TP4xCP4 ring",
+     "49,290 image tokens are not a multiple of 4; ring floors the shard, loses 2 tokens, and the "
+     "compile fails on the reshape at unpatchify",
+     r"shape '\[1, 31, 30, 53, -1, 1, 1, 1\]' is invalid for input of size \d+"),
+    ("out/main/hunyuan_video_15-C1t8x2", "TP8xCP2 gather_kv", _TP8CP2, _SEMA),
+    ("out/main/hunyuan_video_15-C2t8x2", "TP8xCP2 ring", _TP8CP2, _SEMA))
 KERNELS = {"gather_attention_const_max": "gather-KV", "ring_attention_const_max_fwd": "ring",
            "joint_ring_attention_const_max_fwd": "joint ring"}
 ARTIFACT = "the two requests skipped different steps"
 STATS = re.compile(r"\[teacache\] stats: (\{[^}]*\})")
 FIELDS = ("step", "full", "e2e", "req2", "skip", "psnr", "ssim", "cos")
+# request 2's fixed stages in HunyuanVideo 1.5's timed.log (its requests are numbered from 0)
+STAGES = {"decode_s": r"\[hv15\] request 1: decode ([\d.]+) s",
+          "encode_s": r"\[hv15\] encode request 1: ([\d.]+) s"}
 
 
 def ms(v): return f"{v:,.1f}"
@@ -79,7 +121,8 @@ def count(path, needle):
 
 def path(m, arm, mode):
     out = "out-hte" if m == "wan22" and arm in ("C1", "C2") else "out"
-    tree = "main-vexp" if arm[0] == "A" else "main-ringmax" if arm in RINGMAX.get(m, ()) else "main"
+    tree = (SPEC[m, arm][2] if (m, arm) in SPEC
+            else "main-ringmax" if arm in RINGMAX.get(m, ()) else "main")
     return f"{out}/{tree}/{m}-{arm}{'_E1' if mode == 'E1' else ''}"
 
 
@@ -120,19 +163,35 @@ def artifact(d, r, ranks, want):
                   "e2e are request 2's and do not depend on the count.")
 
 
+def full_only(path, src):
+    """Request 2's median full step in ms, the skipped steps left out (results.json's full step is
+    the median over all its steps). The file is in time order: its second half is request 2."""
+    rows = [json.loads(x) for x in path.read_text().splitlines() if x.strip()]
+    by = {}
+    for x in rows[len(rows) // 2:]:
+        by.setdefault(x["step"], []).append(x["step_s"] * 1e3)
+    steps = [statistics.median(by[k]) for k in sorted(by)[1:]]  # steps 2..N, the median rank
+    cut = (min(steps) + max(steps)) / 2  # a skipped step costs about nothing
+    return V(statistics.median([x for x in steps if x > cut]), ms,
+             f"{src}: request 2, steps 2..N, median over ranks, then over the steps above {cut:.1f} ms")
+
+
 def cell(root, rel, D):
     d = root / rel
     m, variant = d.name.rsplit("-", 1)
     arm = variant.removesuffix("_E1")
     mode = None if arm[0] == "A" else "E1" if variant.endswith("_E1") else "E2"
-    layout = ("TP8" if arm.endswith("8") else "TP4xCP4" if arm.endswith("x4")
-              else "TP2xCP2" if arm[0] == "C" else "TP4")
+    ctx = CONTEXT.get(rel.removesuffix("_E1"))
+    layout, cores = (ctx[1:3] if ctx else SPEC[m, arm][:2] if (m, arm) in SPEC
+                     else ("TP2xCP2", 4) if arm[0] == "C" else ("TP4", 4))
     tag = ("host text encoder" if rel.startswith("out-hte/")
            else "ring limit raised" if "/main-ringmax/" in rel else "")
     e = {"rel": rel, "model": m, "mode": mode, "layout": layout, "status": "pending",
          "arm": f"{arm} {mode}" if mode else arm, "base": arm, "why": "no timed run yet",
-         "cores": {"TP8": 8, "TP4xCP4": 16}.get(layout, 4)}
+         "cores": cores}
     e["arm"] += f" ({tag})" if tag else ""
+    if ctx:  # labelled by what it is, never by the arm its directory is named after
+        e.update(arm=f"{ctx[0]}, {mode}", base="context", context=ctx[0])
     e.update(dict.fromkeys(FIELDS, "pending"))
     src = f"{rel}/results.json:"
     log, res = d / "timed.log", d / "results.json"
@@ -150,6 +209,8 @@ def cell(root, rel, D):
     env = (d / "timed.env.txt").read_text(errors="replace") if (d / "timed.env.txt").exists() else ""
     if got := re.search(r" cores (\d+)-(\d+) ", env):
         e["cores"] = int(got[2]) - int(got[1]) + 1
+    if got := re.match(r"\d{4}-\d\d-\d\d", env):
+        e["when"] = got[0]  # the day of the timed run
     tree = re.search(r"^tree (\S+)", env, re.M)
     sha = Path(tree[1]) / ".src_sha" if tree else None
     e["tree"] = (re.sub(r"\b([0-9a-f]{8})[0-9a-f]{32}\b", r"\1", sha.read_text().strip())
@@ -160,7 +221,9 @@ def cell(root, rel, D):
         e["arm"] += " (mxfp8 set restricted)"
     e["alloc"] = V(count(log, "Failed to allocate DEVICE"), str, f"{rel}/timed.log")
     skipped = r.get("skipped_steps")
-    if r["problems"]:
+    if ctx and len(r["problems"]) == 1 and NO_KERNEL.match(r["problems"][0]):
+        e["flag"] = r["problems"][0]  # collect.py's flag: the reason the cell is context, not an arm
+    elif r["problems"]:
         want = D.get(m, {}).get({"E1": "B_E1", "E2": "B"}.get(mode), {}).get("skip")
         skipped, note = artifact(d, r, e["cores"], want)
         if skipped is None:
@@ -193,6 +256,12 @@ def cell(root, rel, D):
                   if q2.get("step_max_ms") else None)
     if e["spike"] and e["spike"].v > 1:
         e["arm"] += " †"
+    text = log.read_text(errors="replace") if log.exists() else ""
+    for k, pattern in STAGES.items():
+        if got := re.search(pattern, text):
+            e[k] = V(float(got[1]), lambda v: f"{v:.1f}", f"{rel}/timed.log: {got[0]}")
+    if mode and (d / "step_times.jsonl").exists():  # Qwen-Image only: every rank's every step
+        e["full_only"] = full_only(d / "step_times.jsonl", f"{rel}/step_times.jsonl")
     try:
         q = json.loads((d / "quality.json").read_text())
     except (OSError, ValueError):
@@ -207,7 +276,7 @@ def cell(root, rel, D):
 def build(root):
     D = json.loads(Path(__file__).with_name("doc_ab.json").read_text())
     rels = [path(m, a, md) for m in ONE for a in ONE[m] for md in ("E1", "E2")]
-    rels += [path(m, a, md) for m in EXTRA for a, md in XARMS]
+    rels += [path(m, a, md) for m, arms in BEYOND.items() for a, mds, *_ in arms for md in mds]
     rels += sorted({str(f.parent.relative_to(root)) for o in ("out", "out-hte")
                     for f in (root / o).glob("*/*/results.json")} - set(rels))
     C = {rel: cell(root, rel, D) for rel in rels}
@@ -220,14 +289,17 @@ def build(root):
                  if e["quality"].startswith("excluded")]
     data = {"generated": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()), "root": str(root),
             "doc_ab.json": D, "cells": C, "pending": pending, "excluded": excluded, "tables": {}}
-    lines = ["# CP kernels on trn3, 2026-12-05: tables", "",
+    lines = ["# CP kernels on trn3, 2026-12-05 / 12-06: tables", "",
              f"Generated {data['generated']} by report.py from {root}. Every number and its source "
              "file: data.json.", "",
              "Arms: A = bf16, attention_cte, Vector-engine exp, no TeaCache. B = mxfp8 + const-max + "
              "TeaCache. C1 = B's flags at TP2xCP2 `--cp-mode gather_kv`, C2 = `--cp-mode ring` "
-             "(HunyuanVideo 1.5: no mxfp8 in any arm). E1 = `--teacache-online-delta 0.6`, E2 = "
+             "(HunyuanVideo 1.5: no mxfp8 in any arm). Beyond one device (table 3): A8, B8 = A, B "
+             "at TP8; C1x4, C2x4 = C1, C2 at TP4xCP4; HunyuanVideo 1.5 instead: B8c = B at TP4xCFG2, "
+             "C1t4x2, C2t4x2 = C1, C2 at TP4xCP2, C1t4x2c, C2t4x2c = at TP4xCP2xCFG2. "
+             "E1 = `--teacache-online-delta 0.6`, E2 = "
              "`--teacache-cadence 2`. \"(doc)\" rows are the reference doc's single-device numbers "
-             f"({D['_source']}); they were NOT re-run today. A ratio above 1 means the row's arm is "
+             f"({D['_source']}); they were NOT re-run in this eval. A ratio above 1 means the row's arm is "
              "faster. DiT step = request 2's loop time over steps 2..N / (N - 1), skipped steps "
              "counted (HunyuanVideo 1.5: all N steps), as in the doc. Warm e2e per model: the notes. "
              "A skipped-step count with * is the collector artifact of the notes. An arm with † had "
@@ -277,43 +349,99 @@ def build(root):
           "vs B: the doc's B of the same TeaCache mode. Single prompt, single seed; the doc reports "
           "about 2 dB run-to-run scatter for the Wan 2.2 and HunyuanVideo videos.")
 
+    def beyond(m):  # the cells of BEYOND[m] after A8
+        return [C[path(m, a, md)] for a, mds, *_ in BEYOND[m][1:] for md in mds]
+
     rows = []
-    for m in EXTRA:
+    for m, arms in BEYOND.items():
         A8 = C[path(m, "A8", None)]
-        B8 = {md: C[path(m, "B8", md)] for md in ("E1", "E2")}
-        for e in [*one(m), *(C[path(m, a, md)] for a, md in XARMS)]:
-            B = B8.get(e["mode"], e)
+        bases = [a for a, *_ in arms if a[0] == "B"]  # the 8-core B layouts: B8, HunyuanVideo 1.5 also B8c
+        assert arms[0][0] == "A8" and all(SPEC[m, a][1] == 8 for a in bases), m
+        for e in [*one(m), A8, *beyond(m)]:
+            # a row's B8 (B8c): the one of its TeaCache mode; itself, so a dash, when it has no mode
+            B = {a: C[path(m, a, e["mode"])] if e["mode"] else e for a in bases}
             eff = "—"
-            if e.get("base", "")[:1] == "C":  # calc: "pending" when the cell or its B8 is
-                eff = calc(B["step"], e["step"], lambda b, s: b * 8 / (s * e["cores"]), spd,
+            if e.get("base", "")[:1] == "C":  # against the faster 8-core B; "pending" while one is
+                fast = min(B.values(), key=lambda b: b["step"].v if isinstance(b["step"], V) else -1)
+                eff = calc(fast["step"], e["step"], lambda b, s: b * 8 / (s * e["cores"]), spd,
                            f"x 8 / {e['cores']} /")
+            Bc = B.get("B8c")
             rows.append([NAMES[m], e["arm"], e["layout"], e["cores"], e["step"],
-                         ratio(A8["step"], e["step"]), ratio(B["step"], e["step"]), e["e2e"],
-                         ratio(A8["e2e"], e["e2e"]), ratio(B["e2e"], e["e2e"]), e["skip"], e["psnr"],
-                         e["ssim"], e["cos"], eff])
-    table("3. Extra cells on 2 and 4 devices: models whose TP2xCP2 did not fit one device as-is",
+                         ratio(A8["step"], e["step"]), ratio(B["B8"]["step"], e["step"]), e["e2e"],
+                         ratio(A8["e2e"], e["e2e"]), ratio(B["B8"]["e2e"], e["e2e"]), e["skip"],
+                         e["psnr"], e["ssim"], e["cos"], eff,
+                         ratio(Bc["step"], e["step"]) if Bc else "—",
+                         ratio(Bc["e2e"], e["e2e"]) if Bc else "—"])
+    table("3. Beyond one device: TP8 on 2 devices vs TP x CP on 2 and 4 devices",
           ["model", "arm", "layout", "cores", "DiT step (ms/step)", "A8 / arm", "B8 / arm",
            "warm e2e (s)", "A8 / arm", "B8 / arm", "TeaCache skipped steps", "PSNR (dB)", "SSIM",
-           "latent cosine", "per-core efficiency"], rows,
-          "A8 / B8 = arms A / B at TP8 on 2 devices, run today; B8 / arm uses the B8 of the same "
-          "TeaCache mode. The rows differ in cores (column): A8 / arm and B8 / arm of a 16-core arm "
-          "compare it with half its hardware, of a 4-core row with twice. Wan 2.2 B8 (\"mxfp8 set "
-          "restricted\"): mxfp8 without ffn.net.2 (it cannot be quantized at tp8), so it has fewer "
-          "quantized layers than Wan 2.2's C arms and the doc's B. "
-          "Per-core efficiency (C rows) = (B8 step x 8) / (arm step x cores): 1.00X = the arm uses "
-          "its cores as well as B8. The 4-core rows are context: the doc's A and B, and the "
-          "TP2xCP2 cells that exist.")
+           "latent cosine", "per-core efficiency", "B8c / arm (DiT step)", "B8c / arm (warm e2e)"],
+          rows,
+          "A8 / B8 = arms A / B at TP8 on 2 devices, run in this eval (Wan 2.2 and HunyuanVideo 1.0 "
+          "on 12-05, the rest on 12-06); B8 / arm uses the B8 of the same TeaCache mode. The rows "
+          "differ in cores (column): A8 / arm and B8 / arm of a 16-core arm compare it with half "
+          "its hardware, of a 4-core row with twice. HunyuanVideo 1.5 has a second 8-core baseline, "
+          "B8c = B at TP4xCFG2 (the doc's B layout for it is TPxCFG2), and the last two columns: "
+          "B8c / arm of an 8-core row is at equal cores, of a 16-core row at half the cores. Its C "
+          "layouts are TP4xCP2 (8 cores) and TP4xCP2xCFG2 (16), not TP4xCP4: the note under the "
+          "table. Wan 2.2 and Wan 2.1 B8 (\"mxfp8 set restricted\"): mxfp8 without ffn.net.2 (it "
+          "cannot be quantized at TP8), so they have fewer quantized layers than the C arms and "
+          "the doc's B. Per-core efficiency (C rows) = (B step x 8) / (arm step x cores), B = the "
+          "faster 8-core B of the same TeaCache mode (B8; HunyuanVideo 1.5: the faster of B8 and "
+          "B8c): 1.00X = the arm uses its cores as well as that B. The 4-core rows are context: "
+          "the doc's A and B, and the TP2xCP2 cells that exist.")
+    failed = []
+    for rel, layout, why, pattern in FAILED:
+        log = root / rel / "compile.log"
+        hits = re.findall(pattern, log.read_text(errors="replace")) if log.exists() else []
+        failed.append({"cell": rel, "model": "hunyuan_video_15", "layout": layout, "reason": why,
+                       "log": f"{rel}/compile.log", "log_lines": len(hits),
+                       "log_line": hits[0] if hits else None})
+    data["did_not_run"] = failed
+    lines += ["Did not run (HunyuanVideo 1.5, no number):",
+              *(f"- {x['layout']}, {x['cell']}: {x['reason']}. {x['log']}: "
+                + (f"{x['log_lines']} line(s) like \"{x['log_line']}\"." if x["log_line"]
+                   else "THE EXPECTED LINE IS NOT IN THE LOG.") for x in failed),
+              "- Plain TP8 (A8, B8: 8 ranks) and TP4xCP2xCFG2 (16 ranks) run, so the assertion is specific "
+              "to TP8xCP2.", ""]
+
+    rows = []
+    for rel, (what, _, _, arm) in CONTEXT.items():
+        for md in E12:
+            c = C.get(rel + ("_E1" if md == "E1" else ""))
+            if c and c["status"] == "ok":
+                a = C[path(c["model"], arm, md)]
+                rows.append([NAMES[c["model"]], c["rel"], what, md, c["layout"], c["cores"],
+                             c["kernel"], c["step"], c["full"], c["e2e"], c["skip"], c["psnr"],
+                             c["ssim"], a["arm"], a.get("kernel", a["status"]), a["step"], a["full"],
+                             a["e2e"], a["psnr"], a["ssim"], ratio(c["step"], a["step"]),
+                             ratio(c["full"], a["full"])])
+    if rows:
+        table("3b. Context cells: not arms, in no other comparison",
+              ["model", "cell", "what it is", "TeaCache", "layout", "cores", "kernel traced",
+               "DiT step (ms/step)", "full step (ms)", "warm e2e (s)", "TeaCache skipped steps",
+               "PSNR (dB)", "SSIM", "arm of the same layout", "its kernel", "its DiT step",
+               "its full step", "its warm e2e (s)", "its PSNR (dB)", "its SSIM",
+               "cell / arm (DiT step)", "cell / arm (full step)"], rows,
+              "A context cell ran the arm's command on another attention path: collect.py found no "
+              "CP kernel in its compile cache (its only flag). cell / arm above 1: the arm is faster.")
 
     table("4. Full step (no skipped step) per cell",
-          ["model", "arm", "cell", "layout", "cores", "kernel traced", "full step (ms)"],
+          ["model", "arm", "cell", "layout", "cores", "kernel traced", "full step (ms)",
+           "median of the full steps only (ms)"],
           [[NAMES[e["model"]], e["arm"], e["rel"], e["layout"], e["cores"],
-            e.get("kernel", e["status"]), e["full"]] for e in C.values()],
+            e.get("kernel", e["status"]), e["full"], e.get("full_only", "—")] for e in C.values()],
           "The median step of a request, which is a full step while fewer than half are skipped "
-          "(A8: no TeaCache, its step). Kernel = the CP const-max kernel in the cell's compile cache.")
+          "(A8: no TeaCache, its step). Kernel = the CP const-max kernel in the cell's compile cache. "
+          "With TeaCache that median is over all steps, the skipped ones included, so it sits low "
+          "among the full steps. Last column: request 2's median over its full steps only, where "
+          "the run logs every step (step_times.jsonl: Qwen-Image).")
     rows = []
     for m in ONE:
-        for a1, a2 in (("C1", "C2"), ("C1x4", "C2x4")):
-            for md in ("E1", "E2"):
+        # C1 and C2 of one layout: one device, then every C1* of BEYOND with its C2*
+        for a1, a2 in [("C1", "C2")] + [(a, "C2" + a[2:]) for a, *_ in BEYOND.get(m, ())
+                                        if a.startswith("C1")]:
+            for md in E12:
                 c1, c2 = C.get(path(m, a1, md)), C.get(path(m, a2, md))
                 if c1 and c2:
                     rows.append([NAMES[m], c1["layout"], c1["arm"], c1.get("kernel", c1["status"]),
@@ -327,8 +455,8 @@ def build(root):
 
     rows = []
     picks = [(m, "one device", one(m)[0], one(m)[1:]) for m in ONE]
-    picks += [(m, "multi-device", C[path(m, "A8", None)], [C[path(m, a, md)] for a, md in XARMS])
-              for m in EXTRA]
+    picks += [(m, f"{n} cores", C[path(m, "A8", None)], [e for e in beyond(m) if e["cores"] == n])
+              for m in BEYOND for n in sorted({e["cores"] for e in beyond(m)})]
     for m, scope, base, cands in picks:
         for k, label in (("step", "DiT step (ms/step)"), ("e2e", "warm e2e (s)")):
             ok = [e for e in cands if isinstance(e[k], V)]
@@ -336,15 +464,15 @@ def build(root):
             if not ok:
                 rows.append([NAMES[m], scope, label, "pending", "—", "—", "—", "—", "—", "—", out])
                 continue
-            b = min(ok, key=lambda e: e[k].v)
+            b = min(ok, key=lambda e: (e[k].v, e["mode"] != "E2"))  # a tie: cadence 2, the default
             rows.append([NAMES[m], scope, label, b["arm"], b["layout"],
                          b["cores"], b[k], ratio(base[k], b[k]), b["psnr"], b["ssim"], out])
     table("5. Best per model",
           ["model", "scope", "fastest by", "arm", "layout", "cores", "value", "A (A8) / arm",
            "PSNR (dB)", "SSIM", "not compared (pending / excluded)"], rows,
-          "One device: the fastest of doc B E2, doc B E1 and today's C cells. Multi-device: the "
-          "fastest of the cells of table 3 run today, whatever their cores (column), against A8, "
-          "which has 8: a 16-core arm's A8 / arm is at twice the hardware. FLUX C2 competes with "
+          "One device: the fastest of doc B E2, doc B E1 and this eval's C cells. 8 cores, 16 "
+          "cores: the fastest B or C cell of table 3 with that many cores, against A8, which has "
+          "8: a 16-core arm's A8 / arm is at twice the hardware. FLUX C2 competes with "
           "request 2 + decode and save. A one-device C arm that wins by a few % wins against a doc "
           "row that was not re-run (table 1's intro).")
 
@@ -366,16 +494,23 @@ def build(root):
         f"({fails['out/main/hunyuan_video-C1']} failures in out/main, "
         f"{fails['out-hte/main/hunyuan_video-C1']} with --host-text-encoder in out-hte), then the "
         "in-process VAE decode could not allocate; stopped twice, no timed run, no number.",
-        "No cell: FLUX has no C1 (its gather_kv path does not use the gather-KV kernel); LTX-2 has no CP cell (no ring mode, and its gather_kv path does not use the kernel either); "
+        "No cell: FLUX has no C1 and no C1x4 (its gather_kv path does not use the gather-KV kernel); LTX-2 has no CP cell (no ring mode, and its gather_kv path does not use the kernel either); "
         "MiniMax-H3 is excluded. out/main-vexp/wan22-A is a 10-step smoke check only.",
-        "HunyuanVideo 1.0 C2, C2x4 and HunyuanVideo 1.5 C2 ran from main-ringmax (main + "
-        "_RING_KERNEL_MAX_SEQ 16384 -> 33792), the A8 cells from main-vexp (main + Vector-engine exp "
-        "default), everything else from main."]
+        "Did not run: HunyuanVideo 1.5 at TP4xCP4 and at TP8xCP2 (the list under table 3; "
+        "data.json: did_not_run). out/main/hunyuan_video_15-C2t4x2c/compile.log is a one-line "
+        "marker, not a run.",
+        "HunyuanVideo 1.0 C2, C2x4 and HunyuanVideo 1.5 C2, C2t4x2, C2t4x2c ran from main-ringmax "
+        "(main + _RING_KERNEL_MAX_SEQ 16384 -> 33792), the A8 cells from main-vexp (main + "
+        "Vector-engine exp default), everything else from main."]
+    notes += [f"Context cell, not an arm: {e['rel']} = {e['context']}. collect.py's flag: {e['flag']}."
+              for e in run if "flag" in e]
+    notes += [f"Context cell, not an arm: {e['rel']} = {e['context']}. collect.py flagged nothing: "
+              f"kernel traced = {e['kernel']}." for e in run if "context" in e and "flag" not in e]
     defs = {}
     for e in run:
         defs.setdefault(NAMES[e["model"]], set()).add(e["e2e_definition"])
     notes.append("Warm e2e, as collect.py (a port of the reference eval's collector) took it for "
-                 "today's cells: " + "; ".join(f"{m}: {' | '.join(sorted(d))}" for m, d in defs.items())
+                 "this eval's cells: " + "; ".join(f"{m}: {' | '.join(sorted(d))}" for m, d in defs.items())
                  + ". The doc's rows use the same per model, except FLUX at TP4 (request 2, it "
                  "decodes inside: table 1's intro); the doc's LTX-2 e2e excludes the host VAE decode.")
     spiked = [f"{e['rel']} ({e['spike']} of request 2's loop)" for e in run if "†" in e["arm"]]
@@ -400,10 +535,10 @@ def build(root):
           ["cell", "DiT step first", "re-time", "change", "full step first", "re-time", "change",
            "warm e2e first (s)", "re-time", "change", "same output (md5)"], rows,
           "The tables above use the re-time. Steps in ms.")
-    table("6b. Cells run today: tree, allocation failures, step spread",
-          ["cell", "tree (.src_sha)", "\"Failed to allocate DEVICE\" in timed.log",
+    table("6b. Cells run in this eval: day, tree, allocation failures, step spread",
+          ["cell", "timed on", "tree (.src_sha)", "\"Failed to allocate DEVICE\" in timed.log",
            "step max / median - 1, request 1", "request 2", "above 3%"],
-          [[e["rel"], e["tree"], e["alloc"], *(e["spread"] or ["n/a", "n/a"]),
+          [[e["rel"], e.get("when", "n/a"), e["tree"], e["alloc"], *(e["spread"] or ["n/a", "n/a"]),
             "yes" if e["noisy"] else "no" if e["spread"] else "n/a"] for e in run],
           "Tree: the .src_sha of the source tree named on the \"tree\" line of the cell's timed.env.txt.")
     return data, "\n".join(lines)
@@ -429,6 +564,54 @@ def self_test():
     assert path("wan22", "C1", "E1") == "out-hte/main/wan22-C1_E1"
     assert path("hunyuan_video", "C2x4", "E2") == "out/main-ringmax/hunyuan_video-C2x4"
     assert path("wan22", "A8", None) == "out/main-vexp/wan22-A8"
+    # batch 2: every A8 from main-vexp, the ring cells past 16,384 rows from main-ringmax
+    assert path("qwen_image", "A8", None) == "out/main-vexp/qwen_image-A8"
+    assert path("qwen_image", "C2x4", "E1") == "out/main/qwen_image-C2x4_E1"
+    assert path("flux", "C2x4", "E2") == "out/main/flux-C2x4" and ("flux", "C1x4") not in SPEC
+    assert path("wan21", "B8", "E1") == "out/main/wan21-B8_E1"
+    assert path("hunyuan_video_15", "A8", None) == "out/main-vexp/hunyuan_video_15-A8"
+    assert path("hunyuan_video_15", "B8c", "E2") == "out/main/hunyuan_video_15-B8c"
+    assert path("hunyuan_video_15", "C1t4x2c", "E1") == "out/main/hunyuan_video_15-C1t4x2c_E1"
+    assert path("hunyuan_video_15", "C2t4x2", "E2") == "out/main-ringmax/hunyuan_video_15-C2t4x2"
+    assert path("hunyuan_video_15", "C2t4x2c", "E1") == "out/main-ringmax/hunyuan_video_15-C2t4x2c_E1"
+    assert path("hunyuan_video_15", "C2", "E2") == "out/main-ringmax/hunyuan_video_15-C2"
+    assert path("hunyuan_video_15", "C1", "E2") == "out/main/hunyuan_video_15-C1"
+    assert SPEC["hunyuan_video_15", "C1t4x2c"][:2] == ("TP4xCP2xCFG2", 16)
+    assert SPEC["hunyuan_video_15", "B8c"][:2] == ("TP4xCFG2", 8) and list(BEYOND)[:2] == [
+        "wan22", "hunyuan_video"]
+    arms = {path(m, a, md) for m, xs in BEYOND.items() for a, mds, *_ in xs for md in mds}
+    assert len(arms) == 4 * 7 + 5 + 13 and not arms & {k + s for k in CONTEXT for s in ("", "_E1")}
+    assert not arms & {x[0] for x in FAILED}
+    # per-core efficiency by hand, HunyuanVideo 1.5 C1t4x2c E2 vs B8c: 1,992 x 8 / (1,226 x 16) -> 0.81X
+    assert str(calc(V(1992.0, ms, "b"), V(1226.0, ms, "c"), lambda x, y: x * 8 / (y * 16), spd, "")) == "0.81X"
+    flag = ("--cp-mode ring: no ring_attention_const_max_fwd / joint_ring_attention_const_max_fwd "
+            "among the 15 NKI traces of /x: the cell ran another attention path, or this is not its cache")
+    assert NO_KERNEL.match(flag) and NO_KERNEL.match(
+        "--cp-mode gather_kv: no gather_attention_const_max among the 16 NKI traces of /x")
+    with tempfile.TemporaryDirectory() as tmp:  # a context cell: used on that flag alone, by its label
+        rel = "out/main/hunyuan_video_15-C2t4x2"
+        (Path(tmp) / rel).mkdir(parents=True)
+        r = {"problems": [flag], "effective_step_ms": 5592.0, "full_step_ms": 9305.5, "steps": 50,
+             "skipped_steps": 20, "warm_e2e_s": 345.9, "warm_e2e_definition": "x", "md5": ["a", "a"],
+             "requests": [{}, {}], "kernels": {"traced": {}}}
+        (Path(tmp) / rel / "results.json").write_text(json.dumps(r))
+        e = cell(Path(tmp), rel, {})
+        assert (e["status"], e["base"], e["layout"], e["cores"], e["kernel"], str(e["step"])) == (
+            "ok", "context", "TP4xCP2", 8, "none", "5,592.0"), e
+        assert e["arm"].startswith("ring, permute loop") and "C2" not in e["arm"]
+        (Path(tmp) / rel / "results.json").write_text(json.dumps({**r, "problems": [flag, "other"]}))
+        assert cell(Path(tmp), rel, {})["status"] == "excluded"
+        rel = "out/main-ringmax/hunyuan_video_15-C2t4x2"  # the arm: the same flag excludes it
+        (Path(tmp) / rel).mkdir(parents=True)
+        (Path(tmp) / rel / "results.json").write_text(json.dumps(r))
+        assert cell(Path(tmp), rel, {})["status"] == "excluded"
+    with tempfile.TemporaryDirectory() as tmp:  # request 2 (second half): full steps 10, 12, 14 -> 12
+        f = Path(tmp) / "step_times.jsonl"
+        f.write_text("".join(json.dumps({"step": i, "step_s": x / 1e3}) + "\n" for xs in (
+            (99, 99, 0.1, 99, 99), (50, 10, 0.1, 14, 12)) for i, x in enumerate(xs) for _ in range(2)))
+        assert full_only(f, "x").v == 12
+    assert re.search(STAGES["decode_s"], "[hv15] request 1: decode 57.0 s; saved")[1] == "57.0"
+    assert re.search(STAGES["encode_s"], "[hv15] encode request 1: 10.1 s (prompt + negative)")[1] == "10.1"
     with tempfile.TemporaryDirectory() as tmp:  # the artifact gate
         d = Path(tmp)
         for i in (1, 2):

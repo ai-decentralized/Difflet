@@ -11,6 +11,13 @@ variants:
   B_E1:  {args: {revision: "45d95c497444bbaebe766e1528792fc9158c0c3a", quant: mxfp8, attention: const-max, teacache-online-delta: 0.6}}
   C2: {args: {revision: "45d95c497444bbaebe766e1528792fc9158c0c3a", quant: mxfp8, attention: const-max, teacache-cadence: 2, tp-degree: 2, cp-degree: 2, cp-mode: ring}}
   C2_E1: {args: {revision: "45d95c497444bbaebe766e1528792fc9158c0c3a", quant: mxfp8, attention: const-max, teacache-online-delta: 0.6, tp-degree: 2, cp-degree: 2, cp-mode: ring}}
+  # Extra cells: C at TP4 x CP4 (16 cores, 4 devices) and its baselines A and B at TP8
+  # (8 cores, 2 devices). Same flags otherwise.
+  A8: {args: {revision: "45d95c497444bbaebe766e1528792fc9158c0c3a", attention: cte, tp-degree: 8}}
+  B8: {args: {revision: "45d95c497444bbaebe766e1528792fc9158c0c3a", quant: mxfp8, attention: const-max, teacache-cadence: 2, tp-degree: 8}}
+  B8_E1: {args: {revision: "45d95c497444bbaebe766e1528792fc9158c0c3a", quant: mxfp8, attention: const-max, teacache-online-delta: 0.6, tp-degree: 8}}
+  C2x4: {args: {revision: "45d95c497444bbaebe766e1528792fc9158c0c3a", quant: mxfp8, attention: const-max, teacache-cadence: 2, tp-degree: 4, cp-degree: 4, cp-mode: ring}}
+  C2x4_E1: {args: {revision: "45d95c497444bbaebe766e1528792fc9158c0c3a", quant: mxfp8, attention: const-max, teacache-online-delta: 0.6, tp-degree: 4, cp-degree: 4, cp-mode: ring}}
 order: sequential
 repeats: 2
 quality_ref: none   # dump only; scored offline against the CPU fp32 reference and against A/B

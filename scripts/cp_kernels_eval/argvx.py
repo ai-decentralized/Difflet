@@ -50,7 +50,10 @@ VISIBLE = os.environ.get("NEURON_RT_VISIBLE_CORES") or "0-3"  # read before anyt
 ROUTER_OWN = {"requests", "work-dir"}  # the queue; the worker gets <work-dir>/worker_0
 ENV = {"backend": lambda v, e: e.get("DIFFLET_BACKEND") == v,
        "attention": lambda v, e: (e.get("DIFFLET_EXP_ATTN_CONSTMAX"), e.get("DIFFLET_ATTN_QUANT"))
-       == {"cte": (None, None), "const-max": ("1", None), "mx_attention": (None, "mxfp8")}[v]}
+       == {"cte": (None, None), "const-max": ("1", None), "mx_attention": (None, "mxfp8")}[v],
+       # --cp-kernel (#232) writes all five kernel switches; the list is the tree's own
+       "cp-kernel": lambda v, e: all(e.get(n) in ("0", "1") for n in importlib.import_module(
+           "difflet.pipeline.parallel_config").CP_KERNEL_ENVS)}
 
 
 def cell(model, variant):

@@ -13,6 +13,35 @@ variants:
   C1_E1: {args: {vae-cores: 1, attention: const-max, teacache-online-delta: 0.6, tp-degree: 2, cp-degree: 2, cp-mode: gather_kv}}
   C2: {args: {vae-cores: 1, attention: const-max, teacache-cadence: 2, tp-degree: 2, cp-degree: 2, cp-mode: ring}}
   C2_E1: {args: {vae-cores: 1, attention: const-max, teacache-online-delta: 0.6, tp-degree: 2, cp-degree: 2, cp-mode: ring}}
+  # Extra cells: C beyond one device and its baselines A and B at TP8 (8 cores, 2 devices);
+  # B8c is B at TP4 x CFG2, the reference doc's layout for this model at 8 cores.
+  # C1x4 / C2x4 (TP4 x CP4) fail at compile on 2026-12-06: see the note below.
+  A8: {args: {vae-cores: 1, attention: cte, tp-degree: 8}}
+  B8: {args: {vae-cores: 1, attention: const-max, teacache-cadence: 2, tp-degree: 8}}
+  B8_E1: {args: {vae-cores: 1, attention: const-max, teacache-online-delta: 0.6, tp-degree: 8}}
+  B8c: {args: {vae-cores: 1, attention: const-max, teacache-cadence: 2, tp-degree: 4, cfg-parallel: true}}
+  B8c_E1: {args: {vae-cores: 1, attention: const-max, teacache-online-delta: 0.6, tp-degree: 4, cfg-parallel: true}}
+  C1x4: {args: {vae-cores: 1, attention: const-max, teacache-cadence: 2, tp-degree: 4, cp-degree: 4, cp-mode: gather_kv}}
+  C1x4_E1: {args: {vae-cores: 1, attention: const-max, teacache-online-delta: 0.6, tp-degree: 4, cp-degree: 4, cp-mode: gather_kv}}
+  C2x4: {args: {vae-cores: 1, attention: const-max, teacache-cadence: 2, tp-degree: 4, cp-degree: 4, cp-mode: ring}}
+  C2x4_E1: {args: {vae-cores: 1, attention: const-max, teacache-online-delta: 0.6, tp-degree: 4, cp-degree: 4, cp-mode: ring}}
+  # CP 4 does not run at this shape (49,290 image tokens, not a multiple of 4): CP 2 at TP8
+  # (16 cores, 4 devices) and at TP4 (8 cores, 2 devices) instead. C1t8x2 / C2t8x2 compile, then
+  # abort on a Neuron runtime assertion at the first graph execution (2026-12-06). The ring cells
+  # (C2t4x2, C2t4x2c) have 24,645 rows per rank: run them from the raised-limit tree (README.md).
+  C1t8x2: {args: {vae-cores: 1, attention: const-max, teacache-cadence: 2, tp-degree: 8, cp-degree: 2, cp-mode: gather_kv}}
+  C1t8x2_E1: {args: {vae-cores: 1, attention: const-max, teacache-online-delta: 0.6, tp-degree: 8, cp-degree: 2, cp-mode: gather_kv}}
+  C2t8x2: {args: {vae-cores: 1, attention: const-max, teacache-cadence: 2, tp-degree: 8, cp-degree: 2, cp-mode: ring}}
+  C2t8x2_E1: {args: {vae-cores: 1, attention: const-max, teacache-online-delta: 0.6, tp-degree: 8, cp-degree: 2, cp-mode: ring}}
+  C1t4x2: {args: {vae-cores: 1, attention: const-max, teacache-cadence: 2, tp-degree: 4, cp-degree: 2, cp-mode: gather_kv}}
+  C1t4x2_E1: {args: {vae-cores: 1, attention: const-max, teacache-online-delta: 0.6, tp-degree: 4, cp-degree: 2, cp-mode: gather_kv}}
+  C2t4x2: {args: {vae-cores: 1, attention: const-max, teacache-cadence: 2, tp-degree: 4, cp-degree: 2, cp-mode: ring}}
+  C2t4x2_E1: {args: {vae-cores: 1, attention: const-max, teacache-online-delta: 0.6, tp-degree: 4, cp-degree: 2, cp-mode: ring}}
+  # 16 cores with CP 2: TP4 x CP2 x CFG2 (4 devices).
+  C1t4x2c: {args: {vae-cores: 1, attention: const-max, teacache-cadence: 2, tp-degree: 4, cp-degree: 2, cp-mode: gather_kv, cfg-parallel: true}}
+  C1t4x2c_E1: {args: {vae-cores: 1, attention: const-max, teacache-online-delta: 0.6, tp-degree: 4, cp-degree: 2, cp-mode: gather_kv, cfg-parallel: true}}
+  C2t4x2c: {args: {vae-cores: 1, attention: const-max, teacache-cadence: 2, tp-degree: 4, cp-degree: 2, cp-mode: ring, cfg-parallel: true}}
+  C2t4x2c_E1: {args: {vae-cores: 1, attention: const-max, teacache-online-delta: 0.6, tp-degree: 4, cp-degree: 2, cp-mode: ring, cfg-parallel: true}}
 order: sequential
 repeats: 2
 quality_ref: none   # dump only; scored offline against the CPU fp32 reference and against A/B
