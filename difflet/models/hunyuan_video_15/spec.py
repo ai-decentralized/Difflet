@@ -19,7 +19,7 @@ SPEC = ModelSpec(
     guidance="cfg",
     default_guidance_scale=6.0,
     accepts_negative_prompt=True,
-    accepts_cfg_parallel=False,
+    accepts_cfg_parallel=True,
     refused_cli_flags=(
         ("shapes", "--shapes"),
         ("teacache_cadence", "--teacache-cadence"),
