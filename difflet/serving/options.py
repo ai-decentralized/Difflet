@@ -10,7 +10,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from difflet.pipeline.parallel_config import DiffletParallelConfig
+from difflet.pipeline.parallel_config import DiffletParallelConfig, cp_kernel_switches
 from difflet.registry import ModelEntry
 from difflet.serving.errors import invalid_extra_body
 from difflet.serving.types import OutputModality, ServingPlacement, ServingProfile
@@ -68,6 +68,8 @@ class ServeOptions:
     clip_placement: ServingPlacement | None = None
     # Native neuron backend: the DiT attention kernel ("cte", the default, or "const-max").
     attention: str | None = None
+    # Native neuron backend: what runs the CP attention (a CP_KERNELS value).
+    cp_kernel: str | None = None
     # Native neuron backend: "mxfp8" runs the DiT's target linears in MXFP8.
     quant: str | None = None
     teacache_cadence: int | None = None
@@ -243,6 +245,7 @@ def build_serving_profile(
     teacache_calibration: str | None,
     torch_compile: bool = False,
     attention: str | None = None,
+    cp_kernel: str | None = None,
     quant: str | None = None,
 ) -> ServingProfile:
     """Resolve registry defaults plus `difflet serve` overrides."""
@@ -359,6 +362,10 @@ def build_serving_profile(
         raise invalid_extra_body(f"invalid serving parallel profile: {exc}") from exc
     if model_type == "qwen_image" and parallel.cp_degree != 1:
         raise invalid_extra_body("Qwen-Image P0 serving requires cp_degree=1.")
+    resolved_cp_kernel = _resolve_cp_kernel(
+        model_type=model_type, cp_kernel=cp_kernel, parallel=parallel,
+        attention=resolved_attention,
+    )
 
     resolved_num_frames = shape.get("num_frames")
     if output_modality == "video":
@@ -395,6 +402,7 @@ def build_serving_profile(
         shapes=canonical_shapes,
         torch_compile=bool(torch_compile),
         attention=resolved_attention,
+        cp_kernel=resolved_cp_kernel,
         quant=resolved_quant,
     )
 
@@ -449,6 +457,30 @@ def _resolve_attention(*, model_id: str, model_type: str, attention: str | None)
             f"(served for: {served})."
         )
     return "const-max"
+
+
+def _resolve_cp_kernel(
+    *, model_type: str, cp_kernel: str | None, parallel: DiffletParallelConfig,
+    attention: str | None,
+) -> str | None:
+    """``--cp-kernel``: None keeps the ambient kernel switches (and the profile identity); a
+    value is refused, before a worker loads any weights, where the CLI refuses it."""
+    if cp_kernel is None:
+        return None
+    from difflet.backends.registry import current_backend
+
+    if current_backend() != "neuron":
+        raise invalid_extra_body(
+            "--cp-kernel runs on the native neuron backend only (DIFFLET_BACKEND=neuron)."
+        )
+    try:
+        cp_kernel_switches(
+            cp_kernel, model_type=model_type, cp_mode=parallel.cp_mode,
+            cp_degree=parallel.cp_degree, const_max=attention == "const-max",
+        )
+    except ValueError as exc:
+        raise invalid_extra_body(str(exc)) from exc
+    return cp_kernel
 
 
 def _resolve_quant(
