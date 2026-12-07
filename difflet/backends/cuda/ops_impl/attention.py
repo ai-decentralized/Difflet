@@ -15,10 +15,12 @@ Contract (shared with the CPU oracle and the TPU backend, ``difflet/ops/attentio
 
 Kernel selection (flash / cuDNN / efficient / math) is torch's. No ``flash-attn`` dependency.
 
-Ulysses context parallelism (``ulysses_attention``) trades the sequence shard for a head shard
-with one ``torch.distributed`` all-to-all over the CP group each way, and runs ``attention`` on
-the local heads over the whole sequence. Ring attention and the joint (text + image) Ulysses
-variant raise (not supported yet).
+Context parallelism: ``ulysses_attention`` trades the sequence shard for a head shard with one
+``torch.distributed`` all-to-all over the CP group each way, and runs ``attention`` on the local
+heads over the whole sequence. Gather-KV needs no op here: the gather-KV hooks return ``None``,
+so the modeling all-gathers K and V and calls ``attention``. Ring attention (``ring_attention``,
+``joint_ring_attention``) and the joint text + image Ulysses variant are not implemented; they
+raise naming the ``--cp-mode`` to use instead.
 """
 
 from __future__ import annotations
@@ -29,9 +31,11 @@ import torch.nn.functional as F
 
 from difflet.backends.cuda.ops_impl.parallel_mesh import get_cp_group, get_mesh_spec
 
-_CP_DEFERRED = (
-    "context-parallel attention is not supported on the CUDA backend yet; run with cp_degree=1"
-)
+
+def _cp_mode_not_implemented(op: str, instead: str) -> NotImplementedError:
+    return NotImplementedError(
+        f"{op} is not implemented on the CUDA backend yet; use --cp-mode {instead}"
+    )
 
 
 def _bounds_to_mask(k, bound_min, bound_max, attention_mask):
@@ -115,11 +119,13 @@ def gather_kv_attention(q, k, v, *, scale: float, constmax_sigma=None):
 
 
 def ring_attention(*args, **kwargs):
-    raise NotImplementedError(f"ring_attention: {_CP_DEFERRED}")
+    raise _cp_mode_not_implemented("ring attention (--cp-mode ring)", "ulysses or gather_kv")
 
 
 def joint_ring_attention(*args, **kwargs):
-    raise NotImplementedError(f"joint_ring_attention: {_CP_DEFERRED}")
+    raise _cp_mode_not_implemented(
+        "ring attention over a joint text + image sequence (--cp-mode ring)", "gather_kv"
+    )
 
 
 #: How many head blocks ``ulysses_attention`` pipelines its exchange in: the all-to-alls of one
@@ -151,6 +157,9 @@ class _AllToAll:
 
 
 def _check_ulysses_heads(heads: int, cp: int) -> None:
+    """The op's precondition on this rank's heads. The GPU flow refuses an uneven split before
+    anything loads (``policy.ulysses_heads_refusal``); this guards a direct caller, for which the
+    uneven chunks would otherwise fail inside the all-to-all."""
     if heads % cp:
         raise ValueError(
             f"cp_mode='ulysses' needs this rank's head count ({heads}) divisible by "
@@ -205,7 +214,9 @@ def ulysses_attention(q, k, v, *, scale: float, causal: bool = False):
 
 
 def joint_ulysses_attention(*args, **kwargs):
-    raise NotImplementedError(f"joint_ulysses_attention: {_CP_DEFERRED}")
+    raise _cp_mode_not_implemented(
+        "Ulysses attention over a joint text + image sequence (--cp-mode ulysses)", "gather_kv"
+    )
 
 
 __all__ = [

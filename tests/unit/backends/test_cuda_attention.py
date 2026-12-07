@@ -103,11 +103,17 @@ def test_cross_attention_forces_tp_flags_off_and_no_causal():
 
 
 @pytest.mark.parametrize(
-    "name", ["ring_attention", "joint_ring_attention", "joint_ulysses_attention"]
+    ("name", "instead"),
+    [
+        ("ring_attention", "--cp-mode ulysses or gather_kv"),
+        ("joint_ring_attention", "--cp-mode gather_kv"),
+        ("joint_ulysses_attention", "--cp-mode gather_kv"),
+    ],
 )
-def test_unimplemented_context_parallel_attention_fails_loudly(name):
-    # Ring and joint (text + image) Ulysses attention are not supported on the CUDA backend yet.
-    with pytest.raises(NotImplementedError, match="not supported"):
+def test_unimplemented_context_parallel_attention_names_the_mode_to_use(name, instead):
+    # Ring and joint (text + image) Ulysses attention are not implemented on the CUDA backend.
+    message = f"not implemented on the CUDA backend yet; use {instead}$"
+    with pytest.raises(NotImplementedError, match=message):
         getattr(A, name)()
 
 
