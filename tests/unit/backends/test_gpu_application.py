@@ -353,6 +353,23 @@ def test_context_parallel_runs_only_in_the_spec_cp_modes(tmp_path, model, cp_mod
             _build(tmp_path, model, parallel=parallel)
 
 
+@pytest.mark.parametrize(
+    "model", [spec.model_type for spec in gpu_model_specs() if "ulysses" in spec.cp_modes]
+)
+def test_ulysses_refuses_a_cp_degree_that_does_not_divide_the_heads_before_any_load(
+    tmp_path, model
+):
+    from difflet.registry import resolve_model
+
+    spec = gpu_model_spec(model)
+    heads = resolve_model(spec.cli_model_ids[0]).require_capabilities().num_attention_heads
+    divides = DiffletParallelConfig(cp_degree=2 if heads % 2 == 0 else heads, cp_mode="ulysses")
+    assert _build(tmp_path, model, parallel=divides).parallel is divides
+    uneven = DiffletParallelConfig(cp_degree=heads + 1, cp_mode="ulysses")
+    with pytest.raises(ValueError, match=f"{heads} attention heads over .* = {heads + 1} ranks"):
+        _build(tmp_path, model, parallel=uneven)
+
+
 @pytest.mark.parametrize("model", MODELS)
 def test_cfg_parallel_is_refused_without_a_cond_uncond_pair(tmp_path, model):
     spec = gpu_model_spec(model)

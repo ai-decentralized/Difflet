@@ -20,6 +20,7 @@ from difflet.backends.gpu.policy import guidance_scale_2_refusal
 from difflet.cli.orchestrators import wan as trainium_wan
 from difflet.models.spec import gpu_model_specs
 from difflet.platforms.base import PARALLEL_MODE_FLAGS
+from difflet.registry import resolve_model
 
 SPECS = gpu_model_specs()
 
@@ -224,11 +225,17 @@ def _refusals():
             ({"sp_enabled": True}, PARALLEL_MODE_FLAGS["sp"]),
             *(({attr: _REFUSED_VALUES[attr]}, label) for attr, label in spec.refused_cli_flags),
         ]
+        # A --cp-mode without --cp-degree > 1 asks for no parallelism.
+        cases.append(({"cp_mode": "ulysses"}, "cp_mode='ulysses' requires cp_degree > 1"))
         if spec.cp_modes:
             # Ring attention is not implemented on the GPU backends.
             cases.append(({"cp_degree": 2, "cp_mode": "ring"}, "--cp-mode ring"))
         else:
             cases.append(({"cp_degree": 2}, PARALLEL_MODE_FLAGS["cp"]))
+        if "ulysses" in spec.cp_modes:
+            heads = resolve_model(spec.cli_model_ids[0]).require_capabilities().num_attention_heads
+            over = {"cp_degree": heads + 1, "cp_mode": "ulysses"}
+            cases.append((over, f"{heads} attention heads over"))
         if not spec.accepts_cfg_parallel:
             # A true-CFG model has the pair to split; the split is what is missing.
             refusal = "not implemented" if spec.guidance == "cfg" else "does not apply"

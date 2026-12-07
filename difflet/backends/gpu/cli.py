@@ -23,7 +23,6 @@ import os
 import sys
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 from difflet.cli.orchestrators.base import ModelOrchestrator
 from difflet.backends.gpu.policy import (
@@ -31,6 +30,7 @@ from difflet.backends.gpu.policy import (
     guidance_scale_2_refusal,
     is_set,
     parallel_mode_label,
+    ulysses_heads_refusal,
     unsupported_parallel,
 )
 from difflet.models.spec import ModelSpec
@@ -124,19 +124,29 @@ class GpuOrchestrator(ModelOrchestrator):
         """Exit for every option the platform or the model does not support, before anything
         is downloaded or loaded."""
         args = self.args
-        parallel = SimpleNamespace(
-            tp_degree=getattr(args, "tp_degree", None),
-            sp_enabled=getattr(args, "sp_enabled", False),
-            cp_degree=getattr(args, "cp_degree", None),
-            cp_mode=getattr(args, "cp_mode", None),
-            cfg_parallel_enabled=getattr(args, "cfg_parallel", False),
-        )
+        from difflet.pipeline.parallel_config import DiffletParallelConfig
+
+        try:
+            # The config owns the combination rules (a --cp-mode other than gather_kv needs
+            # --cp-degree > 1, ...); building it here refuses them before any download.
+            parallel = DiffletParallelConfig(
+                tp_degree=getattr(args, "tp_degree", None) or 1,
+                sp_enabled=bool(getattr(args, "sp_enabled", False)),
+                cp_degree=getattr(args, "cp_degree", None) or 1,
+                cp_mode=getattr(args, "cp_mode", None) or "gather_kv",
+                cfg_parallel_enabled=bool(getattr(args, "cfg_parallel", False)),
+            )
+        except ValueError as exc:
+            raise SystemExit(f"{self.tag} invalid parallel options: {exc}") from None
         for mode in unsupported_parallel(self.spec, parallel, self.platform):
             if mode == "cfg":
                 # main._validate_cfg_parallel rejects it first for the distilled models; this
                 # is the backstop for a direct orchestrator caller.
                 raise SystemExit(f"{self.tag} {cfg_parallel_refusal(self.spec)}")
             self._refuse(parallel_mode_label(self.spec, parallel, mode))
+        refusal = ulysses_heads_refusal(self.spec, parallel)
+        if refusal:
+            raise SystemExit(f"{self.tag} {refusal}")
         for attribute, label in self.spec.refused_cli_flags:
             if is_set(getattr(args, attribute, None)):
                 self._refuse(label)
