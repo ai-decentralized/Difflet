@@ -61,6 +61,7 @@ if _ATTENTION_PATH not in ("auto", "sdpa"):
 #: ``DIFFLET_NEURON_RING_KERNEL=0`` keeps ring CP on the permute loop (the A/B switch behind the
 #: ring-kernel measurement). Read once at import. Default ``1``: compiled, eligible ring
 #: attention runs the NKI Library's ring kernel (``_ring_kernel_op``).
+#: ``--cp-kernel loop`` writes ``0``.
 RING_KERNEL_ENV = "DIFFLET_NEURON_RING_KERNEL"
 _RING_KERNEL = os.environ.get(RING_KERNEL_ENV, "1").strip() != "0"
 #: The longest per-rank sequence the NKI Library documents its ring kernel as tested at.
@@ -68,15 +69,17 @@ _RING_KERNEL_MAX_SEQ = 16384
 #: ``DIFFLET_NEURON_RING_CONSTMAX=0`` keeps eligible ring CP calls on the running-max ring kernel
 #: (the A/B switch). Default ``1``: head dimension 128 runs the const-max ring kernel
 #: (``_ring_const_max_op``), whose K-stationary attention lets the K/V permutes overlap compute.
+#: ``--cp-kernel running-max`` writes ``0``.
 RING_CONSTMAX_ENV = "DIFFLET_NEURON_RING_CONSTMAX"
 _RING_CONSTMAX = os.environ.get(RING_CONSTMAX_ENV, "1").strip() != "0"
 #: ``DIFFLET_NEURON_JOINT_RING_KERNEL=0`` keeps joint ring CP on the permute loop (the A/B switch).
 #: Default ``1``: eligible ``joint_ring_attention`` calls run the joint const-max ring kernel.
+#: No ``--cp-kernel`` value writes ``0``: ``loop`` traces the same graph on the joint models.
 JOINT_RING_KERNEL_ENV = "DIFFLET_NEURON_JOINT_RING_KERNEL"
 _JOINT_RING_KERNEL = os.environ.get(JOINT_RING_KERNEL_ENV, "1").strip() != "0"
 #: ``DIFFLET_NEURON_JOINT_RING_TEXT_SPLIT=0`` has every rank compute all text queries in the joint
 #: ring kernel (the A/B switch). Default ``1``: each rank computes ceil(S_txt/cp) of them and the
-#: text outputs are all-gathered over the CP group.
+#: text outputs are all-gathered over the CP group. ``--cp-kernel const-max-nosplit`` writes ``0``.
 JOINT_RING_TEXT_SPLIT_ENV = "DIFFLET_NEURON_JOINT_RING_TEXT_SPLIT"
 _JOINT_RING_TEXT_SPLIT = os.environ.get(JOINT_RING_TEXT_SPLIT_ENV, "1").strip() != "0"
 
@@ -90,6 +93,7 @@ _CONSTMAX = os.environ.get("DIFFLET_EXP_ATTN_CONSTMAX") == "1"
 #: ``DIFFLET_NEURON_GATHER_KV_KERNEL=0`` keeps gather_kv CP on the graph path (all-gather, then the
 #: const-max attention op) where the gather-KV kernel would apply: const-max layers (above), bf16,
 #: d = 128, compiled, CP > 1. The kernel issues the all-gather itself, then attends.
+#: ``--cp-kernel graph`` writes ``0``.
 GATHER_KV_KERNEL_ENV = "DIFFLET_NEURON_GATHER_KV_KERNEL"
 _GATHER_KV_KERNEL = os.environ.get(GATHER_KV_KERNEL_ENV, "1").strip() != "0"
 

@@ -1,0 +1,14 @@
+# CP-kernel eval 2026-12-05 (LTX-2 512x768x121, 50 steps, guidance 3.5; no CP kernel). Setup = the reference doc's (seed 42, same shape, steps, prompt, guidance);
+# the variants differ only in the optimization flags. Run one cell: seqx.sh <devices> <model> <variant> (README.md).
+# A is only the baseline when run from a tree whose attention_cte uses the Vector Engine exp (main has no switch).
+# TeaCache: B, C1, C2 use --teacache-cadence 2 (the earlier doc's E2); B_E1, C1_E1, C2_E1 use --teacache-online-delta 0.6 (E1).
+description: LTX-2 512x768x121, 50 steps, guidance 3.5; no CP kernel
+metrics: [e2e_warm, dit_step, memory, quality]
+recipes: [ltx_2]
+variants:
+  A:  {args: {revision: "64f65d09e0b76c96202b5bc09997673184cf9b5d", steps: 50, guidance-scale: 3.5, negative-prompt: false, attention: cte}}
+  B:  {args: {revision: "64f65d09e0b76c96202b5bc09997673184cf9b5d", steps: 50, guidance-scale: 3.5, negative-prompt: false, quant: mxfp8, attention: const-max, teacache-cadence: 2}}
+  B_E1:  {args: {revision: "64f65d09e0b76c96202b5bc09997673184cf9b5d", steps: 50, guidance-scale: 3.5, negative-prompt: false, quant: mxfp8, attention: const-max, teacache-online-delta: 0.6}}
+order: sequential
+repeats: 2
+quality_ref: none   # dump only; scored offline against the CPU fp32 reference and against A/B

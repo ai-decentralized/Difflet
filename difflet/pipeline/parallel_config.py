@@ -26,6 +26,68 @@ def cfg_cp_composable(backend: str | None = None) -> bool:
 # this rather than re-declaring the list.
 CP_MODES: tuple[str, ...] = ("gather_kv", "ring", "ulysses")
 
+# ``--cp-kernel``: what runs the CP attention of a mode on the neuron backend. Single source of
+# truth for the CLI and serve parsers, like CP_MODES.
+CP_KERNELS: tuple[str, ...] = ("graph", "loop", "running-max", "const-max", "const-max-nosplit")
+# The switches the neuron attention module reads once, at its import. Repeated here as strings
+# because the CLI must not import a backend module; test_neuron_gather_kv_kernel.py pins them
+# to the module's names.
+CP_KERNEL_ENVS: tuple[str, ...] = (
+    "DIFFLET_NEURON_GATHER_KV_KERNEL",
+    "DIFFLET_NEURON_RING_KERNEL",
+    "DIFFLET_NEURON_RING_CONSTMAX",
+    "DIFFLET_NEURON_JOINT_RING_KERNEL",
+    "DIFFLET_NEURON_JOINT_RING_TEXT_SPLIT",
+)
+_JOINT_RING_MODELS = frozenset({"qwen_image", "hunyuan_video", "hunyuan_video_15"})
+# (cp_mode, kernel) -> (the switches written "0", the model types whose attention calls the
+# kernel; None: any model the mode runs on). Ulysses has no row: it has no CP kernel.
+_CP_KERNEL_TABLE: dict[tuple[str, str], tuple[tuple[str, ...], frozenset[str] | None]] = {
+    ("gather_kv", "graph"): (("DIFFLET_NEURON_GATHER_KV_KERNEL",), None),
+    ("gather_kv", "const-max"): ((), _JOINT_RING_MODELS | {"wan"}),
+    ("ring", "loop"): (("DIFFLET_NEURON_RING_KERNEL",), None),
+    ("ring", "running-max"): (("DIFFLET_NEURON_RING_CONSTMAX",), frozenset({"wan", "flux"})),
+    ("ring", "const-max"): ((), _JOINT_RING_MODELS | {"wan", "flux"}),
+    ("ring", "const-max-nosplit"): (("DIFFLET_NEURON_JOINT_RING_TEXT_SPLIT",), _JOINT_RING_MODELS),
+}
+
+
+def cp_kernel_switches(
+    kernel: str, *, model_type: str | None, cp_mode: str, cp_degree: int, const_max: bool
+) -> dict[str, str]:
+    """The value of every ``CP_KERNEL_ENVS`` switch for ``--cp-kernel kernel``: all five, so an
+    ambient one cannot change what the flag names. ``ValueError`` with the user-facing message
+    when the value does not apply to the CP degree, the mode, the model or ``--attention``."""
+    if cp_degree <= 1:
+        raise ValueError(
+            f"--cp-kernel {kernel} needs context parallelism (--cp-degree > 1): at CP 1 no "
+            "context-parallel attention runs."
+        )
+    if (cp_mode, kernel) not in _CP_KERNEL_TABLE:
+        allowed = [name for mode, name in _CP_KERNEL_TABLE if mode == cp_mode]
+        if not allowed:
+            raise ValueError(
+                f"--cp-kernel {kernel} does not apply to --cp-mode ulysses: Ulysses attention "
+                "has no CP kernel (each rank runs an ordinary attention kernel on its head shard)."
+            )
+        raise ValueError(
+            f"--cp-kernel {kernel} does not apply to --cp-mode {cp_mode}; with --cp-mode "
+            f"{cp_mode} choose one of: {', '.join(allowed)}."
+        )
+    zeroed, models = _CP_KERNEL_TABLE[(cp_mode, kernel)]
+    if models is not None and model_type not in models:
+        raise ValueError(
+            f"--cp-kernel {kernel} with --cp-mode {cp_mode} is not available for {model_type}; "
+            f"models with it: {', '.join(sorted(models))}."
+        )
+    if (cp_mode, kernel) == ("gather_kv", "const-max") and not const_max:
+        raise ValueError(
+            "--cp-kernel const-max with --cp-mode gather_kv is the gather-KV const-max kernel: "
+            "it needs --attention const-max (--cp-kernel graph is the path that runs with cte "
+            "or mx_attention)."
+        )
+    return {name: "0" if name in zeroed else "1" for name in CP_KERNEL_ENVS}
+
 
 @dataclass(frozen=True)
 class DiffletParallelConfig:

@@ -187,6 +187,22 @@ def test_difflet_serve_maps_attention(monkeypatch):
     assert options_from_args(calls[1]).attention == "const-max"
 
 
+def test_difflet_serve_maps_cp_kernel(monkeypatch):
+    calls = []
+    monkeypatch.setattr("difflet.cli.serve.run", calls.append)
+    cli_main = importlib.import_module("difflet.cli.main")
+
+    cli_main.main(["serve", "--model-id", "black-forest-labs/FLUX.1-dev"])
+    cli_main.main(["serve", "--model-id", "black-forest-labs/FLUX.1-dev",
+                   "--cp-mode", "ring", "--cp-kernel", "loop"])
+
+    assert options_from_args(calls[0]).cp_kernel is None
+    assert options_from_args(calls[1]).cp_kernel == "loop"
+    with pytest.raises(SystemExit):  # the CLI's choices, not a free string
+        cli_main.main(["serve", "--model-id", "black-forest-labs/FLUX.1-dev",
+                       "--cp-kernel", "ring"])
+
+
 def test_difflet_serve_maps_quant(monkeypatch):
     calls = []
     monkeypatch.setattr("difflet.cli.serve.run", calls.append)

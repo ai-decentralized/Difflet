@@ -1,6 +1,6 @@
 # HunyuanVideo 1.5 on CUDA
 
-Experimental single-GPU BF16 text-to-video for
+Single-GPU BF16 text-to-video for
 `hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v`, through Difflet's GPU
 application, Python API, CLI and resident HTTP server. It is separate from the Trainium
 HunyuanVideo 1.5 path and from the original HunyuanVideo; support does not carry over
@@ -35,11 +35,14 @@ the registry's Trainium layout (TP2 × CFG2) is used and refused. Set
 Each loaded application has one shape and generates one prompt at a time. Height and width
 must be multiples of 16, and frames `4n+1`. Defaults are 480×848×121, 50 steps, guidance 6
 and 24 fps. Classifier-free guidance runs its two branches one after the other on the same
-GPU. Negative prompts work through `difflet run --negative-prompt`, `--requests` batches,
-`--dp` runs, the Python API and the server.
+GPU, or one branch per GPU with [`--cfg-parallel`](#cfg-parallel-on-two-gpus). Negative
+prompts work through `difflet run --negative-prompt`, `--requests` batches, `--dp` runs, the
+Python API and the server.
 
-Image-to-video, the 720p checkpoints, CFG-parallel, TP/CP/SP, TeaCache, host VAE, TAEF1 and
-shape buckets are not supported. DP replicas have not been measured.
+Image-to-video, the 720p checkpoints, TP/CP/SP, TeaCache, host VAE, TAEF1 and
+shape buckets are not supported. `difflet run --dp 2 --requests` ran four requests on two
+H200 141 GB, each output identical to the same request on one card, with generation 1.99×
+faster than on one card.
 
 ## How it runs
 
@@ -60,6 +63,28 @@ shape buckets are not supported. DP replicas have not been measured.
 - **Decoding.** Diffusers' native VAE tiles: 256 px with 25% overlap, which keeps a 121-frame
   decode on one GPU. Tiled and untiled decodes differ slightly; compare outputs with the same
   decoder settings.
+
+## CFG-parallel on two GPUs
+
+`difflet run --cfg-parallel` runs the two classifier-free guidance branches of each step on two
+GPUs, one branch per GPU, and all-gathers the two predictions before the guidance step;
+`difflet run` relaunches itself under `torchrun`. From Python, start two processes with
+`torchrun --nproc_per_node=2` and pass
+`DiffletParallelConfig(tp_degree=1, cfg_parallel_enabled=True)`. `difflet serve` refuses
+`--cfg-parallel`. A request at guidance scale 1 has one branch: each GPU runs it whole, so it
+is not faster.
+
+One GPU already runs the two branches as two batch-1 transformer calls, and under
+CFG-parallel each GPU runs its branch the same way, so the output is bit-identical to one
+GPU's.
+
+Checked with `difflet run --requests` on two RTX PRO 6000 Blackwell Server Edition 96 GB,
+torch 2.11.0 (CUDA 12.8), Diffusers 0.38.0, in eager mode, checkpoint revision
+`286be7ce72277246578a3e3cc2487e95ddae5bcf`: four 480×848×121 requests, 50 steps, guidance 6,
+seeds 0–3, one with a negative prompt. Every video tensor under `--cfg-parallel` is
+bit-identical to one GPU's. The median generation time of the three requests after the first
+falls from 411.5 s on one GPU to 212.0 s on two (1.94×), prompt encoding and decoding
+included. Not run on a GPU: `--torch-compile` with `--cfg-parallel`.
 
 ## Matched comparison with vLLM-Omni
 

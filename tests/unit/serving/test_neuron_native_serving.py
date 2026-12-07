@@ -424,6 +424,101 @@ def test_a_rank_refuses_an_attention_kernel_the_profile_does_not_name(
             native.check_attention_kernel(profile)
 
 
+# ------------------------------------------------------------------ --cp-kernel
+
+
+def _cp_kernel_profile(model_id: str, cp_kernel: str | None, **options):
+    options = {"tp_degree": 2, "cp_degree": 2, **options}
+    return resolve_serving_model(
+        ServeOptions(model_id=model_id, cp_kernel=cp_kernel, **options)).profile
+
+
+@pytest.fixture
+def kernel_env(monkeypatch):
+    """The five switches, unset now and restored after the code under test assigns them."""
+    from difflet.pipeline.parallel_config import CP_KERNEL_ENVS
+
+    for name in (*CP_KERNEL_ENVS, CONSTMAX_ENV):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    return CP_KERNEL_ENVS
+
+
+def test_cp_kernel_enters_the_identity_and_its_absence_keeps_it(on_neuron, monkeypatch):
+    monkeypatch.setenv("NEURON_RT_VISIBLE_CORES", "0-3")
+    seen = []
+    real = native.CompileArtifactIdentity.from_cache_inputs
+    monkeypatch.setattr(native.CompileArtifactIdentity, "from_cache_inputs",
+                        staticmethod(lambda inputs: seen.append(dict(inputs)) or real(inputs)))
+
+    for cp_kernel in ("loop", None):
+        native.native_runtime_plan(_cp_kernel_profile(WAN21, cp_kernel, cp_mode="ring"),
+                                   native._spec("wan"), "a")
+
+    assert seen[0].pop("cp_kernel") == "loop"
+    assert seen[0] == seen[1]
+
+
+@pytest.mark.parametrize("model_id, cp_kernel, options, phrase", [
+    (QWEN, "graph", {"cp_degree": 1}, "needs context parallelism"),
+    (WAN21, "const-max", {}, "it needs --attention const-max"),
+    (FLUX, "const-max", {"attention": "const-max"}, "is not available for flux"),
+    ("MiniMaxAI/MiniMax-H3", "loop", {"cp_mode": "ulysses"},
+     "Ulysses attention has no CP kernel"),
+])
+def test_cp_kernel_is_refused_at_profile_resolution_where_it_does_not_apply(
+        on_neuron, model_id, cp_kernel, options, phrase):
+    with pytest.raises(DiffletServingError, match=phrase):
+        _cp_kernel_profile(model_id, cp_kernel, **options)
+
+
+def test_cp_kernel_is_refused_off_the_native_backend(monkeypatch):
+    monkeypatch.setattr(model_registry, "current_backend", lambda: "trainium")
+    monkeypatch.setattr("difflet.backends.registry.current_backend", lambda: "trainium")
+
+    with pytest.raises(DiffletServingError, match="--cp-kernel runs on the native neuron backend"):
+        _cp_kernel_profile(WAN21, "graph")
+
+
+def test_the_parent_exports_the_cp_kernel_switches_and_keeps_ambient_ones_without_the_flag(
+        on_neuron, monkeypatch, kernel_env):
+    import os
+
+    for name in kernel_env:
+        monkeypatch.setenv(name, "0")
+    native.export_attention_environment(_cp_kernel_profile(WAN21, None, cp_mode="ring"))
+    assert [os.environ[name] for name in kernel_env] == ["0"] * 5
+
+    for profile, want in [
+        (_cp_kernel_profile(WAN21, "running-max", cp_mode="ring"), ["1", "1", "0", "1", "1"]),
+        (_cp_kernel_profile(HV, "const-max-nosplit", cp_mode="ring"), ["1", "1", "1", "1", "0"]),
+        (_cp_kernel_profile(WAN21, "graph"), ["0", "1", "1", "1", "1"]),
+        # last: it exports DIFFLET_EXP_ATTN_CONSTMAX=1, which a cte profile after it refuses
+        (_cp_kernel_profile(WAN21, "const-max", attention="const-max"), ["1"] * 5),
+    ]:
+        native.export_attention_environment(profile)
+        assert [os.environ[name] for name in kernel_env] == want
+
+
+def test_a_rank_refuses_cp_kernel_switches_the_profile_does_not_name(on_neuron, monkeypatch):
+    pytest.importorskip("torch")
+    from difflet.backends.neuron.ops_impl import attention as attention_module
+
+    monkeypatch.setattr(attention_module, "_CONSTMAX", False)
+    for name in ("_GATHER_KV_KERNEL", "_RING_KERNEL", "_RING_CONSTMAX", "_JOINT_RING_KERNEL",
+                 "_JOINT_RING_TEXT_SPLIT"):
+        monkeypatch.setattr(attention_module, name, True)
+    native.check_attention_kernel(_cp_kernel_profile(WAN21, "const-max", cp_mode="ring"))
+    loop = _cp_kernel_profile(WAN21, "loop", cp_mode="ring")
+    with pytest.raises(RuntimeError, match="read DIFFLET_NEURON_RING_KERNEL=1 but .* --cp-kernel "
+                                           "loop needs 0: .* before the rank imports it"):
+        native.check_attention_kernel(loop)
+    monkeypatch.setattr(attention_module, "_RING_KERNEL", False)
+    native.check_attention_kernel(loop)
+    # Without the flag the profile names no kernel: whatever the rank read is kept.
+    native.check_attention_kernel(_cp_kernel_profile(WAN21, None, cp_mode="ring"))
+
+
 # ------------------------------------------------------------------ MXFP8
 
 

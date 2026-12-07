@@ -182,14 +182,14 @@ scripts/cpu-gate.sh                              # CPU-host gate (no SDK, no GPU
 ```
 
 What the GPU flow supports: one request shape per process; data-parallel replicas (`--dp`,
-`serve --dp-degree`, one GPU each); CFG-parallel and context parallelism (`--cp-mode ulysses`
-or `gather_kv`) for Wan (`difflet run` only). Refused with a message naming the option: tensor
-and sequence parallelism, context parallelism for a model whose spec lists no `cp_modes` and
-ring attention, CP together with `--cfg-parallel`, bucketed `--shapes`, TeaCache except
-Qwen-Image's probe-free `--teacache-cadence`, TAEF1, `--host-vae`. Adding TP means implementing
-the tensor-parallel collectives in `backends/cuda/ops_impl/` and adding the mode to the
-platform's `parallel_modes`; adding CP for another model means listing its modes in its
-`ModelSpec.cp_modes` (and, for a joint text + image attention, implementing
+`serve --dp-degree`, one GPU each); CFG-parallel for Wan and HunyuanVideo 1.5, and context
+parallelism (`--cp-mode ulysses` or `gather_kv`) for Wan (`difflet run` only). Refused with a
+message naming the option: tensor and sequence parallelism, context parallelism for a model whose
+spec lists no `cp_modes` and ring attention, CP together with `--cfg-parallel`, bucketed
+`--shapes`, TeaCache except Qwen-Image's probe-free `--teacache-cadence`, TAEF1, `--host-vae`.
+Adding TP means implementing the tensor-parallel collectives in `backends/cuda/ops_impl/` and
+adding the mode to the platform's `parallel_modes`; adding CP for another model means listing its
+modes in its `ModelSpec.cp_modes` (and, for a joint text + image attention, implementing
 `joint_ulysses_attention`). The model files already express both through `difflet.ops`.
 
 Design points worth knowing:
@@ -272,7 +272,7 @@ mesh `{dp, cfg, cp, tp}` (tp innermost, dp outermost):
   HunyuanVideo) and Qwen-Image run a single forward pass and reject it. HunyuanVideo 1.5 is
   not guidance-distilled: its guider runs classifier-free guidance at 6.0 on every step, and
   `--cfg-parallel` (TP2 × CFG2) is its default layout on Trainium. On CUDA it runs both CFG
-  branches in sequence on one GPU, and `--cfg-parallel` is refused.
+  branches in sequence on one GPU, or one per GPU with `--cfg-parallel` (`difflet run` only).
 - `sp_enabled` — Megatron-style sequence parallelism: shards the otherwise-replicated
   norm/modulation/residual regions along the sequence axis across the *existing*
   tensor-parallel group (reduce-scatter replaces the row-parallel all-reduce). Adds no mesh
