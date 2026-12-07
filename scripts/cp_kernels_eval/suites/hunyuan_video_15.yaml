@@ -42,6 +42,14 @@ variants:
   C1t4x2c_E1: {args: {vae-cores: 1, attention: const-max, teacache-online-delta: 0.6, tp-degree: 4, cp-degree: 2, cp-mode: gather_kv, cfg-parallel: true}}
   C2t4x2c: {args: {vae-cores: 1, attention: const-max, teacache-cadence: 2, tp-degree: 4, cp-degree: 2, cp-mode: ring, cfg-parallel: true}}
   C2t4x2c_E1: {args: {vae-cores: 1, attention: const-max, teacache-online-delta: 0.6, tp-degree: 4, cp-degree: 2, cp-mode: ring, cfg-parallel: true}}
+  # Third batch (2026-12-07): the baselines at 16 cores (4 devices), the hardware of TP4 x CP2 x CFG2.
+  A16: {args: {vae-cores: 1, attention: cte, tp-degree: 16}}
+  B16: {args: {vae-cores: 1, attention: const-max, teacache-cadence: 2, tp-degree: 16}}
+  B16_E1: {args: {vae-cores: 1, attention: const-max, teacache-online-delta: 0.6, tp-degree: 16}}
+  # A and B at TP8 x CFG2: the other 16-core layout without CP.
+  A16c: {args: {vae-cores: 1, attention: cte, tp-degree: 8, cfg-parallel: true}}
+  B16c: {args: {vae-cores: 1, attention: const-max, teacache-cadence: 2, tp-degree: 8, cfg-parallel: true}}
+  B16c_E1: {args: {vae-cores: 1, attention: const-max, teacache-online-delta: 0.6, tp-degree: 8, cfg-parallel: true}}
 order: sequential
 repeats: 2
 quality_ref: none   # dump only; scored offline against the CPU fp32 reference and against A/B
