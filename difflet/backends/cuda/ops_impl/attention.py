@@ -236,21 +236,31 @@ def ulysses_attention(q, k, v, *, scale: float, causal: bool = False):
     )
 
 
-def _joint_attention(q_img, q_txt, image_k, image_v, text_k, text_v, *, scale, key_valid_len):
-    """One attention over ``[image ‖ text]`` on matching heads, split back into the two
-    streams. ``key_valid_len`` masks keys at index ``>= key_valid_len[b]`` for every query."""
-    q = torch.cat([q_img, q_txt], dim=2)
-    k = torch.cat([image_k, text_k], dim=2)
-    v = torch.cat([image_v, text_v], dim=2)
+def _joint_attention(
+    q_img, q_txt, image_k, image_v, text_k, text_v, *, scale, key_valid_len, text_first
+):
+    """One attention over ``[image ‖ text]`` (``[text ‖ image]`` with ``text_first``) on
+    matching heads, split back into the two streams. ``key_valid_len`` counts the valid keys
+    in ``[image ‖ text]`` order: keys past it are masked for every query, which in the
+    text-first order are the text's padding, between the text and the image."""
+    streams = [(q_img, image_k, image_v), (q_txt, text_k, text_v)]
+    if text_first:
+        streams.reverse()
+    q, k, v = (torch.cat(parts, dim=2) for parts in zip(*streams))
     mask = None
     if key_valid_len is not None:
         # The same keys are padding for every head and query, so a [B, 1, 1, S] mask that SDPA
         # broadcasts says it all; the bounds form would build a [B*H, S, S] one.
         keys = torch.arange(k.shape[2], device=k.device)
-        mask = keys < key_valid_len.to(k.device).view(-1, 1, 1, 1)
+        count = key_valid_len.to(k.device).view(-1, 1, 1, 1)
+        if text_first:
+            mask = (keys < count - image_k.shape[2]) | (keys >= text_k.shape[2])
+        else:
+            mask = keys < count
     out = attention(q, k, v, scale=scale, attention_mask=mask)
-    s_img = q_img.shape[2]
-    return out[:, :, :s_img], out[:, :, s_img:]
+    first = streams[0][0].shape[2]
+    lead, rest = out[:, :, :first], out[:, :, first:]
+    return (rest, lead) if text_first else (lead, rest)
 
 
 def joint_ulysses_attention(
@@ -264,6 +274,7 @@ def joint_ulysses_attention(
     scale: float,
     causal: bool = False,
     key_valid_len=None,
+    text_first: bool = False,
 ):
     """Ulysses context-parallel joint (text + image) attention: image sharded, text replicated.
 
@@ -281,9 +292,13 @@ def joint_ulysses_attention(
     sequence shard, and the text rows are all-gathered over heads, restoring the replication
     callers expect.
 
+    ``text_first`` attends ``[text ‖ image]`` instead, for a model whose one-GPU attention
+    joins the streams in that order (Qwen-Image): the softmax then sums every query's keys in
+    one GPU's order, so the result matches one GPU's bit for bit, not only up to rounding.
+
     ``key_valid_len`` (int ``[B]`` or None): valid keys per batch row in the joint
-    ``[image_full ‖ text]`` order, for a right-padded text stream (HunyuanVideo); keys at index
-    ``>= key_valid_len[b]`` are masked for every query. Non-causal only, as
+    ``[image_full ‖ text]`` order (with ``text_first`` too), for a right-padded text stream;
+    the text keys past it are masked for every query. Non-causal only, as
     ``ulysses_attention``.
     """
     if causal:
@@ -291,7 +306,15 @@ def joint_ulysses_attention(
 
     def joint(q_img, q_txt, k_img, v_img, k_txt, v_txt):
         return _joint_attention(
-            q_img, q_txt, k_img, v_img, k_txt, v_txt, scale=scale, key_valid_len=key_valid_len
+            q_img,
+            q_txt,
+            k_img,
+            v_img,
+            k_txt,
+            v_txt,
+            scale=scale,
+            key_valid_len=key_valid_len,
+            text_first=text_first,
         )
 
     cp = get_mesh_spec().cp
