@@ -246,6 +246,7 @@ def _ensure_builtin_models_registered() -> None:
     _register_builtin_qwen_image()
     _register_builtin_minimax_h3()
     _register_builtin_ltx_2()
+    _register_builtin_magi2()
 
 
 def _register_builtin_flux() -> None:
@@ -534,4 +535,43 @@ def _register_builtin_ltx_2() -> None:
         ),
     )
     class _LTX2Registration:
+        pass
+
+
+def _register_builtin_magi2() -> None:
+    def is_magi2(model_id: str) -> bool:
+        value = model_id.lower().replace("_", "-")
+        return "magi-2" in value or "magi2" in value
+
+    @register_model(
+        name="magi2",
+        # neuron only: the CLI (difflet/cli/orchestrators/magi2.py) runs one torchrun launch of 32
+        # ranks (cfg 2 x cp 16, one half trn2.48xlarge) through Magi2NeuronPipeline
+        # (difflet/backends/neuron/magi2/pipeline.py), every component on the device; it does not
+        # go through DiffletPipeline, and the factory builds that pipeline.
+        application_factory="difflet.backends.neuron.magi2.pipeline:create_magi2_pipeline",
+        hf_paths=("sand-ai/MAGI-2-preview",),
+        detector=is_magi2,
+        default_parallel=DiffletParallelConfig(cp_degree=16, cfg_parallel_enabled=True),
+        default_shape={"height": 512, "width": 896, "num_frames": 125},
+        capabilities=ModelCapabilities(
+            num_attention_heads=24,
+            is_distilled=False,  # true CFG over two branches (video 5.0, audio 7.0)
+            # The giga kernel's own CP over 16 ranks (the branch's KV gathered over the group).
+            supports_cp=True,
+            supports_sp=False,
+            cp_modes=frozenset({"gather_kv"}),
+        ),
+        backends=("neuron",),
+        # The DiT (preview/), the Qwen3.5 text encoder, TurboVAE and the Stable Audio Open decoder;
+        # not the full Wan VAE (vae/), which the T2VA path does not use.
+        download_patterns=(
+            "*.md",
+            "preview/*",
+            "text_encoder/*",
+            "turbo_vae/*",
+            "stable-audio-open-1.0/*",
+        ),
+    )
+    class _Magi2Registration:
         pass

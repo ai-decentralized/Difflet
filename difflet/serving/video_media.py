@@ -52,7 +52,7 @@ def encode_tensor_to_mp4(
     tensor: Any,
     path: str | Path,
     *,
-    fps: int,
+    fps: int | Fraction,
     layout: VideoTensorLayout,
     value_range: VideoValueRange,
     codec: str = "libx264",
@@ -66,6 +66,7 @@ def encode_tensor_to_mp4(
 
     The MP4 is silent unless ``audio`` is given: ``(1, 2, samples)`` stereo in [-1, 1] at
     ``audio_sample_rate``, trimmed or zero-padded to the video's duration and muxed as AAC.
+    ``fps`` is a positive int or a ``Fraction`` (MAGI-2: ``Fraction(25, 2)``).
 
     Supported model layouts intentionally cover the current T2V adapters:
 
@@ -78,7 +79,7 @@ def encode_tensor_to_mp4(
     """
 
     output_path = _validate_output_path(path)
-    fps = _validate_positive_int(fps, "fps")
+    fps = _validate_fps(fps)
     if not isinstance(codec, str) or not codec:
         raise ValueError("codec must be a non-empty string")
     if not isinstance(pixel_format, str) or not pixel_format:
@@ -123,7 +124,7 @@ def encode_tensor_to_mp4(
                 options["preset"] = preset
             if options:
                 stream.options = options
-            time_base = Fraction(1, fps)
+            time_base = 1 / Fraction(fps)
             for index, array in enumerate(frames):
                 frame = av.VideoFrame.from_ndarray(array, format="rgb24")
                 frame.pts = index
@@ -143,7 +144,7 @@ def encode_tensor_to_mp4(
         expected_width=width,
         expected_height=height,
         expected_num_frames=num_frames,
-        expected_fps=fps,
+        expected_fps=float(fps),
         audio_sample_rate=audio_sample_rate if samples is not None else None,
     )
 
@@ -428,6 +429,15 @@ def _validate_positive_int(value: Any, field_name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f"{field_name} must be a positive integer")
     return int(value)
+
+
+def _validate_fps(value: Any) -> int | Fraction:
+    """A positive integer, or a positive ``Fraction`` for rational rates such as 25/2."""
+    if isinstance(value, Fraction):
+        if value <= 0:
+            raise ValueError("fps must be a positive integer or a positive Fraction")
+        return value.numerator if value.denominator == 1 else value
+    return _validate_positive_int(value, "fps")
 
 
 def _validate_positive_finite_number(value: Any, field_name: str) -> float:
