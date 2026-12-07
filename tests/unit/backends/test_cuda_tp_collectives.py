@@ -187,7 +187,9 @@ def _mlp_layers(rank: int) -> None:
     def built(tp: int, **row_kwargs):
         mlp = _mlp(**row_kwargs)
         load_sharded_state_dict(mlp, weights, tp_size=tp, tp_rank=pm.get_tp_rank())
-        return mlp
+        # Frozen, as GpuComponent loads every model: on torch 2.9 an eager functional
+        # all-gather along a dim other than 0 cannot take a tensor that requires grad.
+        return mlp.requires_grad_(False)
 
     pm.init_parallel_mesh(MeshSpec())  # tp=1 in each process: the reference
     dense = built(1)
