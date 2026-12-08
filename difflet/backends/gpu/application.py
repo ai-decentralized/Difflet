@@ -109,6 +109,11 @@ class GpuComponent(torch.nn.Module):
     #: Warm-up passes under compile: a dynamo guard on a ``None`` argument can force a second
     #: compile, which is better taken at load than in the first request.
     warmup_passes_when_compiled: int = 1
+    #: Whether a context-parallel forward keeps BF16 GEMM partial sums in FP32
+    #: (``_forward_scope``). Off for a model whose GEMMs on its replicated inputs, which every
+    #: rank computes whole, one GPU reduces in BF16: there the switch itself would move the
+    #: rank away from one GPU.
+    cp_fp32_gemm_reductions: bool = True
 
     def __init__(self, config=None, *, device=None, dtype=None, torch_compile: bool = False):
         super().__init__()
@@ -171,8 +176,9 @@ class GpuComponent(torch.nn.Module):
         is one. With reduced-precision reductions off the rank keeps one GPU's kernel, and its
         rows are bit-identical to one GPU's; one GPU's own output does not change with the
         setting at Wan's shapes. Only the forward is scoped: encoders around it keep the
-        default."""
-        if self._mesh().cp == 1:
+        default. A component with ``cp_fp32_gemm_reductions`` off keeps the default in its
+        forward too."""
+        if self._mesh().cp == 1 or not self.cp_fp32_gemm_reductions:
             return contextlib.nullcontext()
         return _fp32_gemm_reductions()
 

@@ -17,11 +17,19 @@ Diffusers' building blocks keep the checkpoint layout, normalization and cast bo
 Difflet's projections and attention replace theirs. Eager single-sample blocks run the
 joint attention with packed QKV, Difflet's fused Q/K RMSNorm + RoPE op (``qk_norm_rope``)
 and cuDNN SDPA; compiled blocks attend each sample's valid token prefix.
+
+Context parallelism (``config.cp_degree > 1``): each process carries one contiguous block of
+the video tokens, with its rotary rows, through the blocks; the text context stays whole on
+every process. The joint attention attends the whole sequence across the CP group, by Ulysses
+(``joint_ulysses_attention``) or by all-gathering the video keys and values (``gather_kv``),
+with the same kernel choice as one GPU. The blocks' output is all-gathered before the output
+norm, so ``norm_out`` and ``proj_out`` see every token, as on one GPU.
 """
 
 from __future__ import annotations
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
@@ -43,7 +51,13 @@ from difflet.backends.cuda.hunyuan_video_15.qk_norm_rope import (
     fused_joint_qk_norm_rope,
     pack_rope_table,
 )
-from difflet.ops import ColumnParallelLinear, attention
+from difflet.ops import (
+    ColumnParallelLinear,
+    attention,
+    gather_from_tensor_model_parallel_region_with_dim,
+    get_cp_group,
+    joint_ulysses_attention,
+)
 
 
 def _bind_projections(module):
@@ -98,6 +112,60 @@ def _(query, key, value, lengths, scale):
     return torch.empty_like(query)
 
 
+def _context_parallel_attention(query, key, value, *, video: int, scale: float, mode: str):
+    """Joint attention on a context-parallel rank, ``[B, video + T, H, D]`` in and out.
+
+    The first ``video`` rows are this rank's block of the video tokens and the other ``T`` the
+    context, the same on every rank. ``ulysses`` hands the two streams to
+    ``joint_ulysses_attention``; ``gather_kv`` all-gathers the video keys and values over the
+    CP group and attends this rank's queries to ``[every video token | context]``. Either way
+    each query sees the keys one GPU's ``[video | context]`` attention sees, in the same order.
+    """
+    if mode == "ulysses":
+        streams = [
+            (t[:, :video].transpose(1, 2), t[:, video:].transpose(1, 2))
+            for t in (query, key, value)
+        ]
+        (q_img, q_txt), (k_img, k_txt), (v_img, v_txt) = streams
+        img, txt = joint_ulysses_attention(q_img, q_txt, k_img, v_img, k_txt, v_txt, scale=scale)
+        return torch.cat((img, txt), dim=2).transpose(1, 2)
+    video_kv = gather_from_tensor_model_parallel_region_with_dim(
+        torch.stack((key[:, :video], value[:, :video])), 2, process_group=get_cp_group()
+    )
+    key, value = (torch.cat((v, t[:, video:]), dim=1) for v, t in zip(video_kv, (key, value)))
+    return attention(
+        query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2), scale=scale
+    ).transpose(1, 2)
+
+
+@torch.library.custom_op("difflet_hv15::context_parallel_prefix_attention", mutates_args=())
+def context_parallel_prefix_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    lengths: torch.Tensor,
+    video: int,
+    scale: float,
+    mode: str,
+) -> torch.Tensor:
+    """``prefix_attention`` on a context-parallel rank: ``[B, S, H, D]`` in and out, this rank's
+    ``video`` rows then the context, and ``lengths`` (CPU int64) each sample's valid rows of
+    that. Each sample's valid prefix attends across the CP group; padded rows are zero. Opaque
+    to the compiler, like ``prefix_attention``, so the collectives run outside the graph."""
+    output = torch.zeros_like(query)
+    for index, length in enumerate(lengths.tolist()):
+        window = (slice(index, index + 1), slice(0, length))
+        output[window] = _context_parallel_attention(
+            query[window], key[window], value[window], video=video, scale=scale, mode=mode
+        )
+    return output
+
+
+@context_parallel_prefix_attention.register_fake
+def _(query, key, value, lengths, video, scale, mode):
+    return torch.empty_like(query)
+
+
 class _AttentionProcessor:
     def __call__(
         self,
@@ -126,7 +194,7 @@ class _AttentionProcessor:
             query, key, value = (
                 torch.cat(pair, dim=1) for pair in ((query, cq), (key, ck), (value, cv))
             )
-        result = self._attend(query, key, value, attn.scale, attention_mask)
+        result = self._attend(query, key, value, attn.scale, attention_mask, hidden_states.shape[1])
         result = result.flatten(2, 3).to(query.dtype)
         if encoder_hidden_states is None:
             return attn.to_out[1](attn.to_out[0](result))
@@ -136,7 +204,7 @@ class _AttentionProcessor:
         return attn.to_out[1](attn.to_out[0](result)), attn.to_add_out(context)
 
     @staticmethod
-    def _attend(query, key, value, scale, attention_mask):
+    def _attend(query, key, value, scale, attention_mask, video):
         """[B, S, H, D] in and out; masked key bias, then zeroed invalid query rows."""
         result = attention(
             query.transpose(1, 2),
@@ -154,10 +222,19 @@ class _AttentionProcessor:
 
 
 class _PrefixAttentionProcessor(_AttentionProcessor):
-    """Joint DiT attention over each sample's valid prefix; ``attention_mask`` is lengths."""
+    """Joint DiT attention over each sample's valid prefix; ``attention_mask`` is lengths.
 
-    @staticmethod
-    def _attend(query, key, value, scale, lengths):
+    With a ``cp_mode`` the blocks run context-parallel: ``video`` is this rank's block of the
+    video tokens and ``lengths`` count this rank's rows."""
+
+    def __init__(self, cp_mode: str | None = None):
+        self.cp_mode = cp_mode
+
+    def _attend(self, query, key, value, scale, lengths, video):
+        if self.cp_mode is not None:
+            return context_parallel_prefix_attention(
+                query, key, value, lengths, video, scale, self.cp_mode
+            )
         return prefix_attention(
             query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2), lengths, scale
         ).transpose(1, 2)
@@ -196,7 +273,8 @@ class _JointAttentionProcessor(_PrefixAttentionProcessor):
     ``pack_rope_table`` and ``attention_mask`` is ``None`` (every context token kept is
     valid). Any other call takes the prefix path. Sequence: one QKV GEMM per stream,
     the fused joint RMSNorm/RoPE/cat op, cuDNN-only SDPA on ``[B, H, S, D]`` views,
-    flatten, cast, split, output projections.
+    flatten, cast, split, output projections. Under context parallelism the SDPA call is
+    ``_context_parallel_attention``'s, still cuDNN-only.
     """
 
     def __call__(
@@ -233,17 +311,23 @@ class _JointAttentionProcessor(_PrefixAttentionProcessor):
             image_rotary_emb[2],
             attn.norm_q.eps,
         )
+        scale = 1.0 / (head_dim**0.5)
         with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
-            result = F.scaled_dot_product_attention(
-                query.permute(0, 2, 1, 3),
-                key.permute(0, 2, 1, 3),
-                value.permute(0, 2, 1, 3),
-                attn_mask=None,
-                dropout_p=0.0,
-                is_causal=False,
-                scale=1.0 / (head_dim**0.5),
-                enable_gqa=False,
-            ).permute(0, 2, 1, 3)
+            if self.cp_mode is not None:
+                result = _context_parallel_attention(
+                    query, key, value, video=hidden_states.shape[1], scale=scale, mode=self.cp_mode
+                )
+            else:
+                result = F.scaled_dot_product_attention(
+                    query.permute(0, 2, 1, 3),
+                    key.permute(0, 2, 1, 3),
+                    value.permute(0, 2, 1, 3),
+                    attn_mask=None,
+                    dropout_p=0.0,
+                    is_causal=False,
+                    scale=scale,
+                    enable_gqa=False,
+                ).permute(0, 2, 1, 3)
         result = result.flatten(2, 3).to(query.dtype)
         context_len = encoder_hidden_states.shape[1]
         result, context = result.split_with_sizes(
@@ -301,8 +385,9 @@ class HunyuanVideo15Transformer3DModel(nn.Module):
                 for _ in range(config.num_layers)
             ]
         )
+        cp_mode = config.cp_mode if config.cp_degree > 1 else None
         for block in self.transformer_blocks:
-            block.attn.set_processor(_JointAttentionProcessor())
+            block.attn.set_processor(_JointAttentionProcessor(cp_mode))
         self.norm_out = AdaLayerNormContinuous(inner, inner, elementwise_affine=False, eps=1e-6)
         self.proj_out = nn.Linear(inner, config.out_channels)
         _bind_projections(self)
@@ -331,6 +416,28 @@ class HunyuanVideo15Transformer3DModel(nn.Module):
                     module.bias = nn.Parameter(b, requires_grad=False)
                 attn.register_buffer(prefix + "_weight", weight, persistent=False)
                 attn.register_buffer(prefix + "_bias", bias, persistent=False)
+
+    def _shard_video(self, hidden_states, rope, lengths):
+        """This context-parallel rank's block of the video tokens, its rotary rows and its
+        rows' valid lengths (one GPU's minus the other ranks' video tokens)."""
+        cp = self.config.cp_degree
+        if cp == 1:
+            return hidden_states, rope, lengths
+        video = hidden_states.shape[1]
+        local = video // cp  # the config refuses a token count cp does not divide
+        start = dist.get_rank(get_cp_group()) * local
+        return (
+            hidden_states.narrow(1, start, local).contiguous(),
+            tuple(t.narrow(0, start, local) for t in rope),
+            lengths - (video - local),
+        )
+
+    def _gather_video(self, hidden_states):
+        if self.config.cp_degree == 1:
+            return hidden_states
+        return gather_from_tensor_model_parallel_region_with_dim(
+            hidden_states, 1, process_group=get_cp_group()
+        )
 
     def _joint_attention_ready(self, hidden_states):
         """Projections packed at load (eager, on a supported device) and one sample."""
@@ -391,6 +498,7 @@ class HunyuanVideo15Transformer3DModel(nn.Module):
         # Valid tokens lead every sample by construction, so per-sample prefix lengths (one
         # host sync per DiT call) replace an S-sized key bias.
         lengths = valid.sum(dim=1).cpu()
+        hidden_states, rope, lengths = self._shard_video(hidden_states, rope, lengths)
         if self._joint_attention_ready(hidden_states):
             # Keep only the sample's valid context tokens (then all valid, so no mask) and
             # pack one RoPE table per forward.
@@ -402,6 +510,7 @@ class HunyuanVideo15Transformer3DModel(nn.Module):
         else:
             for block in self.transformer_blocks:
                 hidden_states, context = block(hidden_states, context, temb, lengths, rope)
+        hidden_states = self._gather_video(hidden_states)
         output = self.proj_out(self.norm_out(hidden_states, temb))
         output = output.reshape(batch, frames, height, width, -1).permute(0, 4, 1, 2, 3)
         return Transformer2DModelOutput(sample=output) if return_dict else (output,)

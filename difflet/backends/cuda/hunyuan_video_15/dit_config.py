@@ -36,6 +36,10 @@ class HunyuanVideo15DiTConfig:
     text_2_seq_len: int = 256
     image_tokens: int = 729
     torch_dtype: torch.dtype = torch.bfloat16
+    #: Context parallelism: the video tokens split over ``cp_degree`` processes, attending in
+    #: ``cp_mode`` (``ulysses`` or ``gather_kv``; the spec's ``cp_modes``).
+    cp_degree: int = 1
+    cp_mode: str = "ulysses"
 
     def __post_init__(self):
         # The one owner of the resident shape: the application builds this config before any
@@ -53,6 +57,15 @@ class HunyuanVideo15DiTConfig:
                 "HunyuanVideo 1.5 supports patch size 1 with RMSNorm Q/K normalization only"
             )
         self.rope_axes_dim = tuple(self.rope_axes_dim)
+        tokens = self.latent_frames * self.latent_height * self.latent_width
+        if tokens % self.cp_degree:
+            raise ValueError(
+                f"HunyuanVideo 1.5 context parallelism splits the video tokens evenly over "
+                f"--cp-degree {self.cp_degree}, but {self.height}x{self.width}x{self.num_frames} "
+                f"has {tokens} (frames {self.latent_frames} x height {self.latent_height} x width "
+                f"{self.latent_width} after the VAE): pick a shape whose token count divides by "
+                "the CP degree"
+            )
 
     @property
     def latent_height(self):
