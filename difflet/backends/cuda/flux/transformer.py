@@ -3,10 +3,11 @@
 The module is the backend-neutral ``NeuronFluxTransformer2DModel``, whose
 ``difflet.ops`` calls bind to the selected backend at import time. It is built on the
 meta device, materialized in the requested dtype, and filled from the diffusers
-``transformer/`` safetensors through ``convert_flux_hf_state_dict``; each rank keeps its
-tensor-parallel shards (at tp=1 the full tensors load as they are). Under ``torchrun`` with
-``--tp-degree N`` the modeling's Megatron layers run their collectives over the TP group, and
-``--sp`` shards the image stream of the double-stream blocks across it.
+``transformer/`` safetensors through ``convert_flux_hf_state_dict`` (``get_state_dict``); the
+base class keeps each rank's tensor-parallel shards (at tp=1 the full tensors load as they
+are). Under ``torchrun`` with ``--tp-degree N`` the modeling's Megatron layers run their
+collectives over the TP group, and ``--sp`` shards the image stream of the double-stream blocks
+across it.
 
 ``FluxDiTAdapter`` gives the application the call signature ``FluxPipeline`` uses for
 its transformer (ids instead of a rope tensor, optional guidance, ``return_dict``),
@@ -21,8 +22,6 @@ import torch
 from diffusers.models.modeling_outputs import Transformer2DModelOutput
 
 from difflet.backends._torch_megatron.checkpoint import build_weight_map
-from difflet.backends._torch_megatron.weights import load_sharded_state_dict
-from difflet.backends.cuda.ops_impl import parallel_mesh
 from difflet.backends.gpu.application import GpuComponent
 from difflet.layers.embeddings import FluxPosEmbed
 from difflet.models.flux.dit_config import FluxDiTConfig
@@ -65,7 +64,9 @@ class CudaFluxTransformerApplication(GpuComponent):
             module = NeuronFluxTransformer2DModel(self.dit_config)
         return module
 
-    def load_weights(self, module: torch.nn.Module) -> None:
+    def get_state_dict(self) -> dict[str, torch.Tensor]:
+        """The full checkpoint under the modeling's names; the base class keeps this rank's
+        shards of it."""
         from safetensors.torch import load_file
 
         from difflet.models.flux.modeling_flux import convert_flux_hf_state_dict
@@ -74,20 +75,14 @@ class CudaFluxTransformerApplication(GpuComponent):
         state: dict[str, torch.Tensor] = {}
         for path in sorted(set(build_weight_map(self.model_path).values())):
             state.update(load_file(path))
-        # ``clone=False``: the untouched tensors are aliased, not copied
-        # (``load_state_dict`` copies them into the parameters), so the host holds
-        # the checkpoint once plus the split ``proj_out`` slices.
-        converted = convert_flux_hf_state_dict(
+        # ``clone=False``: the untouched tensors are aliased, not copied (the load copies them
+        # into the parameters), so the host holds the checkpoint once plus the split
+        # ``proj_out`` slices; the fused ``proj_out`` tensors go with ``state`` on return.
+        return convert_flux_hf_state_dict(
             state,
             num_single_layers=int(cfg.num_single_layers),
             inner_dim=cfg.inner_dim,
             clone=False,
-        )
-        del state  # frees the fused ``proj_out`` tensors the split copies replaced
-        # Each parameter keeps this rank's slice along the dim its layer declares; the
-        # replicated ones (norms, biases of row-parallel layers) load whole.
-        load_sharded_state_dict(
-            module, converted, tp_size=self._mesh().tp, tp_rank=parallel_mesh.get_tp_rank()
         )
 
     def apply_load_time_swaps(self, module: torch.nn.Module) -> None:
