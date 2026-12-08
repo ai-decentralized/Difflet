@@ -134,6 +134,15 @@ def test_tp_collectives_without_a_process_group_name_the_fix():
             fn(t)
 
 
+def test_scatter_takes_an_int_rank_and_refuses_a_tensor_rank():
+    # As on the neuron and TPU backends: a tensor rank would need a host sync.
+    pm.init_parallel_mesh(MeshSpec(tp=2))
+    t = torch.arange(8.0).reshape(2, 4)
+    assert torch.equal(C.scatter_to_process_group_spmd(t, 1, 1), t[:, 2:])
+    with pytest.raises(TypeError, match="must be a Python int"):
+        C.scatter_to_process_group_spmd(t, 1, torch.tensor(1))
+
+
 def test_world_size_one_creates_no_process_group(monkeypatch):
     def _no_new_group(*a, **kw):
         raise AssertionError("world size 1 must not create a torch.distributed group")

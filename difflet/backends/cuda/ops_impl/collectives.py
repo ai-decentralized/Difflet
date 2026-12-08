@@ -193,13 +193,22 @@ def gather_from_tensor_model_parallel_region_with_dim(tensor, gather_dim: int, p
 
 
 def scatter_to_process_group_spmd(tensor, partition_dim: int, rank, process_group=None):
-    """Take this rank's slice along ``partition_dim`` — local narrow, no collective."""
+    """Take this rank's slice along ``partition_dim`` — local narrow, no collective.
+
+    ``rank`` is a Python int: one process runs one rank, and ``SPMDRank.get_rank()`` returns
+    one. With ``process_group=None`` (the TP group) it may be the global rank, mapped to its TP
+    coordinate; with an explicit group it is the caller's coordinate in that group."""
     group = get_tp_groups() if process_group is None else process_group
     group_size = _group_size(group)
     if group_size == 1:
         return tensor
     if isinstance(rank, torch.Tensor):
-        rank = int(rank.item())
+        # As on the neuron and TPU backends: a tensor rank would need a host sync here, and a
+        # graph break under torch.compile.
+        raise TypeError(
+            "the CUDA backend runs one process per rank, so the scatter rank must be a Python "
+            "int (SPMDRank.get_rank() returns one); got a tensor"
+        )
     if process_group is None:
         # Model code passes the global rank (SPMDRank.get_rank()); the TP shard is its
         # TP coordinate, which a TP-local rank already is (tp is the innermost axis).
