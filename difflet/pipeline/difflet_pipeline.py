@@ -264,8 +264,9 @@ _TP_REDUCE_LEGACY: dict[str, str | None] = {
     "flux": None,  # bf16 DiT, fp32 T5/CLIP
     "wan": None,  # bf16 DiT, fp32 umT5
 }
-# Trainium models whose artifacts --tp-reduce-dtype does not change.
-_TP_REDUCE_UNAFFECTED: frozenset[str] = frozenset({"minimax_h3", "hunyuan_video_15"})
+# Built-in models whose artifacts --tp-reduce-dtype does not change (MAGI-2: neuron only, TP 1,
+# not built through DiffletPipeline).
+_TP_REDUCE_UNAFFECTED: frozenset[str] = frozenset({"minimax_h3", "hunyuan_video_15", "magi2"})
 
 
 def _tp_reduce_cache_kwargs(application_kwargs: dict[str, Any], model_name: str | None) -> dict:

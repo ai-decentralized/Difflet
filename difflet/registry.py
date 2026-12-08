@@ -552,7 +552,10 @@ def _register_builtin_magi2() -> None:
         application_factory="difflet.backends.neuron.magi2.pipeline:create_magi2_pipeline",
         hf_paths=("sand-ai/MAGI-2-preview",),
         detector=is_magi2,
-        default_parallel=DiffletParallelConfig(cp_degree=16, cfg_parallel_enabled=True),
+        # Checked for the neuron mesh, where cfg x cp compose: the registry loads on every host,
+        # and on the others (which require_backend refuses) this layout does not validate.
+        default_parallel=DiffletParallelConfig(cp_degree=16, cfg_parallel_enabled=True,
+                                               backend="neuron"),
         default_shape={"height": 512, "width": 896, "num_frames": 125},
         capabilities=ModelCapabilities(
             num_attention_heads=24,

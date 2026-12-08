@@ -48,7 +48,11 @@ def test_delta_rule_matches_transformers_on_padded_prompt():
     ref_rule = pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5").torch_chunk_gated_delta_rule
     n, length = 70, 128
     q, k, v, g, beta = _inputs(length)
-    ref, _ = ref_rule(q[:, :n], k[:, :n], v[:, :n], g=g[:, :n], beta=beta[:, :n],
+    # Each q/k head serves v_heads // k_heads consecutive value heads. transformers 5.24's
+    # reference repeats them itself, older ones (5.20, the cuda lock) expect the caller to.
+    group = v.shape[2] // k.shape[2]
+    ref_q, ref_k = (x[:, :n].repeat_interleave(group, dim=2) for x in (q, k))
+    ref, _ = ref_rule(ref_q, ref_k, v[:, :n], g=g[:, :n], beta=beta[:, :n],
                       use_qk_l2norm_in_kernel=True)
     # The padding rows repeat one token, the case that made the unmasked chunk system blow up.
     for x in (q, k, v, g, beta):

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import InitVar, asdict, dataclass
 
 from difflet.pipeline.parallel_mesh import MeshSpec
 
@@ -111,6 +111,9 @@ class DiffletParallelConfig:
     Context parallelism and CFG parallelism compose on mesh backends (``cfg_cp_composable``):
     the CFG branches and the CP shards are separate mesh axes, ``world = tp x cp x cfg``. On
     other backends both consume the same data-parallel lanes and are mutually exclusive.
+    ``backend`` (init-only, not stored) names the backend that rule is checked for; it defaults
+    to the active one. A registry default for a model that runs on one mesh backend names it,
+    because the registry loads on every host (MAGI-2: cfg 2 x cp 16, neuron only).
 
     ``sp_enabled`` turns on **Megatron-style sequence parallelism**: the
     otherwise-replicated norm / modulation / residual regions are sharded along
@@ -129,15 +132,16 @@ class DiffletParallelConfig:
     cp_mode: str = "gather_kv"
     sp_enabled: bool = False
     dp_degree: int = 1
+    backend: InitVar[str | None] = None
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, backend: str | None) -> None:
         if self.tp_degree < 1:
             raise ValueError("tp_degree must be >= 1")
         if self.cp_degree < 1:
             raise ValueError("cp_degree must be >= 1")
         if self.dp_degree < 1:
             raise ValueError("dp_degree must be >= 1")
-        if self.cp_degree > 1 and self.cfg_parallel_enabled and not cfg_cp_composable():
+        if self.cp_degree > 1 and self.cfg_parallel_enabled and not cfg_cp_composable(backend):
             raise ValueError("cp_degree > 1 and cfg_parallel_enabled are mutually exclusive "
                              "on this backend (they compose on the neuron mesh)")
         if self.cp_mode not in CP_MODES:
