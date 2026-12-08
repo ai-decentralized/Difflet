@@ -30,6 +30,7 @@ from difflet.backends.gpu.policy import (
     guidance_scale_2_refusal,
     is_set,
     parallel_mode_label,
+    tensor_parallel_refusal,
     ulysses_heads_refusal,
     unsupported_parallel,
 )
@@ -146,7 +147,12 @@ class GpuOrchestrator(ModelOrchestrator):
                 # is the backstop for a direct orchestrator caller.
                 raise SystemExit(f"{self.tag} {cfg_parallel_refusal(self.spec)}")
             self._refuse(parallel_mode_label(self.spec, parallel, mode))
-        refusal = ulysses_heads_refusal(self.spec, parallel)
+        refusal = ulysses_heads_refusal(self.spec, parallel) or tensor_parallel_refusal(
+            self.spec,
+            parallel,
+            height=getattr(args, "height", None) or self.spec.default_height,
+            width=getattr(args, "width", None) or self.spec.default_width,
+        )
         if refusal:
             raise SystemExit(f"{self.tag} {refusal}")
         for attribute, label in self.spec.refused_cli_flags:

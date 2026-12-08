@@ -19,8 +19,10 @@ SPEC = ModelSpec(
     default_steps=28,  # FluxPipeline's default
     guidance="distilled",
     default_guidance_scale=3.5,  # FluxPipeline's default
-    accepts_tensor_parallel=True,
+    # The degrees that divide the DiT's 24 attention heads and its 64 output channels.
+    tp_degrees=(2, 4, 8),
     accepts_sequence_parallel=True,
+    sequence_token_pixels=16,  # the VAE's 8x downscale, then 2x2 latent patches
     refused_cli_flags=(
         ("shapes", "--shapes (bucketed request shapes)"),
         ("teacache_cadence", f"--teacache-cadence {_TEACACHE}"),

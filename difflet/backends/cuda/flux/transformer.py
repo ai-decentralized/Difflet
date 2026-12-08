@@ -54,9 +54,6 @@ class CudaFluxTransformerApplication(GpuComponent):
         self.dit_config = config
         # The single block's proj_out as one gemm (``proj_out.py``): off by default.
         self.fuse_proj_out = bool(fuse_proj_out)
-        if self.fuse_proj_out and int(config.tp_degree) > 1:
-            # The fused gemm would drop the all-reduce of the split projections' partials.
-            raise ValueError("fuse_proj_out runs at --tp-degree 1 only")
 
     def build_module(self) -> torch.nn.Module:
         from accelerate import init_empty_weights

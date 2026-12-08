@@ -42,6 +42,7 @@ from difflet.backends.gpu.policy import (
     cfg_parallel_refusal,
     gpu_platform,
     parallel_mode_label,
+    tensor_parallel_refusal,
     ulysses_heads_refusal,
     unsupported_parallel,
 )
@@ -322,7 +323,9 @@ class GpuComponent(torch.nn.Module):
 # --------------------------------------------------------------------- refusals
 
 
-def _refuse_parallel(spec: ModelSpec, parallel: Any, platform: Platform) -> None:
+def _refuse_parallel(
+    spec: ModelSpec, parallel: Any, platform: Platform, shape: dict[str, int | None]
+) -> None:
     modes = unsupported_parallel(spec, parallel, platform)
     if modes:
         mode = modes[0]
@@ -332,7 +335,12 @@ def _refuse_parallel(spec: ModelSpec, parallel: Any, platform: Platform) -> None
             f"{parallel_mode_label(spec, parallel, mode)} is not supported for "
             f"{spec.display_name} on the {platform.display_name} backend yet"
         )
-    refusal = ulysses_heads_refusal(spec, parallel)
+    refusal = ulysses_heads_refusal(spec, parallel) or tensor_parallel_refusal(
+        spec,
+        parallel,
+        height=int(shape.get("height") or spec.default_height),
+        width=int(shape.get("width") or spec.default_width),
+    )
     if refusal:
         raise ValueError(refusal)
 
@@ -394,7 +402,7 @@ class GpuApplication(torch.nn.Module):
         spec = self.spec
         platform = gpu_platform()
         _refuse_kwargs(spec, kwargs, platform)
-        _refuse_parallel(spec, parallel, platform)
+        _refuse_parallel(spec, parallel, platform, shape)
         self.platform = platform
         self.model_path = model_path
         self.parallel = parallel

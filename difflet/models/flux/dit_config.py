@@ -48,24 +48,6 @@ class FluxDiTConfig:
     cp_mode: str = "gather_kv"
     sp_enabled: bool = False
 
-    def __post_init__(self) -> None:
-        # Refused here, before the module is built: an uneven split would pad heads the
-        # checkpoint does not have, or fail inside a layer with a sharding error.
-        tp = int(self.tp_degree)
-        if tp == 1:
-            return
-        out = int(self.patch_size) ** 2 * int(self.out_channels or self.in_channels)
-        if int(self.num_attention_heads) % tp or out % tp:
-            raise ValueError(
-                f"--tp-degree {tp} must divide Flux's {self.num_attention_heads} attention heads "
-                f"and its {out} output channels"
-            )
-        if self.sp_enabled and self.image_seq_len % tp:
-            raise ValueError(
-                f"--sp at --tp-degree {tp} needs the {self.image_seq_len} image tokens of a "
-                f"{self.height}x{self.width} image to divide by {tp}"
-            )
-
     @property
     def inner_dim(self) -> int:
         return int(self.num_attention_heads) * int(self.attention_head_dim)

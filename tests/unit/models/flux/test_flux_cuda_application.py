@@ -278,24 +278,7 @@ def test_the_parallel_config_reaches_the_dit_config(tmp_path):
     assert app.transformer.config.tp == 2  # the component's mesh
 
 
-@pytest.mark.parametrize(
-    "parallel,shape,kwargs,message",
-    [
-        # Two heads and four output channels: tp=4 cannot split the heads.
-        ({"tp_degree": 4}, None, {}, "--tp-degree 4 must divide Flux's 2 attention heads"),
-        # 48x80 is 3x5 = 15 image tokens, which SP cannot shard across two ranks.
-        (
-            {"tp_degree": 2, "sp_enabled": True},
-            {"height": 48, "width": 80},
-            {},
-            "needs the 15 image tokens of a 48x80 image to divide by 2",
-        ),
-        ({"tp_degree": 2}, None, {"fuse_proj_out": True}, "fuse_proj_out runs at --tp-degree 1"),
-    ],
-)
-def test_uneven_tp_splits_and_fused_proj_out_at_tp2_are_refused_before_load(
-    tmp_path, parallel, shape, kwargs, message
-):
+def test_fused_proj_out_at_tp2_is_refused_before_the_transformer_is_built(tmp_path):
     _write_tiny_checkpoint(tmp_path)
-    with pytest.raises(ValueError, match=message):
-        _build(tmp_path, parallel=DiffletParallelConfig(**parallel), shape=shape, **kwargs)
+    with pytest.raises(ValueError, match="fuse_proj_out runs at tp_degree 1 only"):
+        _build(tmp_path, parallel=DiffletParallelConfig(tp_degree=2), fuse_proj_out=True)

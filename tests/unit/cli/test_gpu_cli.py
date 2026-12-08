@@ -79,7 +79,7 @@ def _orch(spec, **over):
 
 def _refused_degree(spec) -> str:
     """A parallel degree ``spec`` refuses on GPUs: Flux runs TP, the others no TP."""
-    return "cp_degree" if spec.accepts_tensor_parallel else "tp_degree"
+    return "cp_degree" if spec.tp_degrees else "tp_degree"
 
 
 class _App:
@@ -228,7 +228,15 @@ def _refusals():
         cases = [
             *(({attr: _REFUSED_VALUES[attr]}, label) for attr, label in spec.refused_cli_flags),
         ]
-        if not spec.accepts_tensor_parallel:
+        if spec.tp_degrees:
+            unlisted = next(d for d in range(2, 64) if d not in spec.tp_degrees)
+            cases.append(({"tp_degree": unlisted}, f"--tp-degree {unlisted} does not split"))
+            if spec.accepts_sequence_parallel and spec.sequence_token_pixels:
+                # tp + 1 image tokens: the degree does not divide them.
+                tp, px = spec.tp_degrees[0], spec.sequence_token_pixels
+                over = {"tp_degree": tp, "sp_enabled": True, "height": px * (tp + 1), "width": px}
+                cases.append((over, f"{tp + 1} image tokens"))
+        else:
             cases.append(({"tp_degree": 2}, PARALLEL_MODE_FLAGS["tp"]))
         if not spec.accepts_sequence_parallel:
             cases.append(({"sp_enabled": True}, PARALLEL_MODE_FLAGS["sp"]))
@@ -269,9 +277,7 @@ def test_unsupported_flags_are_refused_by_name_before_any_load(spec, over, expec
     assert recorder == []
 
 
-@pytest.mark.parametrize(
-    "spec", [s for s in SPECS if s.accepts_tensor_parallel], ids=lambda s: s.model_type
-)
+@pytest.mark.parametrize("spec", [s for s in SPECS if s.tp_degrees], ids=lambda s: s.model_type)
 def test_tensor_parallel_re_execs_under_torchrun_and_each_rank_builds_the_tp_config(
     spec, recorder, monkeypatch, tmp_path
 ):
@@ -280,17 +286,18 @@ def test_tensor_parallel_re_execs_under_torchrun_and_each_rank_builds_the_tp_con
         "difflet.cli.runner.run_torchrun", lambda world, argv, env=None: launches.append(world)
     )
     monkeypatch.delenv("WORLD_SIZE", raising=False)
-    over = dict(tp_degree=2, sp_enabled=spec.accepts_sequence_parallel)
-    _orch(spec, **over).generate(argv=["difflet", "run", "--tp-degree", "2"])
-    assert launches == [2] and recorder == []  # the parent only launches the ranks
+    tp = spec.tp_degrees[0]
+    over = dict(tp_degree=tp, sp_enabled=spec.accepts_sequence_parallel)
+    _orch(spec, **over).generate(argv=["difflet", "run", "--tp-degree", str(tp)])
+    assert launches == [tp] and recorder == []  # the parent only launches the ranks
 
     # Inside a rank: the pipeline gets the TP (and SP) config; only rank 0 writes.
-    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setenv("WORLD_SIZE", str(tp))
     monkeypatch.setenv("RANK", "1")
     out = tmp_path / f"out{_ext(spec)}"
     _orch(spec, output=str(out), **over).generate()
     ((_, kw),) = recorder
-    assert kw["parallel"].tp_degree == 2 and kw["parallel"].world_size == 2
+    assert kw["parallel"].tp_degree == tp and kw["parallel"].world_size == tp
     assert kw["parallel"].sp_enabled is spec.accepts_sequence_parallel
     assert not out.exists()
 

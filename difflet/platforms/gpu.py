@@ -21,7 +21,7 @@ from difflet.platforms.base import Platform, PlatformCapabilities
 #: parallelism (one sequence shard per GPU, in the CP attention modes a model's spec lists in
 #: ``ModelSpec.cp_modes``), data-parallel replicas (one worker per GPU), and tensor parallelism
 #: with Megatron sequence parallelism inside the TP group, for the models whose spec accepts
-#: them (``ModelSpec.accepts_tensor_parallel`` / ``accepts_sequence_parallel``).
+#: them (``ModelSpec.tp_degrees`` / ``accepts_sequence_parallel``).
 GPU_PARALLEL_MODES = frozenset({"cfg", "cp", "dp", "tp", "sp"})
 
 

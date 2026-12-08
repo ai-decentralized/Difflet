@@ -54,7 +54,7 @@ def unsupported_parallel(spec: ModelSpec, parallel: Any, platform: Platform) -> 
     ):
         modes.append("cp")
     for mode, requested, accepted in (
-        ("tp", int(getattr(parallel, "tp_degree", 1) or 1) > 1, spec.accepts_tensor_parallel),
+        ("tp", int(getattr(parallel, "tp_degree", 1) or 1) > 1, bool(spec.tp_degrees)),
         ("sp", bool(getattr(parallel, "sp_enabled", False)), spec.accepts_sequence_parallel),
     ):
         if requested and not accepted and mode not in modes:
@@ -80,6 +80,38 @@ def ulysses_heads_refusal(spec: ModelSpec, parallel: DiffletParallelConfig) -> s
         f"tp_degree × cp_degree = {ranks} ranks, which does not divide them; choose --cp-degree "
         f"so that tp_degree × cp_degree divides {heads}, or use --cp-mode gather_kv"
     )
+
+
+def tensor_parallel_refusal(
+    spec: ModelSpec, parallel: DiffletParallelConfig, *, height: int, width: int
+) -> str | None:
+    """Why the model cannot split at this ``--tp-degree`` (with ``--sp``, at this image shape),
+    or ``None``.
+
+    A degree outside ``ModelSpec.tp_degrees`` does not divide the DiT's heads or sharded widths,
+    and ``--sp`` shards the image tokens, ``(height / p) x (width / p)`` for the spec's
+    ``sequence_token_pixels`` ``p``, across the TP group. Checked here, before any download or
+    load, rather than when the sharded module is built. A model that runs no TP is refused by
+    ``unsupported_parallel`` instead."""
+    tp = int(parallel.tp_degree)
+    if tp <= 1 or not spec.tp_degrees:
+        return None
+    if tp not in spec.tp_degrees:
+        degrees = ", ".join(str(d) for d in spec.tp_degrees)
+        return (
+            f"--tp-degree {tp} does not split {spec.display_name}'s layers evenly; it runs "
+            f"--tp-degree {degrees}"
+        )
+    pixels = spec.sequence_token_pixels
+    if parallel.sp_enabled and pixels:
+        tokens = (int(height) // pixels) * (int(width) // pixels)
+        if tokens % tp:
+            return (
+                f"--sp shards {spec.display_name}'s {tokens} image tokens at {height}x{width} "
+                f"across {tp} ranks, which does not divide them; choose a height and width whose "
+                f"token count divides by {tp}, or drop --sp"
+            )
+    return None
 
 
 def parallel_mode_label(spec: ModelSpec, parallel: Any, mode: str) -> str:
@@ -124,6 +156,7 @@ __all__ = [
     "guidance_scale_2_refusal",
     "is_set",
     "parallel_mode_label",
+    "tensor_parallel_refusal",
     "ulysses_heads_refusal",
     "unsupported_parallel",
 ]

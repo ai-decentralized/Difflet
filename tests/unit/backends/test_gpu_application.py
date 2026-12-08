@@ -359,7 +359,7 @@ def test_ulysses_refuses_a_cp_degree_that_does_not_divide_the_heads_before_any_l
 @pytest.mark.parametrize(
     "parallel,accepts,expected",
     [
-        ({"tp_degree": 2}, "accepts_tensor_parallel", "tensor parallelism.*not supported"),
+        ({"tp_degree": 2}, "tp_degrees", "tensor parallelism.*not supported"),
         (
             {"tp_degree": 1, "sp_enabled": True},
             "accepts_sequence_parallel",
@@ -376,6 +376,40 @@ def test_tensor_and_sequence_parallel_run_only_where_the_spec_accepts_them(
     else:
         with pytest.raises(NotImplementedError, match=expected):
             _build(tmp_path, model, parallel=config)
+
+
+TP_MODELS = [spec.model_type for spec in gpu_model_specs() if spec.tp_degrees]
+
+
+@pytest.mark.parametrize("model", TP_MODELS)
+def test_a_tp_degree_the_spec_does_not_list_is_refused_before_any_load(tmp_path, model):
+    spec = gpu_model_spec(model)
+    for degree in spec.tp_degrees:
+        config = DiffletParallelConfig(tp_degree=degree)
+        assert _build(tmp_path, model, parallel=config).parallel is config
+    unlisted = next(d for d in range(2, 64) if d not in spec.tp_degrees)
+    with pytest.raises(ValueError, match=f"--tp-degree {unlisted} does not split"):
+        _build(tmp_path, model, parallel=DiffletParallelConfig(tp_degree=unlisted))
+
+
+@pytest.mark.parametrize(
+    "model", [s.model_type for s in gpu_model_specs() if s.sequence_token_pixels]
+)
+def test_sp_at_a_shape_whose_image_tokens_the_degree_does_not_divide_is_refused(tmp_path, model):
+    spec = gpu_model_spec(model)
+    tp, p = spec.tp_degrees[0], spec.sequence_token_pixels
+    sp = DiffletParallelConfig(tp_degree=tp, sp_enabled=True)
+    # tp + 1 tokens on one side and one on the other: tp does not divide them.
+    shape = {"height": p * (tp + 1), "width": p}
+    with pytest.raises(ValueError, match=f"{tp + 1} image tokens .* across {tp} ranks"):
+        ab.create_gpu_application(
+            model, model_path=str(tmp_path), parallel=sp, dtype="bf16", shape=shape
+        )
+    shape = {"height": p * tp, "width": p}
+    app = ab.create_gpu_application(
+        model, model_path=str(tmp_path), parallel=sp, dtype="bf16", shape=shape
+    )
+    assert app.parallel is sp
 
 
 @pytest.mark.parametrize("model", MODELS)
