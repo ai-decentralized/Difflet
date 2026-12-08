@@ -5,6 +5,8 @@ masks, bounds, causal — is pinned here; the kernel choice is only observable o
 Mirrors the attention block of test_tpu_layers.py.
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -149,11 +151,41 @@ def test_joint_ulysses_refuses_causal():
 
 
 @pytest.mark.parametrize(
-    "heads,cp,blocks", [(40, 2, 4), (40, 4, 2), (24, 2, 4), (6, 2, 3), (2, 2, 1), (5, 5, 1)]
+    "heads,cp,min_heads,blocks",
+    [
+        (40, 2, 1, 4),
+        (40, 4, 1, 2),
+        (24, 2, 1, 4),
+        (6, 2, 1, 3),
+        (2, 2, 1, 1),
+        (5, 5, 1, 1),
+        # Blocks of at least min_heads heads per rank: Qwen-Image's 24 at 1024x1024 (5).
+        (24, 2, 5, 2),
+        (40, 2, 5, 4),
+        (24, 2, 13, 1),  # none reaches it: one block, every head in one call
+    ],
 )
-def test_ulysses_pipelines_the_most_head_blocks_that_split_evenly(heads, cp, blocks):
+def test_ulysses_pipelines_the_most_head_blocks_that_split_evenly(heads, cp, min_heads, blocks):
     assert A.ULYSSES_HEAD_BLOCKS == 4
-    assert A._head_blocks(heads, cp) == blocks
+    assert A._head_blocks(heads, cp, min_heads) == blocks
+
+
+@pytest.mark.parametrize(
+    "batch,seq_len,heads",
+    [
+        (1, 4096 + 37, 5),  # 65 query tiles: 4 x 65 < 0.8 x 2 x 188 <= 5 x 65
+        (2, 4096 + 37, 3),
+        (1, 32760 + 512, 1),  # Wan 2.2 at 480x832x81: every block is large enough
+    ],
+)
+def test_unsplit_heads_follows_flash_s_split_heuristic(monkeypatch, batch, seq_len, heads):
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(multi_processor_count=188),
+    )
+    assert A._unsplit_heads(batch, seq_len, torch.device("cuda", 0)) == heads
+    assert A._unsplit_heads(batch, seq_len, torch.device("cpu")) == 1
 
 
 def test_ulysses_refuses_causal():
