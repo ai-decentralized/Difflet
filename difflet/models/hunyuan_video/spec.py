@@ -19,6 +19,10 @@ SPEC = ModelSpec(
     default_guidance_scale=6.0,
     accepts_negative_prompt=False,
     accepts_cfg_parallel=False,
+    # The degrees that divide the DiT's 24 attention heads and its 64 output channels.
+    tp_degrees=(2, 4, 8),
+    accepts_sequence_parallel=True,
+    sequence_token_pixels=16,  # per frame: the VAE's 8x downscale, then 2x2 latent patches
     refused_cli_flags=(
         ("shapes", "--shapes"),
         ("teacache_cadence", "--teacache-cadence"),

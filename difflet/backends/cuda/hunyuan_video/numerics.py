@@ -86,12 +86,13 @@ def restore_reference_row_bias(module: torch.nn.Module, *, tp_degree: int) -> in
     return len(replacements)
 
 
-def preserve_reference_compiled_ops(block_lists, *, tp_degree: int) -> dict[str, int]:
+def preserve_reference_compiled_ops(block_lists) -> dict[str, int]:
     """Keep native linear/norm numerics inside otherwise compiled Hunyuan blocks.
 
     Share disabled unbound forwards across instances so a block stack does not
     acquire a different compiler callback for every parameter-bearing layer.
     Parameters, registrations, training flags and state-dict paths stay intact.
+    At tp > 1 the row-parallel layers' all-reduces run eagerly inside these forwards.
     """
     import types
 
@@ -99,8 +100,6 @@ def preserve_reference_compiled_ops(block_lists, *, tp_degree: int) -> dict[str,
 
     from difflet.backends.cuda.ops_impl.linear import ColumnParallelLinear, RowParallelLinear
 
-    if tp_degree != 1:
-        raise NotImplementedError("Reference Hunyuan compiled operators require tp=1")
     linears = (torch.nn.Linear, ColumnParallelLinear, RowParallelLinear)
     norms = (torch.nn.LayerNorm, RMSNorm)
     counts = {"linear": 0, "norm": 0}

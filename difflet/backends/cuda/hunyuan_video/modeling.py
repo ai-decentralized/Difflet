@@ -1,8 +1,11 @@
 """Instance-local HunyuanVideo CUDA attention and compact bias preparation.
 
 The shared model and its Trainium/Neuron attention methods remain unchanged.
-CUDA supports one unsharded stream and prepares the additive bias before the
-regionally compiled blocks, keeping mask storage linear in sequence length.
+CUDA prepares the additive bias before the regionally compiled blocks, keeping
+mask storage linear in sequence length. With ``sp_enabled`` (Megatron sequence
+parallelism inside the TP group) the video stream is sharded across the group
+through the dual-stream blocks, as in the shared model: each dual-stream
+attention gathers it before its projections and reduce-scatters its output.
 """
 
 from __future__ import annotations
@@ -20,8 +23,14 @@ from difflet.models.hunyuan_video.modeling_hunyuan_video import (
     _apply_hunyuan_rotary,
     _check_stream_shapes,
     _flatten_attention_mask,
+    _sp_unbias,
 )
 from difflet.backends.cuda.ops_impl.attention import attention
+from difflet.backends.cuda.ops_impl.collectives import (
+    gather_from_sequence_parallel_region,
+    reduce_scatter_to_sequence_parallel_region,
+    scatter_to_process_group_spmd,
+)
 
 
 def _prepare_compact_joint_bias(keep_mask, dtype):
@@ -101,6 +110,10 @@ def _attention_forward(
     attention_mask: torch.Tensor | None = None,
     image_rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    # SP: the dual-stream video stream arrives sequence-sharded and is gathered before the
+    # projections; the single-stream attention (pre_only) gets full tensors.
+    if self.sp_enabled and not self.pre_only:
+        hidden_states = gather_from_sequence_parallel_region(hidden_states, dim=1)
     if self.add_q_proj is None and encoder_hidden_states is not None:
         latent_seq = hidden_states.shape[1]
         joined = torch.cat([hidden_states, encoder_hidden_states], dim=1)
@@ -147,6 +160,11 @@ def _attention_forward(
     encoder_hidden_states = encoder_hidden_states.flatten(2, 3).to(latent_q.dtype)
     if self.to_out is not None:
         hidden_states = self.to_out[0](hidden_states)
+        if self.sp_enabled:
+            # The row-parallel partials are summed by the reduce-scatter back to this rank's
+            # sequence shard; the partials each carried the full bias.
+            hidden_states = reduce_scatter_to_sequence_parallel_region(hidden_states, dim=1)
+            hidden_states = _sp_unbias(hidden_states, self.to_out[0])
         hidden_states = self.to_out[1](hidden_states)
     if self.to_add_out is not None:
         encoder_hidden_states = self.to_add_out(encoder_hidden_states)
@@ -203,10 +221,19 @@ class CudaHunyuanVideoTransformer3DModel(HunyuanVideoTransformer3DModel):
         attention_mask = attention_mask.unsqueeze(1).unsqueeze(1)
         if self.joint_attention_mask_mode == "compact":
             attention_mask = _prepare_compact_joint_bias(attention_mask, hidden_states.dtype)
+        # SP: only the video stream is sharded; the text stream, the mask and the rotary
+        # tables stay full, since each attention gathers the video stream back first.
+        if self.sp_enabled:
+            hidden_states = scatter_to_process_group_spmd(
+                hidden_states, partition_dim=1, rank=self.global_rank.get_rank()
+            )
         for block in self.transformer_blocks:
             hidden_states, encoder_hidden_states = block(
                 hidden_states, encoder_hidden_states, temb, attention_mask, image_rotary_emb
             )
+        # The single-stream blocks run on the full joint sequence.
+        if self.sp_enabled:
+            hidden_states = gather_from_sequence_parallel_region(hidden_states, dim=1)
         for block in self.single_transformer_blocks:
             hidden_states, encoder_hidden_states = block(
                 hidden_states, encoder_hidden_states, temb, attention_mask, image_rotary_emb
