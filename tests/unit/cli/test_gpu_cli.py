@@ -77,6 +77,11 @@ def _orch(spec, **over):
     return GpuOrchestrator(_args(spec, **over), spec)
 
 
+def _refused_degree(spec) -> str:
+    """A parallel degree ``spec`` refuses on GPUs: Flux runs TP, the others no TP."""
+    return "cp_degree" if spec.accepts_tensor_parallel else "tp_degree"
+
+
 class _App:
     def __init__(self, spec):
         self.calls = []
@@ -350,18 +355,9 @@ def test_batch_dispatch_refuses_before_request_or_model_io(spec, command, monkey
         "difflet.pipeline.path_resolver.resolve_model_path",
         lambda *a, **kw: pytest.fail("refuse before resolving the snapshot"),
     )
-    with pytest.raises(SystemExit, match="--tp-degree"):
-        cli.main(
-            [
-                command,
-                "--model-id",
-                spec.cli_model_ids[0],
-                "--requests",
-                "r.jsonl",
-                "--tp-degree",
-                "2",
-            ]
-        )
+    flag = "--" + _refused_degree(spec).replace("_", "-")
+    with pytest.raises(SystemExit, match=flag):
+        cli.main([command, "--model-id", spec.cli_model_ids[0], "--requests", "r.jsonl", flag, "2"])
 
 
 def test_run_refuses_unsupported_flags_before_any_download(spec, recorder, monkeypatch):
@@ -372,7 +368,7 @@ def test_run_refuses_unsupported_flags_before_any_download(spec, recorder, monke
         lambda *a, **kw: pytest.fail("must refuse before resolving the snapshot"),
     )
     with pytest.raises(SystemExit) as exc:
-        _orch(spec, tp_degree=2).run()
+        _orch(spec, **{_refused_degree(spec): 2}).run()
     assert "not supported" in str(exc.value) and recorder == []
 
 
