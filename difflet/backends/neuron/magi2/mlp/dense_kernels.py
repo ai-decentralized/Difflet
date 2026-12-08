@@ -424,7 +424,8 @@ class MoEDenseDims:
 
 def moe_dense_dims(cfg) -> MoEDenseDims:
     H = cfg.H
-    return MoEDenseDims(H=H, heads=getattr(cfg, "heads", 12), DS=getattr(cfg, "ffn_shared", 1280), CW=min(512, H))
+    return MoEDenseDims(H=H, heads=getattr(cfg, "heads", 12), DS=getattr(cfg, "ffn_shared", 1280),
+                        CW=512 if H % 512 == 0 else 256)
 
 
 def moe_dense_workspace(cfg, lnc: int = 2) -> list:

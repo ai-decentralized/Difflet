@@ -10,9 +10,10 @@ Placement and dispatch (design Y; difflet/backends/neuron/ops_impl/magi2/README.
 xg layout: NCH = 4 ranks chunks. Chunk (jj, s) holds the rows [jj Q, jj Q + Q) of source rank s, with Q = S / 4. All
 offsets below are in bf16 elements from the chunk start; a "unit" is DH = 256 elements.
   x      [Q rows, 2 heads, DH]           at 0                 (row-head li, hl = unit 2 li + hl)
-  bits   [4 ranks j, Q rows, WL u16]      at B0 = 2 Q DH       (rank j's L selection bits of the row, LSB first)
-  idw    [Q rows, 4 K]                    at I0 = B0 + 4 Q WL  (ids hl0[K] u16, ids hl1[K] u16, w hl0[K] bf16,
-                                                                w hl1[K] bf16; head-local ids, any order)
+  meta   [Q rows, MW u16]                 at B0 = 2 Q DH       (MW = 4 WL + 4 K per row, row-major):
+         bits [4 ranks j, WL]  at 0       (rank j's L selection bits of the row, LSB first)
+         idw  [4 K]            at IW = 4 WL (ids hl0[K] u16, ids hl1[K] u16, w hl0[K] bf16, w hl1[K] bf16;
+                                           head-local ids, any order)
   zero unit                               at unit CU - 1       (the last unit of the last chunk is xg's zero row ZX)
 
 Sort row order. Row g = b BR + q of block b = c nbpc + i is chunk c, row li = q nbpc + i, so a partition q reads
@@ -21,8 +22,10 @@ nbpc consecutive rows. The order is any fixed order: within an expert the slots 
 Outputs, in the workspace:
 - tidx [T_MAX 128] int32: xg unit per slot, with ZX for pads.
 - texp [T_MAX] int32 and ntile [1, 1].
-- F [2 hl, BR, NB, K] fp32: the ys slot of (row g, head hl, k), with ZY for pads.
-- W [2, BR, NB, K] bf16: the weights.
+- fc [NCH Q 2, K] fp32 (exact integers): the ys slot of row-head (chunk c, row li, head hl) pick k at row
+  (c Q + li) 2 + hl (the combine's order); pads (picks owned by another rank) hold FPAD, an index past every ys
+  row (the combine's gather skips them).
+- wc [NCH Q 2, K] bf16: the weights, same order; 0 for pads.
 - counts [n_moe, L] int32 (debug).
 Expert regions start at multiples of 128 align slots and hold ceil(cnt / (128 align)) 128 align slots, with no gaps.
 
@@ -122,13 +125,21 @@ class YCfg:
         return 2 * self.Q * self.DH
 
     @property
-    def I0(self) -> int:
-        return self.B0 + 4 * self.Q * self.WL
+    def MW(self) -> int:           # meta u16 per row: bits of the chip's 4 ranks, then ids / weights
+        return 4 * self.WL + 4 * self.K
+
+    @property
+    def IW(self) -> int:           # idw offset within a row's meta
+        return 4 * self.WL
 
     @property
     def CU(self) -> int:
-        end = self.I0 + 4 * self.K * self.Q
+        end = self.B0 + self.Q * self.MW
         return -(-end // self.DH) + 1
+
+    @property
+    def NRH(self) -> int:          # row-heads of xg (combine rows)
+        return self.NCH * self.Q * 2
 
     @property
     def NU(self) -> int:
@@ -157,6 +168,10 @@ class YCfg:
     @property
     def NTMAX(self) -> int:        # task tiles (1024 slots each)
         return self.T_MAX // 8
+
+    @property
+    def FPAD(self) -> int:         # fc of a pad pick: out of range of every ys (skipped by the gather), fp32-exact
+        return 1 << 23
 
     @property
     def ZY(self) -> int:
@@ -194,7 +209,7 @@ def rank_info(k: YCfg, r: int) -> np.ndarray:
     th = k.E + d0
     two = int(0 < th < k.L)
     hl0 = 0 if th > 0 else 1
-    return np.array([[k.B0 + j * k.Q * k.WL, d0, d1, th, two, hl0, 0, 0]], np.int32)
+    return np.array([[k.B0 + j * k.WL, d0, d1, th, two, hl0, 0, 0]], np.int32)
 
 
 def owned_by(k: YCfg, h: int, e: int) -> tuple[int, int, int]:
@@ -237,15 +252,16 @@ def pack_xg_meta(k: YCfg, sel: np.ndarray, w: np.ndarray, x: np.ndarray | None =
                             if 0 <= cb < k.CE:
                                 jr, lb = divmod(cb, k.L)
                                 bits[jr, li, lb // 16] |= np.uint16(1 << (lb % 16))
-                ch[k.B0:k.I0] = bits.reshape(-1)
-                ch[k.I0:k.I0 + 4 * k.K * k.Q] = idw.reshape(-1)
+                meta = np.concatenate([bits.transpose(1, 0, 2).reshape(k.Q, 4 * k.WL), idw], axis=1)
+                ch[k.B0:k.B0 + k.Q * k.MW] = meta.reshape(-1)
         out[c] = buf.reshape(k.NU, k.DH)
     return out
 
 
 def sort_ref(k: YCfg, xg_u16: np.ndarray, r: int):
     """numpy reference of rank r's sort outputs from its chip's xg: dict tidx (slot -> unit, ZX pads, first 128 ntile
-    slots), texp, ntile, F [2, BR, NB, K] (slot or ZY), W [2, BR, NB, K] float32, counts [L]."""
+    slots), texp, ntile, F [2, BR, NB, K] (slot or FPAD), W [2, BR, NB, K] float32, counts [L], and fc / wc [NRH, K]
+    (F / W in the combine's row order, wc 0 for pads)."""
     import ml_dtypes
 
     ri = rank_info(k, r)[0]
@@ -259,8 +275,9 @@ def sort_ref(k: YCfg, xg_u16: np.ndarray, r: int):
     ws = np.zeros((nb, br, 2, k.K), np.float32)
     for b in range(nb):
         c, i = divmod(b, nbpc)
-        bits = ch[c, k.B0 + j * k.Q * k.WL:k.B0 + (j + 1) * k.Q * k.WL].reshape(k.Q, k.WL)
-        idw = ch[c, k.I0:k.I0 + 4 * k.K * k.Q].reshape(k.Q, 4 * k.K)
+        meta = ch[c, k.B0:k.B0 + k.Q * k.MW].reshape(k.Q, k.MW)
+        bits = meta[:, j * k.WL:(j + 1) * k.WL]
+        idw = meta[:, k.IW:k.IW + 4 * k.K]
         for q in range(br):
             li = q * nbpc + i
             for e in range(k.L):
@@ -287,7 +304,7 @@ def sort_ref(k: YCfg, xg_u16: np.ndarray, r: int):
             tidx[start[e] + n] = c * k.CU + 2 * (q * nbpc + i) + hl
             slot_of[(int(g), e)] = start[e] + n
         texp[start[e] // P:(start[e] + ngr[e] * A) // P] = e
-    F = np.full((2, br, nb, k.K), k.ZY, np.int64)
+    F = np.full((2, br, nb, k.K), k.FPAD, np.int64)
     W = np.zeros((2, br, nb, k.K), np.float32)
     for b in range(nb):
         for q in range(br):
@@ -298,7 +315,10 @@ def sort_ref(k: YCfg, xg_u16: np.ndarray, r: int):
                     W[hl, q, b, t] = ws[b, q, hl, t]
                     if 0 <= lid < k.L and M[b, q, lid]:
                         F[hl, q, b, t] = slot_of[(g, lid)]
-    return dict(tidx=tidx[:ntile * P], texp=texp[:ntile], ntile=ntile, F=F, W=W, counts=cnt)
+    # combine order: row (c Q + li) 2 + hl, li = q nbpc + i, block b = c nbpc + i
+    fc = F.reshape(2, br, k.NCH, nbpc, k.K).transpose(2, 1, 3, 0, 4).reshape(k.NRH, k.K)
+    wc = (W * (F != k.FPAD)).reshape(2, br, k.NCH, nbpc, k.K).transpose(2, 1, 3, 0, 4).reshape(k.NRH, k.K)
+    return dict(tidx=tidx[:ntile * P], texp=texp[:ntile], ntile=ntile, F=F, W=W, counts=cnt, fc=fc, wc=wc)
 
 
 # ------------------------------------------------------------------------------------------------ workspace
@@ -316,8 +336,8 @@ def sort_workspace(k: YCfg, lnc: int = 2) -> list[WsSpec]:
         WsSpec("y_tidx", (k.NTMAX, 1024), nl.int32, buf),
         WsSpec("y_texp", (k.T_MAX, 1), nl.int32, buf),
         WsSpec("y_ntile", (1, 1), nl.int32, buf),
-        WsSpec("y_f", (2, k.BR, k.NB * k.K), nl.float32, buf),
-        WsSpec("y_w", (2, k.BR, k.NB * k.K), nl.bfloat16, buf),
+        WsSpec("y_fc", (k.NRH, k.K), nl.float32, buf),
+        WsSpec("y_wc", (k.NRH, k.K), nl.bfloat16, buf),
         WsSpec("y_counts", (k.n_moe, k.L), nl.int32, buf),
     ]
 
@@ -361,7 +381,7 @@ def _parts3(x_f, n, shape_rest, dst_bf):
 # ------------------------------------------------------------------------------------------------ the sort
 
 
-def y_sort(k: YCfg, xg, rinfo, ws, mi, seg_blocks: int = 128):
+def y_sort(k: YCfg, xg, rinfo, ws, mi, seg_blocks: int = 128, TU: int = 8):
     """Receiver sort of rank's routed row-heads (module docstring). xg [NU, DH] bf16 HBM (this rank's chip),
     rinfo [1, 8] int32 HBM (rank_info), ws: dict of sort_workspace, mi: moe layer index (counts row)."""
     k.check()
@@ -397,7 +417,8 @@ def y_sort(k: YCfg, xg, rinfo, ws, mi, seg_blocks: int = 128):
 
     # ---- 1. bits -> M (fp8, resident), block counts
     bits = _sb((BR, NCHP, nbpc * WL), nl.uint16)
-    nisa.dma_copy(dst=bits, src=xg16.ap(pattern=[[nbpc * WL, BR], [k.CU * DH, NCHP], [1, nbpc * WL]],
+    MW = k.MW
+    nisa.dma_copy(dst=bits, src=xg16.ap(pattern=[[nbpc * MW, BR], [k.CU * DH, NCHP], [MW, nbpc], [1, WL]],
                                         offset=c0 * k.CU * DH, scalar_offset=boff, indirect_dim=0))
     pw_i = _sb((BR, 16), nl.int32)
     nisa.iota(pw_i, pattern=[[1, 16]], offset=0)
@@ -588,25 +609,21 @@ def y_sort(k: YCfg, xg, rinfo, ws, mi, seg_blocks: int = 128):
         t = _sb((L, 4, P), nl.float32)
         nisa.memset(t, -1.0)
         ptb.append(t)
-    vS = _sb((BR, 4, L + 1), nl.float32)
+    vS = _sb((BR, 4 * (L + 1)), nl.float32)        # 2-D: nc_n_gather data must have one free dim (ISA check)
     nisa.memset(vS, 0.0)
     io4 = _iota_f((BR, 4, 2, K), [[L + 1, 4], [0, 2], [0, K]], 0, 0)   # (L + 1) i
-    Fall = _sb((BR, 2, NBP, K), nl.float32)
+    Fall = _sb((BR, NBP, 2, K), nl.float32)          # (block b = c nbpc + i, hl, k): the combine's row order
     SEG = min(seg_blocks, NBP)
     assert NBP % SEG == 0 and SEG % nbpc == 0 and SEG % 4 == 0
     for s0 in range(0, NBP, SEG):
         cs0, ncs = s0 // nbpc, SEG // nbpc
         idw = _sb((BR, ncs, nbpc, 4 * K), nl.uint16)
-        nisa.dma_copy(dst=idw, src=xg16.ap(pattern=[[nbpc * 4 * K, BR], [k.CU * DH, ncs], [1, nbpc * 4 * K]],
-                                           offset=(c0 + cs0) * k.CU * DH + k.I0))
+        nisa.dma_copy(dst=idw, src=xg16.ap(pattern=[[nbpc * MW, BR], [k.CU * DH, ncs], [MW, nbpc], [1, 4 * K]],
+                                           offset=(c0 + cs0) * k.CU * DH + k.B0 + k.IW))
         idw3 = idw.reshape((BR, SEG, 4 * K))
-        # weights -> W (bf16 bits, both heads)
-        Wseg = _sb((BR, 2, SEG, K), nl.uint16)
-        for hl in range(2):
-            nisa.tensor_copy(dst=Wseg[:, hl], src=idw3[:, :, 2 * K + hl * K:2 * K + (hl + 1) * K])
-            nisa.dma_copy(dst=ws["y_w"].ap(pattern=[[NB * K, BR], [1, SEG * K]], offset=(hl * BR) * NB * K
-                                           + (bg0 + s0) * K, dtype=nl.uint16),
-                          src=Wseg[:, hl].reshape((BR, SEG * K)))
+        # weights (bf16 bits, both heads); written below as wc, 0 for pads
+        Wseg = _sb((BR, SEG, 2 * K), nl.uint16)
+        nisa.tensor_copy(dst=Wseg, src=idw3[:, :, 2 * K:4 * K])
         # gather indices: local expert id (or L) + (L + 1) (block % 4)
         idsf = _sb((BR, SEG, 2, K), nl.float32)
         nisa.tensor_copy(dst=idsf, src=idw3[:, :, 0:2 * K].reshape((BR, SEG, 2, K)))
@@ -645,18 +662,28 @@ def y_sort(k: YCfg, xg, rinfo, ws, mi, seg_blocks: int = 128):
             psV = _ps((BR, 4, L))
             for i in range(4):
                 nisa.nc_transpose(dst=psV[:, i, :], data=valT[:, i, :])
-            nisa.tensor_copy(dst=vS[:, :, 0:L], src=psV, engine=nisa.engine.scalar)
-            fr = _sb((BR, 4, 2, K), nl.float32)
-            nisa.nc_n_gather(dst=fr, data=vS, indices=GI[:, b4:b4 + 4])
-            # F = fr - 1, pads (fr == 0) -> ZY
+            nisa.tensor_copy(dst=vS.reshape((BR, 4, L + 1))[:, :, 0:L], src=psV, engine=nisa.engine.scalar)
+            fr2 = _sb((BR, 4 * 2 * K), nl.float32)
+            nisa.nc_n_gather(dst=fr2, data=vS, indices=GI.reshape((BR, SEG * 2 * K))[:, b4 * 2 * K:(b4 + 4) * 2 * K])
+            fr = fr2.reshape((BR, 4, 2, K))
+            # F = fr - 1, pads (fr == 0) -> FPAD
             zt = _sb((BR, 4, 2, K), nl.float32)
             nisa.tensor_scalar(dst=zt, data=fr, op0=nl.equal, operand0=0.0, op1=nl.multiply,
-                               operand1=float(k.ZY + 1))
+                               operand1=float(k.FPAD + 1))
             for hl in range(2):
-                nisa.scalar_tensor_tensor(dst=Fall[:, hl, bl:bl + 4, :], data=fr[:, :, hl, :], op0=nl.subtract,
+                nisa.scalar_tensor_tensor(dst=Fall[:, bl:bl + 4, hl, :], data=fr[:, :, hl, :], op0=nl.subtract,
                                           operand0=1.0, op1=nl.add, operand1=zt[:, :, hl, :])
-    for hl in range(2):
-        nisa.dma_copy(dst=ws["y_f"][hl, :, bg0 * K:(bg0 + NBP) * K], src=Fall[:, hl].reshape((BR, NBP * K)))
+        # wc = w (pick owned) else 0, the combine's row order: (c Q + q nbpc + i) 2 + hl
+        own = _sb((BR, SEG * 2 * K), nl.float32)
+        nisa.tensor_scalar(dst=own, data=Fall[:, s0:s0 + SEG].reshape((BR, SEG * 2 * K)), op0=nl.less,
+                           operand0=float(k.FPAD))
+        Wm = _sb((BR, SEG * 2 * K), nl.bfloat16)
+        nisa.tensor_tensor(dst=Wm, data1=Wseg.view(nl.bfloat16).reshape((BR, SEG * 2 * K)), data2=own,
+                           op=nl.multiply)
+        nisa.dma_copy(dst=ws["y_wc"].ap(pattern=[[2 * nbpc * K, BR], [2 * Q * K, ncs], [1, 2 * nbpc * K]],
+                                        offset=(c0 + cs0) * 2 * Q * K), src=Wm)
+    nisa.dma_copy(dst=ws["y_fc"].ap(pattern=[[2 * nbpc * K, BR], [2 * Q * K, NCHP], [1, 2 * nbpc * K]],
+                                    offset=c0 * 2 * Q * K), src=Fall.reshape((BR, NBP * 2 * K)))
     # sentinel block NB of this program's experts
     LP = L // npg
     e0 = p * LP
@@ -746,16 +773,31 @@ def y_sort(k: YCfg, xg, rinfo, ws, mi, seg_blocks: int = 128):
     tid = ws["y_tidx"]
     NBk = NB + 8
 
-    def task(it):
+    # software pipeline: stage A (tables, window start, the window gather) of the next TU tasks runs next to stage
+    # B (search, units, tidx store) of the current ones; windows / search values live in two static slot sets
+    wins = [[_sb((P, 8, P), nl.float32) for _ in range(TU)] for _ in range(2)]
+    vvs = [[_sb((P, 8), nl.float32) for _ in range(TU)] for _ in range(2)]
+
+    def task_u(it):
         u = it if u0_s is None else it + u0_s
+        if isinstance(u, int):
+            return min(u, NTM - 1)
+        return nisa.scalar_alu(u, NTM - 1, op=nl.minimum)   # tail tasks repeat the last table column
+
+    def at(t, u, pattern, dim):
+        """t.ap at index u (int or runtime) of dim ``dim``."""
+        if isinstance(u, int):
+            return t.ap(pattern=pattern, offset=u * int(np.prod(t.shape[dim + 1:])))
+        return t.ap(pattern=pattern, offset=0, scalar_offset=u, indirect_dim=dim)
+
+    # ---- 5a. tasks stage A
+    def stage_a(it, win, vv):
+        u = task_u(it)
         ev = _sb((P, 2), nl.float32)
-        nisa.tensor_copy(dst=ev[:, 0:1], src=ET.ap(pattern=[[NTM, P], [1, 1]], offset=0, scalar_offset=u,
-                                                    indirect_dim=1))
-        nisa.tensor_copy(dst=ev[:, 1:2], src=VT.ap(pattern=[[NTM, P], [1, 1]], offset=0, scalar_offset=u,
-                                                    indirect_dim=1))
+        nisa.tensor_copy(dst=ev[:, 0:1], src=at(ET, u, [[NTM, P], [1, 1]], 1))
+        nisa.tensor_copy(dst=ev[:, 1:2], src=at(VT, u, [[NTM, P], [1, 1]], 1))
         S1 = _sb((L, GPT, pdiv), nl.bfloat16)
-        nisa.tensor_scalar(dst=S1, data=E2T.ap(pattern=[[NTM * GPT, L], [1, GPT], [0, pdiv]], offset=0,
-                                                scalar_offset=u, indirect_dim=1),
+        nisa.tensor_scalar(dst=S1, data=at(E2T, u, [[NTM * GPT, L], [1, GPT], [0, pdiv]], 1),
                            op0=nl.equal, operand0=ie)
         psC = _ps((P, NB))
         CW = min(512, NB)
@@ -779,11 +821,13 @@ def y_sort(k: YCfg, xg, rinfo, ws, mi, seg_blocks: int = 128):
             nisa.tensor_tensor(dst=widx, data1=wf, data2=pf, op=nl.add)
         else:
             nisa.tensor_copy(dst=widx, src=wf)
-        win = _sb((P, 8, P), nl.float32)
         nisa.dma_copy(dst=win, src=pcf.ap(pattern=[[P, P], [1, 8 * P]], offset=0, vector_offset=widx,
                                           indirect_dim=0))
-        vv = _sb((P, 8), nl.float32)
         nisa.tensor_scalar(dst=vv, data=io8, op0=nl.add, operand0=ev[:, 1:2])
+
+    # ---- 5b. tasks stage B
+    def stage_b(it, win, vv):
+        u = task_u(it)
         pos = _sb((P, 8), nl.uint32)
         nisa.nc_find_index8(dst=pos, data=win, vals=vv)
         ivu = _sb((P, 8), nl.uint32)
@@ -811,9 +855,19 @@ def y_sort(k: YCfg, xg, rinfo, ws, mi, seg_blocks: int = 128):
                                   operand1=fd)
         ti = _sb((P, 8), nl.int32)
         nisa.tensor_scalar(dst=ti, data=un, op0=nl.add, operand0=float(k.ZX))
-        nisa.dma_copy(dst=tid.ap(pattern=[[8, P], [1, 8]], offset=0, scalar_offset=u, indirect_dim=0), src=ti)
+        nisa.dma_copy(dst=at(tid, u, [[8, P], [1, 8]], 0), src=ti)
 
-    nl.fori_loop(0, ntp_s, task, unroll=False)
+    for j in range(TU):                       # prologue: stage A of batch 0 into slot set 0
+        stage_a(j, wins[0][j], vvs[0][j])
+
+    def pair(m):                              # batches 2m (slot set 0) and 2m + 1 (slot set 1)
+        for sb in range(2):
+            b0 = (m * 2 + sb) * TU
+            for j in range(TU):
+                stage_a(b0 + TU + j, wins[1 - sb][j], vvs[1 - sb][j])
+                stage_b(b0 + j, wins[sb][j], vvs[sb][j])
+
+    nl.fori_loop(0, (ntp_s + (2 * TU - 1)) // (2 * TU), pair, unroll=False)
 
 
 # ------------------------------------------------------------------------------------------------ test entry
@@ -821,7 +875,7 @@ def y_sort(k: YCfg, xg, rinfo, ws, mi, seg_blocks: int = 128):
 
 def make_sort_test_kernel(k: YCfg, mi: int = 0, seg_blocks: int = 128):
     """@nki.jit (xg [NU, DH] bf16, rinfo [1, 8] int32) -> (tidx [NTMAX, 1024], texp [T_MAX, 1], ntile [1, 1],
-    F [2, BR, NB K], W [2, BR, NB K] bf16, counts [n_moe, L])."""
+    fc [NRH, K] fp32, wc [NRH, K] bf16, counts [n_moe, L])."""
 
     @nki.jit
     def y_sort_test(xg, rinfo):
@@ -829,10 +883,10 @@ def make_sort_test_kernel(k: YCfg, mi: int = 0, seg_blocks: int = 128):
         ws = {s.name: nl.ndarray(s.shape, dtype=s.dtype, buffer=s.buffer, name=s.name)
               for s in sort_workspace(k, lnc=npg)}
         y_sort(k, xg, rinfo, ws, mi, seg_blocks)
-        for name in ("y_tidx", "y_texp", "y_ntile", "y_f", "y_w", "y_counts"):
+        for name in ("y_tidx", "y_texp", "y_ntile", "y_fc", "y_wc", "y_counts"):
             _bar(ws[name], npg)
         outs = []
-        for name in ("y_tidx", "y_texp", "y_ntile", "y_f", "y_w", "y_counts"):
+        for name in ("y_tidx", "y_texp", "y_ntile", "y_fc", "y_wc", "y_counts"):
             t = ws[name]
             o = nl.ndarray(t.shape, dtype=t.dtype, buffer=nl.shared_hbm, name="o_" + name)
             flat_n = int(np.prod(t.shape))

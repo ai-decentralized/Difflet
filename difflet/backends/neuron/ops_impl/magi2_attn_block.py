@@ -54,6 +54,9 @@ SCALE = D ** -0.5
 CHUNK = 512  # projection output columns per PSUM bank (fp32)
 HB = 4  # heads per projection / exchange chunk
 QB_MAX = 1024  # attention query block (2 PSUM banks of fp32 scores)
+# multimodal layers (0, 1, 38, 39): an all-video rank (15 of 16 per CP group) runs one modality pass of the
+# projections / o_proj instead of three (the other passes add exact zeros): -2.2 TF per step per rank
+ALL_VIDEO_1PASS = True   # False: the 3-pass path everywhere (tests compare the two)
 EXP_BIAS = 8.0  # P = exp(scale*s - EXP_BIAS); valid while every layer's logit bound M_l <= 79
 
 
@@ -302,7 +305,9 @@ def _proj_chunks(c: AttnCfg):
     return out
 
 
-def _projections(ctx: _ProjCtx, ws, cp_group, multimodal: bool):
+def _projections(ctx: _ProjCtx, ws, cp_group, multimodal: bool, npass: int = 3):
+    """npass (multimodal path): modality passes; 1 = an all-video rank (every row's mask is (1, 0, 0), so passes 2-3
+    only add exact zeros): same instructions and roundings as pass 1 of the 3-pass path, bit-identical output."""
     c = ctx.c
     np_ = ctx.np
     mm = ctx.mod_masks() if multimodal else None
@@ -314,7 +319,7 @@ def _projections(ctx: _ProjCtx, ws, cp_group, multimodal: bool):
         for (gt_, src) in ((gq, ctx.qg), (gk, ctx.kg)):
             for i in range(ctx.nt):
                 nisa.tensor_scalar(dst=gt_[:, i, :], data=src[:, 0, :], op0=nl.multiply, operand0=mm[:, 0, i:i + 1])
-                for m in (1, 2):
+                for m in range(1, npass):
                     nisa.scalar_tensor_tensor(dst=gt_[:, i, :], data=src[:, m, :], op0=nl.multiply,
                                               operand0=mm[:, m, i:i + 1], op1=nl.add, operand1=gt_[:, i, :])
 
@@ -362,14 +367,16 @@ def _projections(ctx: _ProjCtx, ws, cp_group, multimodal: bool):
             else:
                 nisa.dma_copy(dst=qT[ch * HB + h, :, ctx.r0:ctx.r0 + ctx.nr], src=stage[:, h, :])
 
-    def run_chunk(wname, col0, ncols, evict):
+    def run_chunk(wname, col0, ncols, evict, wb=None):
         """Project all tiles of this program for W^T columns [col0, col0+ncols), then evict(get).
 
         get(i) -> tile i's projection: [128, HB, D] for a 512-column chunk, [128, ncols] otherwise
-        (fp32 PSUM on the single-slot path, bf16 SBUF on the multimodal path)."""
+        (fp32 PSUM on the single-slot path, bf16 SBUF on the multimodal path). wb: the chunk's weights if
+        already loaded (single-slot path)."""
         heads = ncols == CHUNK
         if not multimodal:
-            wb = ctx.load_w(wname, slots[0], col0, ncols)
+            if wb is None:
+                wb = ctx.load_w(wname, slots[0], col0, ncols)
 
             def get(i):
                 ps = nl.ndarray((P, CHUNK), dtype=nl.float32, buffer=nl.psum)
@@ -379,7 +386,7 @@ def _projections(ctx: _ProjCtx, ws, cp_group, multimodal: bool):
             evict(get)
             return
         acc = nl.ndarray((P, ctx.nt, ncols), dtype=nl.bfloat16, buffer=nl.sbuf)
-        for m in range(3):
+        for m in range(npass):
             wb = ctx.load_w(wname, slots[m], col0, ncols)
             for i, (gt, poff, n, lc) in enumerate(ctx.tiles):
                 ps = nl.ndarray((P, CHUNK), dtype=nl.float32, buffer=nl.psum)
@@ -397,8 +404,20 @@ def _projections(ctx: _ProjCtx, ws, cp_group, multimodal: bool):
             evict(lambda i: acc[:, i, :])
 
     chunks = _proj_chunks(c)
-    for kind, ch, col0 in chunks:
-        run_chunk("attn_wqkv", col0, CHUNK, lambda get, kind=kind, ch=ch: evict_chunk(kind, ch, get))
+    ahead = {}
+
+    def prefetch(j):
+        # single-slot path: chunk j's weights are issued one chunk ahead, before the previous chunk's eviction and
+        # gather; issued after the gather they waited for it, and the last K/V chunk's projection then ran exposed
+        # between the last two gathers (~1 ms per layer, profile 2026-12-07)
+        if not multimodal and j < len(chunks):
+            ahead[j] = ctx.load_w("attn_wqkv", slots[0], chunks[j][2], CHUNK)
+
+    prefetch(0)
+    for j, (kind, ch, col0) in enumerate(chunks):
+        wb = ahead.pop(j, None)
+        prefetch(j + 1)
+        run_chunk("attn_wqkv", col0, CHUNK, lambda get, kind=kind, ch=ch: evict_chunk(kind, ch, get), wb=wb)
         if kind == "v":
             # K_c and V_c of both programs are in kv_src[ch]: gather them over the CP group
             _barrier(kv_src[ch], np_)
@@ -549,7 +568,7 @@ def _attention(c: AttnCfg, p, np_, ws, w, lref):
 # phase 3: o_proj
 
 
-def _oproj(c: AttnCfg, p, np_, ws, w, lref, yo, multimodal: bool, mm_masks=None, row_mod=None):
+def _oproj(c: AttnCfg, p, np_, ws, w, lref, yo, multimodal: bool, mm_masks=None, row_mod=None, npass: int = 3):
     r0, nr, tiles = _row_tiles(c.S, p, np_)
     nt = len(tiles)
     H = c.H
@@ -580,7 +599,7 @@ def _oproj(c: AttnCfg, p, np_, ws, w, lref, yo, multimodal: bool, mm_masks=None,
     _, K, N = wt.shape
     for co in range(0, c.HID, CHUNK):
         ob = nl.ndarray((P, nt, CHUNK), dtype=nl.bfloat16, buffer=nl.sbuf)
-        for m in range(3 if multimodal else 1):
+        for m in range(npass if multimodal else 1):
             wb = nl.ndarray((P, H, CHUNK), dtype=nl.bfloat16, buffer=nl.sbuf)
             nisa.dma_copy(dst=wb, src=_hbm(wt, slots[m], [[N, P], [P * N, H], [1, CHUNK]], offset=co))
             for i, (gt, poff, n, lc) in enumerate(tiles):
@@ -612,7 +631,8 @@ def attn_block(cfg, xn, yo, rope, seg, row_mod, lref, w, ws, cp_group):
     lref: LayerRef (or dict) with `l` and `attn_slot` = (v, a, t), each int or NkiScalar.
     w: dict of stacked weights (attn_wqkv, attn_wg, attn_wo, attn_qgain, attn_kgain, attn_sink, attn_shift).
     ws: dict name -> tensor of attn_workspace(cfg). cp_group: ReplicaGroup or the list of CP groups
-    (e.g. [[0..15], [16..31]]). seg is not needed (row_mod carries the same information per row)."""
+    (e.g. [[0..15], [16..31]]). seg [1, 4] int32 (video_end, ...): on the multimodal layers an all-video rank
+    (video_end >= S) runs one modality pass instead of three (bit-identical, ALL_VIDEO_1PASS)."""
     c = _cfg(cfg)
     if not isinstance(cp_group, ncc.ReplicaGroup):
         cp_group = ncc.ReplicaGroup([list(g) for g in cp_group])
@@ -620,29 +640,40 @@ def attn_block(cfg, xn, yo, rope, seg, row_mod, lref, w, ws, cp_group):
     p = nl.program_id(0) if np_ > 1 else 0
     sv, sa, st = _lref(lref, "attn_slot")
 
-    def phase1(multimodal):
+    def phase1(multimodal, npass=3):
         def run():
             ctx = _ProjCtx(c, p, np_, xn, rope, row_mod, w, lref)
-            _projections(ctx, ws, cp_group, multimodal)
+            _projections(ctx, ws, cp_group, multimodal, npass)
         return run
 
-    if isinstance(sv, int) and isinstance(sa, int) and isinstance(st, int):
-        phase1(not (sv == sa == st))()
+    if ALL_VIDEO_1PASS:
+        sg = nl.ndarray((1, 4), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=sg, src=seg)
+        ve = nisa.scalar_load(sg[0:1, 0:1])
+
+        def multi(phase):     # the multimodal variant of phase 1 / 3: one pass on an all-video rank
+            return lambda: nl.if_else(ve >= c.S, phase(True, 1), phase(True, 3))
     else:
-        nl.if_else((sv != sa) + (sa != st), phase1(True), phase1(False))
+        def multi(phase):
+            return phase(True, 3)
+
+    if isinstance(sv, int) and isinstance(sa, int) and isinstance(st, int):
+        (phase1(False) if sv == sa == st else multi(phase1))()
+    else:
+        nl.if_else((sv != sa) + (sa != st), multi(phase1), phase1(False))
     # Q^T and gates of both programs are needed by both programs' heads
     _barrier(ws["attn_qT"], np_)
     _barrier(ws["attn_gates"], np_)
     _attention(c, p, np_, ws, w, lref)
     _barrier(ws["attn_oT"], np_)
 
-    def phase3(multimodal):
-        return lambda: _oproj(c, p, np_, ws, w, lref, yo, multimodal, row_mod=row_mod)
+    def phase3(multimodal, npass=3):
+        return lambda: _oproj(c, p, np_, ws, w, lref, yo, multimodal, row_mod=row_mod, npass=npass)
 
     if isinstance(sv, int) and isinstance(sa, int) and isinstance(st, int):
-        phase3(not (sv == sa == st))()
+        (phase3(False) if sv == sa == st else multi(phase3))()
     else:
-        nl.if_else((sv != sa) + (sa != st), phase3(True), phase3(False))
+        nl.if_else((sv != sa) + (sa != st), multi(phase3), phase3(False))
 
 
 # ----------------------------------------------------------------------------------------------------------------

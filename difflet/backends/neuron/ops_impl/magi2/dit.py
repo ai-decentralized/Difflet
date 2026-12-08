@@ -12,7 +12,8 @@ The time-embedding rows of a step come from a table built on the host from the s
 step's row is built from ``timestep`` on its first use (one device-to-host read per step index).
 
 Weights are packed per rank straight from the checkpoint (giga_contract.md section 6) and uploaded once; the
-MoE layers run the MoE block (expert parallel over all ranks: each rank holds its own experts).
+MoE layers run the design-Y MoE block (magi2_moe_fast; expert parallel over all ranks: each rank holds its own
+experts).
 ``layers`` (checkpoint layer ids, default all 40) runs a truncated model for parity checks; ``debug_x`` makes the
 call return (v, X) with X the final residual [S, 4 H] bf16; ``skip`` leaves blocks out (profiling only).
 """
@@ -26,14 +27,14 @@ import torch
 from . import giga_cfg as gc
 from . import tables
 from .giga_cfg import BranchLayout, Magi2GigaCfg
-from ..magi2_moe_block import MOE_WEIGHTS
+from ..magi2_moe_fast import FAST_WEIGHTS
 
 FULL_DENSE = (0, 1, 38, 39)
 
 #: giga-kernel tensor arguments after the per-step / per-request ones, in signature order
 WEIGHT_ARGS = ("emb_v", "emb_vb", "emb_a", "emb_ab", "mhc_phi", "mhc_coef", "attn_gain", "mlp_gain", "head_w",
                "attn_wqkv", "attn_wg", "attn_wo", "attn_qgain", "attn_kgain", "attn_sink", "attn_shift",
-               "dmlp_wug", "dmlp_wd") + MOE_WEIGHTS
+               "dmlp_wug", "dmlp_wd") + FAST_WEIGHTS
 FP32_ARGS = {"mhc_coef", "attn_gain", "mlp_gain", "attn_qgain", "attn_kgain", "attn_sink", "attn_shift", "b_txt"}
 
 _OPS: dict[str, tuple] = {}
@@ -73,13 +74,13 @@ def load_ops(cfg_name: str, skip: str = "", debug_x: bool = False):
 
     def giga_impl(x_tok, temb4, x0g, txt_idx, rope, seg, row_mod, ltab, emb_v, emb_vb, emb_a, emb_ab, mhc_phi,
                   mhc_coef, attn_gain, mlp_gain, head_w, attn_wqkv, attn_wg, attn_wo, attn_qgain, attn_kgain,
-                  attn_sink, attn_shift, dmlp_wug, dmlp_wd, moe_wsplit, moe_wmerge, moe_router, moe_bias, moe_wg,
-                  moe_wu, moe_wdn, moe_sh_w1, moe_sh_w2, moe_msh_w1, moe_msh_w2, moe_place):
+                  attn_sink, attn_shift, dmlp_wug, dmlp_wd, moe_wsplit, moe_router, moe_bias, rx_wgu, rx_wd,
+                  moe_wmerge, moe_sh_w1, moe_sh_w2, moe_msh_w1, moe_msh_w2, moe_rinfo):
         return giga_k[(_lnc(),)](
             x_tok, temb4, x0g, txt_idx, rope, seg, row_mod, ltab, emb_v, emb_vb, emb_a, emb_ab, mhc_phi,
             mhc_coef, attn_gain, mlp_gain, head_w, attn_wqkv, attn_wg, attn_wo, attn_qgain, attn_kgain,
-            attn_sink, attn_shift, dmlp_wug, dmlp_wd, moe_wsplit, moe_wmerge, moe_router, moe_bias, moe_wg,
-            moe_wu, moe_wdn, moe_sh_w1, moe_sh_w2, moe_msh_w1, moe_msh_w2, moe_place, cfg_name=cfg_name,
+            attn_sink, attn_shift, dmlp_wug, dmlp_wd, moe_wsplit, moe_router, moe_bias, rx_wgu, rx_wd,
+            moe_wmerge, moe_sh_w1, moe_sh_w2, moe_msh_w1, moe_msh_w2, moe_rinfo, cfg_name=cfg_name,
             rolled=True, debug_x=debug_x, skip=skip)
 
     if debug_x:
@@ -91,15 +92,15 @@ def load_ops(cfg_name: str, skip: str = "", debug_x: bool = False):
                  head_w: torch.Tensor, attn_wqkv: torch.Tensor, attn_wg: torch.Tensor, attn_wo: torch.Tensor,
                  attn_qgain: torch.Tensor, attn_kgain: torch.Tensor, attn_sink: torch.Tensor,
                  attn_shift: torch.Tensor, dmlp_wug: torch.Tensor, dmlp_wd: torch.Tensor,
-                 moe_wsplit: torch.Tensor, moe_wmerge: torch.Tensor, moe_router: torch.Tensor,
-                 moe_bias: torch.Tensor, moe_wg: torch.Tensor, moe_wu: torch.Tensor, moe_wdn: torch.Tensor,
+                 moe_wsplit: torch.Tensor, moe_router: torch.Tensor, moe_bias: torch.Tensor,
+                 rx_wgu: torch.Tensor, rx_wd: torch.Tensor, moe_wmerge: torch.Tensor,
                  moe_sh_w1: torch.Tensor, moe_sh_w2: torch.Tensor, moe_msh_w1: torch.Tensor,
-                 moe_msh_w2: torch.Tensor, moe_place: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                 moe_msh_w2: torch.Tensor, moe_rinfo: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
             return giga_impl(x_tok, temb4, x0g, txt_idx, rope, seg, row_mod, ltab, emb_v, emb_vb, emb_a, emb_ab,
                              mhc_phi, mhc_coef, attn_gain, mlp_gain, head_w, attn_wqkv, attn_wg, attn_wo,
                              attn_qgain, attn_kgain, attn_sink, attn_shift, dmlp_wug, dmlp_wd, moe_wsplit,
-                             moe_wmerge, moe_router, moe_bias, moe_wg, moe_wu, moe_wdn, moe_sh_w1, moe_sh_w2,
-                             moe_msh_w1, moe_msh_w2, moe_place)
+                             moe_router, moe_bias, rx_wgu, rx_wd, moe_wmerge, moe_sh_w1, moe_sh_w2,
+                             moe_msh_w1, moe_msh_w2, moe_rinfo)
     else:
         @nki_op(f"difflet_neuron::magi2_giga_{gtag}", mutates_args={}, fake_fn=giga_fake)
         def giga(x_tok: torch.Tensor, temb4: torch.Tensor, x0g: torch.Tensor, txt_idx: torch.Tensor,
@@ -109,15 +110,15 @@ def load_ops(cfg_name: str, skip: str = "", debug_x: bool = False):
                  head_w: torch.Tensor, attn_wqkv: torch.Tensor, attn_wg: torch.Tensor, attn_wo: torch.Tensor,
                  attn_qgain: torch.Tensor, attn_kgain: torch.Tensor, attn_sink: torch.Tensor,
                  attn_shift: torch.Tensor, dmlp_wug: torch.Tensor, dmlp_wd: torch.Tensor,
-                 moe_wsplit: torch.Tensor, moe_wmerge: torch.Tensor, moe_router: torch.Tensor,
-                 moe_bias: torch.Tensor, moe_wg: torch.Tensor, moe_wu: torch.Tensor, moe_wdn: torch.Tensor,
+                 moe_wsplit: torch.Tensor, moe_router: torch.Tensor, moe_bias: torch.Tensor,
+                 rx_wgu: torch.Tensor, rx_wd: torch.Tensor, moe_wmerge: torch.Tensor,
                  moe_sh_w1: torch.Tensor, moe_sh_w2: torch.Tensor, moe_msh_w1: torch.Tensor,
-                 moe_msh_w2: torch.Tensor, moe_place: torch.Tensor) -> torch.Tensor:
+                 moe_msh_w2: torch.Tensor, moe_rinfo: torch.Tensor) -> torch.Tensor:
             return giga_impl(x_tok, temb4, x0g, txt_idx, rope, seg, row_mod, ltab, emb_v, emb_vb, emb_a, emb_ab,
                              mhc_phi, mhc_coef, attn_gain, mlp_gain, head_w, attn_wqkv, attn_wg, attn_wo,
                              attn_qgain, attn_kgain, attn_sink, attn_shift, dmlp_wug, dmlp_wd, moe_wsplit,
-                             moe_wmerge, moe_router, moe_bias, moe_wg, moe_wu, moe_wdn, moe_sh_w1, moe_sh_w2,
-                             moe_msh_w1, moe_msh_w2, moe_place)
+                             moe_router, moe_bias, rx_wgu, rx_wd, moe_wmerge, moe_sh_w1, moe_sh_w2,
+                             moe_msh_w1, moe_msh_w2, moe_rinfo)
 
     if ("text", cfg_name) not in _OPS:
         def text_fake(ctx, *rest):
@@ -191,7 +192,7 @@ class Magi2GigaDiT:
         from .pack import Ckpt, pack_glue, pack_text
         from ...magi2.mlp.dense_kernels import pack_dense_mlp
         from ..magi2_attn_pack import pack_attn
-        from ..magi2_moe_block import pack_mlp_experts, pack_mlp_shared
+        from ..magi2_moe_fast import pack_fast_experts_ck, pack_fast_shared_ck
 
         cfg = self.cfg
         self.rank = int(rank)
@@ -222,14 +223,14 @@ class Magi2GigaDiT:
         if moe_ck:
             for part in ("shared", "experts"):
                 t0 = time.perf_counter()
-                host = pack_mlp_shared(cfg, ck, moe_ck) if part == "shared" else \
-                    pack_mlp_experts(cfg, ck, moe_ck, self.rank)
+                host = pack_fast_shared_ck(cfg, ck, moe_ck) if part == "shared" else \
+                    pack_fast_experts_ck(cfg, ck, moe_ck, self.rank)
                 t_pack += time.perf_counter() - t0
                 upload(host)
                 del host
         else:  # no MoE layer: the kernel ignores these inputs
-            for k in MOE_WEIGHTS:
-                dt = torch.int32 if k == "moe_place" else torch.float32 if k == "moe_bias" else torch.bfloat16
+            for k in FAST_WEIGHTS:
+                dt = torch.int32 if k == "moe_rinfo" else torch.float32 if k == "moe_bias" else torch.bfloat16
                 self.w[k] = torch.zeros(1, 1, dtype=dt, device=self.device)
         self.w["ltab"] = torch.from_numpy(gc.layer_table(cfg)).to(self.device)
         self.timings["pack_s"], self.timings["upload_s"] = t_pack, t_up

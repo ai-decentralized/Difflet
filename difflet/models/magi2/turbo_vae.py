@@ -397,8 +397,8 @@ def set_row_halo(module: nn.Module, halo) -> int:
 def video_to_uint8(video: torch.Tensor) -> torch.Tensor:
     """Reference post-processing: ``[1, 3, F, H, W]`` in [-1, 1] -> ``[F, H, W, 3]`` uint8
     (x * 0.5 + 0.5, clamp, * 255, truncate)."""
-    frames = video[0].float().mul(0.5).add_(0.5).clamp_(0, 1)
-    return frames.permute(1, 2, 3, 0).mul_(255).to(torch.uint8).contiguous()
+    frames = (video[0].float() * 0.5 + 0.5).clamp(0, 1)
+    return (frames.permute(1, 2, 3, 0) * 255).to(torch.uint8).contiguous()
 
 
 __all__ = [

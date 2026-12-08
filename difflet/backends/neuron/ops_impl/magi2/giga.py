@@ -2,20 +2,23 @@
 
 The rolled layer loop (``nl.fori_loop`` + ``nl.if_else`` on the runtime layer table), the glue, the barriers and
 the buffers are the real design (giga_contract.md section 5); the attention block is magi2_attn_block, the MoE
-layers' MLP magi2_moe_block (EP over all ranks), the dense layers' MLP dense_kernels.dense_mlp_block.
+layers' MLP magi2_moe_fast (EP over all ranks), the dense layers' MLP dense_kernels.dense_mlp_block.
 """
 from __future__ import annotations
+
+import os
 
 import nki
 import nki.isa as nisa
 import nki.language as nl
 import nki.lnc
+from nki.compiler import Allocation, AllocationMode, CompileConfig
 
 from . import giga_cfg as gc
 from .giga_cfg import Magi2GigaCfg
 from .glue import COEF_COLS, HEAD_COLS, P, boundary, dyn, embed
 from ..magi2_attn_block import attn_block, attn_workspace
-from ..magi2_moe_block import mlp_workspace, moe_block
+from ..magi2_moe_fast import FAST_WEIGHTS, fast_workspace, moe_fast_block
 from ...magi2.mlp.dense_kernels import dense_mlp_block
 
 CFGS: dict[str, Magi2GigaCfg] = {"540p": Magi2GigaCfg()}
@@ -40,12 +43,23 @@ def _layer_ref(cfg: Magi2GigaCfg, ltab, l):
             "mlp_slot": tuple(vals[gc.LT_MLP_V:gc.LT_MLP_T + 1])}
 
 
-@nki.jit
+# NKI allocates SBUF and schedules (the flow the standalone builds use). Left to the backend's coloring allocator,
+# which may not spill inside kernels, the fast MoE block's buffers do not fit (NCC_EGCA111).
+# SBUF tiles in RING mode: a load into a new tile gets a fresh address and does not wait for the readers of an
+# earlier tile (FAST reuses just-freed addresses: every weight-streaming GEMM ran ~2x slower, -0.16 s/step).
+# PSUM / HBM stay FAST (RING OOMs PSUM in the attention block). RING can fragment SBUF: a kernel shape that does
+# not fit falls back to FAST, then MAX_REUSE (the 1-layer gate kernel does). MAGI2_GIGA_SBUF=fast: the old mode.
+_SBUF_MODE = {"fast": AllocationMode.FAST, "ring": AllocationMode.RING}[os.environ.get("MAGI2_GIGA_SBUF", "ring")]
+GIGA_COMPILE = CompileConfig(allocation=Allocation.LINEAR, scheduling=True, experimental_allocation_mode=AllocationMode.FAST,
+                             experimental_sbuf_allocation_mode=_SBUF_MODE, sbuf_allocation_fallback=True)
+
+
+@nki.jit(compile_config=GIGA_COMPILE)
 def magi2_giga_step(x_tok, temb4, x0g, txt_idx, rope, seg, row_mod, ltab,
                     emb_v, emb_vb, emb_a, emb_ab, mhc_phi, mhc_coef, attn_gain, mlp_gain, head_w,
                     attn_wqkv, attn_wg, attn_wo, attn_qgain, attn_kgain, attn_sink, attn_shift,
-                    dmlp_wug, dmlp_wd, moe_wsplit, moe_wmerge, moe_router, moe_bias, moe_wg, moe_wu, moe_wdn,
-                    moe_sh_w1, moe_sh_w2, moe_msh_w1, moe_msh_w2, moe_place, cfg_name="540p", rolled=True,
+                    dmlp_wug, dmlp_wd, moe_wsplit, moe_router, moe_bias, rx_wgu, rx_wd, moe_wmerge,
+                    moe_sh_w1, moe_sh_w2, moe_msh_w1, moe_msh_w2, moe_rinfo, cfg_name="540p", rolled=True,
                     debug_x=False, skip=""):
     """One DiT step on one rank: the attention block, the MoE block (EP over all ranks),
     the dense SwiGLU7 MLP block on the dense layers. Returns v [S, 64] fp32 (and the final residual X with
@@ -68,13 +82,11 @@ def magi2_giga_step(x_tok, temb4, x0g, txt_idx, rope, seg, row_mod, ltab,
     attn_w = dict(attn_wqkv=attn_wqkv, attn_wg=attn_wg, attn_wo=attn_wo, attn_qgain=attn_qgain,
                   attn_kgain=attn_kgain, attn_sink=attn_sink, attn_shift=attn_shift)
     cp_groups = cfg.cp_groups()
-    moe_w = dict(moe_wsplit=moe_wsplit, moe_wmerge=moe_wmerge, moe_router=moe_router, moe_bias=moe_bias,
-                 moe_wg=moe_wg, moe_wu=moe_wu, moe_wdn=moe_wdn, moe_sh_w1=moe_sh_w1, moe_sh_w2=moe_sh_w2,
-                 moe_msh_w1=moe_msh_w1, moe_msh_w2=moe_msh_w2, moe_place=moe_place)
+    moe_w = dict(zip(FAST_WEIGHTS, (moe_wsplit, moe_router, moe_bias, rx_wgu, rx_wd, moe_wmerge, moe_sh_w1,
+                                    moe_sh_w2, moe_msh_w1, moe_msh_w2, moe_rinfo)))
     mlp_ws = ({s.name: nl.ndarray(s.shape, dtype=s.dtype, buffer=s.buffer, name=s.name)
-               for s in mlp_workspace(cfg, lnc=npg)} if cfg.n_moe > 0 and not {"mlp", "moe"} & set(skip.split(","))
+               for s in fast_workspace(cfg, lnc=npg)} if cfg.n_moe > 0 and not {"mlp", "moe"} & set(skip.split(","))
               else None)
-    ep_group = [list(range(cfg.ranks))]
 
     def bar(t):
         if npg > 1:
@@ -109,7 +121,7 @@ def magi2_giga_step(x_tok, temb4, x0g, txt_idx, rope, seg, row_mod, ltab,
                 nl.if_else(lref["is_moe"], lambda: None, dense)
             elif cfg.n_moe > 0:
                 nl.if_else(lref["is_moe"],
-                           lambda: moe_block(cfg, xn, yo, seg, row_mod, lref, moe_w, mlp_ws, ep_group), dense)
+                           lambda: moe_fast_block(cfg, xn, yo, seg, row_mod, lref, moe_w, mlp_ws), dense)
             else:
                 dense()
         bar(yo)

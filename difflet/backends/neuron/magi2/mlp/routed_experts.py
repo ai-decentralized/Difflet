@@ -119,18 +119,22 @@ def _dyn(t, pattern, off, idim: int):
 OOB_ROW = 1 << 23  # an index past every table (skipped by the indirect DMAs), exact in fp32
 
 
-def _const_col(v, dtype=nl.float32):
-    """[128, 1] tile holding v (an int, or a runtime int32 scalar) on every partition."""
-    t = nl.ndarray((P, 1), dtype=dtype, buffer=nl.sbuf)
-    if isinstance(v, int):
-        nisa.memset(dst=t, value=v)
+def _layer_col(layer, n_layers: int):
+    """[128, 1] fp32: NLOC 128 layer + p on partition p (layer an int, or a runtime int32 scalar < n_layers). The
+    runtime case reads row ``layer`` of an iota table through HBM with a dynamic offset (a scalar_store feeding a
+    DMA lands the DMA on an engine without HWDGE: neuronx-cc NCC_INLA001)."""
+    t = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
+    if isinstance(layer, int):
+        ti = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.iota(dst=ti, pattern=[[0, 1]], offset=layer * NLOC * P, channel_multiplier=1)
+        nisa.tensor_copy(dst=t, src=ti, engine=nisa.engine.gpsimd)
         return t
-    one = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
-    nisa.scalar_store(one[0:1, 0:1], v)
-    h = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.private_hbm)
-    nisa.dma_copy(dst=h, src=one)
+    tab = nl.ndarray((n_layers, P), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.iota(dst=tab, pattern=[[1, P]], offset=0, channel_multiplier=NLOC * P)
+    h = nl.ndarray((n_layers, P), dtype=nl.int32, buffer=nl.private_hbm)
+    nisa.dma_copy(dst=h, src=tab)
     ti = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=ti, src=h.ap(pattern=[[0, P], [1, 1]], offset=0))
+    nisa.dma_copy(dst=ti, src=h.ap(pattern=[[1, P], [1, 1]], offset=0, scalar_offset=layer, indirect_dim=0))
     nisa.tensor_copy(dst=t, src=ti, engine=nisa.engine.gpsimd)
     return t
 
@@ -281,8 +285,7 @@ def routed_experts(xg, tidx, texp, ntile, layer, wgu, wd, ys, *, GT: int = RX_AL
     # per-partition constants: 128 * 96 * layer + p, and OOB_ROW * (p > 0)
     iop = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
     nisa.iota(dst=iop, pattern=[[0, 1]], offset=0, channel_multiplier=1)
-    wpo = _const_col(layer * (NLOC * P))
-    nisa.tensor_tensor(dst=wpo, data1=wpo, data2=iop, op=nl.add, engine=nisa.engine.gpsimd)
+    wpo = _layer_col(layer, wgu.shape[0])
     pmb = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
     nisa.tensor_scalar(dst=pmb, data=iop, op0=nl.minimum, operand0=1.0, op1=nl.multiply, operand1=float(OOB_ROW),
                        engine=nisa.engine.vector)
@@ -355,7 +358,8 @@ def routed_experts(xg, tidx, texp, ntile, layer, wgu, wd, ys, *, GT: int = RX_AL
                         for jj in range(2):
                             _down_j(hT[sl], wd_s[sl], yacc, 2 * (q - LAG) + jj, GT)  # down of group l
                 yb = nl.ndarray((P, GT, D), dtype=nl.bfloat16, buffer=nl.sbuf)
-                nisa.tensor_copy(dst=yb, src=yacc, engine=nisa.engine.vector)  # one instruction over both banks
+                # one instruction over both banks; on ACT (DVE carries the SwiGLU7 clamps / products): -3 ms/step
+                nisa.tensor_copy(dst=yb, src=yacc, engine=nisa.engine.scalar)
                 t0 = (g0 + s) * GT
                 nisa.dma_copy(dst=ys.ap(pattern=[[GT * D, P], [1, GT * D]], offset=0, scalar_offset=t0 * P,
                                         indirect_dim=0), src=yb)

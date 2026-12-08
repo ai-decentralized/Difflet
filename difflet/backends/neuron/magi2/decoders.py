@@ -18,7 +18,8 @@ host) stays on the host with the mp4 encode.
 
 In compile mode each resnet, each up-block, ``conv_in`` and ``conv_out`` of the video decoder is a
 compiled region (the halo exchange inside), and the audio decoder is one region; the chunk plan's
-first / middle / last chunks give three shapes per region.
+first / middle / last chunks give three shapes per region. ``video_to_uint8`` is a region too: run as
+eager neuron ops it took ~40 s per request (measured 2026-12-07; ~2 ms compiled, the same bytes).
 """
 
 from __future__ import annotations
@@ -58,6 +59,13 @@ def resample_audio(raw: torch.Tensor) -> torch.Tensor:
     return fourier_resample(raw, int(raw.shape[0] * 441 / 512), dim=0)
 
 
+class _VideoToUint8(torch.nn.Module):
+    """``video_to_uint8`` as a module, so that it compiles as a region."""
+
+    def forward(self, video: torch.Tensor) -> torch.Tensor:
+        return video_to_uint8(video)
+
+
 class Magi2DeviceDecoders:
     """``load()``, then ``decode_video(latent)`` on every rank and ``decode_audio(latent)`` on
     ``audio_rank``. ``group``/``rank``/``world`` default to the default process group."""
@@ -80,6 +88,7 @@ class Magi2DeviceDecoders:
         self.video_dtype, self.audio_dtype = video_dtype, audio_dtype
         self.compile_backend = compile_backend or ("neuron" if self.device.type == "neuron" else "aot_eager")
         self.video: Magi2TurboVAEDecoder | None = None
+        self.to_uint8 = _VideoToUint8()
         self.audio: Magi2AudioDecoder | None = None
         self.timings: dict[str, float] = {}
 
@@ -108,6 +117,7 @@ class Magi2DeviceDecoders:
         dec = self.video.decoder
         for region in (dec.conv_in, dec.conv_out, *dec.mid_block.resnets, *dec.up_blocks):
             compile_region(region, backend=self.compile_backend)
+        compile_region(self.to_uint8, backend=self.compile_backend)
         if self.audio is not None:
             compile_region(self.audio.decoder, backend=self.compile_backend)
 
@@ -127,7 +137,7 @@ class Magi2DeviceDecoders:
         start = time.perf_counter()
         a, b = self.strip_rows(latent.shape[3])
         strip = latent[:, :, :, a:b].to(device=self.device, dtype=self.video_dtype)
-        frames = video_to_uint8(self.video.decode(strip)).cpu()
+        frames = self.to_uint8(self.video.decode(strip)).cpu()
         self.timings["video_decode_s"] = time.perf_counter() - start
         return frames
 

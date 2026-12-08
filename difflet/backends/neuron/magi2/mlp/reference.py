@@ -316,6 +316,62 @@ def moe_block_kernel_emul(xn: torch.Tensor, row_mod: torch.Tensor, w: MoEWeights
     return acc.to(bf)
 
 
+def route_kernel_emul(xn: torch.Tensor, row_mod: torch.Tensor, w: MoEWeights, dims: MoEDims):
+    """The NKI router's math: (xs [S, H] bf16, wts [S, flat] fp32 holding bf16 values, 0 for unselected experts and
+    pad rows)."""
+    bf = torch.bfloat16
+    S, E, d = xn.shape[0], dims.experts, dims.d_head
+    valid = (row_mod.reshape(-1).long() < 3).float()
+    xs = (xn.float() @ w.split.float().T).to(bf)
+    sc = torch.sigmoid(torch.einsum("thd,hed->the", xs.float().view(S, dims.heads, d),
+                                    w.gate.float().view(dims.heads, E, d)))
+    sel = sc + w.bias.float().view(dims.heads, E)
+    thr = sel.topk(dims.top_k, dim=-1).values[..., -1:]
+    wsel = torch.where(sel >= thr, sc, torch.zeros_like(sc))
+    wn = wsel * (1.0 / wsel.sum(-1, keepdim=True).clamp(min=ROUTE_NORM_EPS)) * valid.view(S, 1, 1)
+    return xs, (wn * dims.route_scale).to(bf).float().reshape(S, -1)
+
+
+def dense_tail_emul(xn: torch.Tensor, row_mod: torch.Tensor, routed: torch.Tensor, w: MoEWeights) -> torch.Tensor:
+    """y = bf16(routed merge^T + shared(xn) + msse_m(xn)) the kernels' way (fc1 outputs bf16, SwiGLU7 fp32 -> bf16,
+    one fp32 chain)."""
+    bf = torch.bfloat16
+    mod = row_mod.reshape(-1).long()
+    x = xn.float()
+
+    def hid(fc1):
+        return swiglu7_interleaved((x @ fc1.float().T).to(bf).float(), bf)
+
+    acc = routed.float() @ w.merge.float().T + hid(w.shared_fc1).float() @ w.shared_fc2.float().T
+    for m in range(3):
+        acc += (hid(w.msse_fc1[m]).float() * (mod == m).float().view(-1, 1)) @ w.msse_fc2[m].float().T
+    return acc.to(bf)
+
+
+def moe_block_y_emul(xn: torch.Tensor, row_mod: torch.Tensor, w: MoEWeights, dims: MoEDims,
+                     return_routed: bool = False):
+    """One sender rank's rows through the design-Y block's algorithm and roundings (ops_impl/magi2_moe_fast.py):
+    routing as the NKI router; owner rank r (contiguous placement): bf16(fp32 sum over r's experts of
+    w * bf16(expert_f32(x))); chip c (ranks 4c..4c+3): bf16(fp32 sum of its owners' partials) (the reduce_scatter);
+    routed = bf16(fp32 sum of the chips' partials of each head); dense tail as the kernels."""
+    bf = torch.bfloat16
+    S, H, E, d, L = xn.shape[0], dims.hidden, dims.experts, dims.d_head, dims.local_experts
+    xs, wts = route_kernel_emul(xn, row_mod, w, dims)
+    chips = torch.zeros(dims.ranks // 4, S, H)
+    for r in range(dims.ranks):
+        part = torch.zeros(S, H)
+        for fe in range(L * r, L * (r + 1)):
+            rows = torch.nonzero(wts[:, fe] != 0).flatten()
+            if rows.numel():
+                h = fe // E
+                ys = expert_f32(xs[rows, h * d:(h + 1) * d], fe, w).to(bf).float()
+                part[rows, h * d:(h + 1) * d] += wts[rows, fe].view(-1, 1) * ys
+        chips[r // 4] += part.to(bf).float()
+    routed = chips.to(bf).float().sum(0).to(bf)
+    y = dense_tail_emul(xn, row_mod, routed, w)
+    return (y, routed) if return_routed else y
+
+
 # ------------------------------------------------------------------------------------------- weights
 
 
