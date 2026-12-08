@@ -86,6 +86,8 @@ class CudaHunyuanVideoApplication(GpuApplication):
             self.transformer_path,
             **self.shape,
             text_seq_len=self.text_seq_len,
+            tp_degree=int(self.parallel.tp_degree),
+            sp_enabled=bool(self.parallel.sp_enabled),
             torch_dtype=self.dtype,
         )
         self.transformer = CudaHunyuanVideoTransformerApplication(

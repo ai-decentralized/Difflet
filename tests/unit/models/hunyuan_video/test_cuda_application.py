@@ -278,3 +278,31 @@ def test_real_bf16_driver_preserves_reference_loop_rounding_and_actual_timestep_
         == [1000.0, 932.0, 776.0]
     )
     assert float(stock.scheduler.timesteps[1]) != component.observed[1][1]
+
+
+# ------------------------------------------------------- tensor and sequence parallelism
+
+
+def _build_with_config(tmp_path, parallel):
+    import json
+
+    from difflet.backends.cuda.hunyuan_video.application import CudaHunyuanVideoApplication
+    from tests.unit.backends.test_cuda_hunyuan_transformer import TINY
+
+    (tmp_path / "transformer").mkdir(exist_ok=True)
+    (tmp_path / "transformer" / "config.json").write_text(json.dumps(TINY))
+    return CudaHunyuanVideoApplication(
+        model_path=str(tmp_path),
+        parallel=parallel,
+        dtype="bf16",
+        shape=dict(height=32, width=32, num_frames=9),
+        device="cpu",
+    )
+
+
+def test_the_parallel_config_reaches_the_dit_config(tmp_path):
+    from difflet.pipeline.parallel_config import DiffletParallelConfig
+
+    app = _build_with_config(tmp_path, DiffletParallelConfig(tp_degree=2, sp_enabled=True))
+    assert (app.config.tp_degree, app.config.sp_enabled) == (2, True)
+    assert app.transformer.config.tp == 2  # the component's mesh
