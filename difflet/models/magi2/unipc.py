@@ -14,7 +14,7 @@ a host table, so one small graph (no Python branching, no host sync) serves ever
 Every scalar (``sigma``, ``sigma_t / sigma_s0``, ``alpha_t * h_phi_1``, ``alpha_t * B_h``,
 ``rk``, ``rho``) is computed exactly as the reference computes it, in fp32 torch on the host
 (``FlowUniPCTable``), and the elementwise ops follow the reference's order, so on CPU the update
-is bit-equal to the reference scheduler (``scripts/magi2_unipc_parity.py``). The state per
+is bit-equal to the reference scheduler. The state per
 modality is ``(x, last_sample, m_prev, m_prev2)``; on the neuron backend it lives on the device in
 the DiT's token layout (each rank its own rows; cond rank r and uncond rank r + 16 hold the same
 rows and compute the same update).

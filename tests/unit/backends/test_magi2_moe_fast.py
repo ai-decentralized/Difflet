@@ -22,7 +22,7 @@ from difflet.backends.neuron.ops_impl import magi2_moe_fast as mf  # noqa: E402
 
 FC = mf.FCfg(S=256, H=768, heads=3, E=256, top_k=6, ranks=8, n_moe=2)
 DIMS = ref.MoEDims(hidden=FC.H, heads=FC.heads, experts=FC.E, top_k=FC.top_k, d_expert=1280, d_shared=1280,
-                   d_msse=1280, ranks=FC.ranks)
+                   d_msse=1280)
 # per rank (video_end, audio_end, text_end)
 SEGS = [(256, 256, 256), (100, 150, 256), (0, 40, 200), (0, 0, 5), (256, 256, 256), (256, 256, 256),
         (30, 60, 90), (256, 256, 256)]

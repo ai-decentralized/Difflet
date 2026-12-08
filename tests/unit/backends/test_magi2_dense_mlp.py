@@ -2,8 +2,7 @@
 modes (subprocesses):
 - dense SwiGLU7 MLP block vs reference.dense_mlp_ref: static and runtime weight slots, the all-video fast path and
   the per-modality fori path (mixed segs, odd lengths, tiny ranges, all pad);
-- MoE layers' dense pieces (split_head_T, shared_msse, merge_out) vs torch with the roundings of
-  reference.moe_block_kernel_emul.
+- MoE layers' dense pieces (split_head_T, shared_msse, merge_out) vs torch with the kernel's roundings.
 """
 from __future__ import annotations
 

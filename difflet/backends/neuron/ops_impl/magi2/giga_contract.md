@@ -1,8 +1,8 @@
-# MAGI-2 giga kernel: sub-kernel contract (v1.2)
+# MAGI-2 giga kernel: sub-kernel contract
 
 The HBM layouts, dtypes, program split, workspaces, weight packing and call protocol shared by the giga kernel's
 sub-kernels (attention block, MLP / MoE block, glue). Rules it follows: our own NKI code, MAGI-2's own token layout,
-everything on the device. Section 9 lists what was verified and how.
+everything on the device.
 
 ## 0. Static configuration (one SPMD NEFF for all 32 ranks)
 
@@ -41,7 +41,6 @@ Per-rank runtime inputs (int32, in HBM, constant for a request):
   rank 31 → (1664, 1914, 2343, 58023). Mixed tiles (local tile 14 on ranks 15/31) are real.
 - `row_mod [S, 1]` int32: per row 0 video, 1 audio, 2 text, 3 pad. It is the same information as seg in per-row
   form, so a kernel can select per-modality data per row (indirect DMA / masks) with no control flow.
-- `rank_info [1, 4]` int32 = (rank, cfg index, cp index c, 0). `nki.collectives.rank_id()` works as well.
 
 Modality-dependent work must be selected per row (data selection, masks, row ranges). The kernel must not specialise
 on the rank in Python.
@@ -98,10 +97,10 @@ glue reads yo, X → writes X, xn     (next boundary)
   `ep_group = [[0..31]]`, `cfg_pairs = [[r, r+16] for r in 0..15]`. Only the sub-kernel that issues a collective
   touches its staging buffers.
 
-## 5. Layer loop: a real loop (decided, verified in simulator and neuronx-cc)
+## 5. Layer loop: a real loop
 
 ```
-x_tok, temb → embed (video/audio embedders fp32-exact, + static x0_text, temb into cols [0,64)) → X
+x_tok, temb → embed (video/audio embedders fp32-exact, + static x0g text rows, temb into cols [0,64)) → X
 glue: enter(attn, layer 0)
 nl.fori_loop(0, 40, body, unroll=False):     # one traced body for all 40 layers
     body(l):
@@ -112,11 +111,10 @@ nl.fori_loop(0, 40, body, unroll=False):     # one traced body for all 40 layers
         glue: leave(mlp) + enter(attn, l+1)  # at l = 39 the enter half is skipped (if_else)
 head: final_norm(w+1) + final_linear (fp32-exact) → v [S, 64] fp32
 ```
-- Why not unrolled: attention alone is ~245k instructions per call fully unrolled (attn.md). 40 unrolled layers would
+- Why not unrolled: attention alone is ~245k instructions per call fully unrolled. 40 unrolled layers would
   be ~10M+ instructions per program, over the neuronx-cc limit (NCC_EVRF007, ~5M) and with hours of compile time.
   With the rolled loop, every block is traced once. Instruction budget per program: glue ≤ 60k,
-  attention ≤ 300k, dense MLP ≤ 150k, MoE ≤ 300k, about 0.8M in total. Compile time for the full kernel will be
-  measured with the skeleton (milestone 3). Small probes compile in 3-5 s.
+  attention ≤ 300k, dense MLP ≤ 150k, MoE ≤ 300k, about 0.8M in total. The full kernel compiles in about 2.5 min.
 - **Consequences for sub-kernels:**
   1. The layer is a runtime value. Every argument derived from it (`lref.l`, slots, indices) may be an `NkiScalar`.
      Select per-layer weights only through dynamic HBM offsets: `t.ap(pattern=..., offset=..., scalar_offset=s,
@@ -135,19 +133,19 @@ head: final_norm(w+1) + final_linear (fp32-exact) → v [S, 64] fp32
 - Slot numbering: dense layers 0, 1, 38, 39 have d = 0, 1, 2, 3. Then attn_slot(l, m) = 3d + m for dense layers
   and 12 + (l − 2) for MoE layers (all three modalities point to the same slot). mlp_slot(d, m) = 3d + m.
   moe_idx = l − 2. Modality m: 0 video, 1 audio, 2 text. For a pad row, use the text slot or skip the row.
-- No next-layer prefetch is needed in v1. All weights are HBM-resident and replicated (section 7), the big weights
+- No next-layer prefetch is needed. All weights are HBM-resident and replicated (section 7), the big weights
   are streamed per tile inside the blocks anyway, and the small per-layer glue weights take a few µs to load. If the
   memory fallback (dense weights sharded over CP-16) is ever needed, the layer-(l+1) all-gather goes into the body
   with a ping-pong buffer selected by `l % 2`.
 
 ## 6. Weight packing (stacked HBM inputs; straight from checkpoint tensors)
 
-Rule: all linear weights are stored **K-major (W^T = [in, out])**, the layout a TensorE stationary/moving operand
-loads with contiguous rows. Otherwise each tensor keeps the checkpoint's order: q|k|v blocks, head h at h·128+d,
-modality m at checkpoint block m, flat expert id = head·256 + expert. Norm gains are stored as (w + 1) in fp32. The
-+1 is done in fp32 exactly as in the reference, so the result is bit-identical. Owners may ask for a different
-layout. Each module exports a pack function, `pack_<block>(get, cfg, rank) -> dict[str, torch.Tensor]`, where
-`get(name)` returns a checkpoint tensor. The dit packer stacks the results and writes per-rank files.
+Rule: linear weights are stored **K-major (W^T = [in, out])**, the layout a TensorE stationary/moving operand
+loads with contiguous rows, unless the block packs its own layout (the MLP blocks: tile-major). Otherwise each tensor
+keeps the checkpoint's order: q|k|v blocks, head h at h·128+d, modality m at checkpoint block m, flat expert id =
+head·256 + expert. Norm gains are stored as (w + 1) in fp32. The +1 is done in fp32 exactly as in the reference, so
+the result is bit-identical. Each block's module packs its tensors from the checkpoint; `Magi2GigaDiT.load` stacks
+them and uploads them once.
 
 ### attention — 48 slots
 | tensor | shape | dtype | from |
@@ -160,22 +158,16 @@ layout. Each module exports a pack function, `pack_<block>(get, cfg, rank) -> di
 | `attn_shift` | [40, 24] | fp32 | softmax shift M = 1.01·√128·max\|qgain\|·max\|kgain\| over the layer's slots (pack_attn) |
 
 ### MLP — dense: 12 slots; MoE: 36 layers
-| tensor | shape | dtype | from |
-|---|---|---|---|
-| `dmlp_wug` | [12, 3072, 16384] | bf16 | `mlp.up_gate_proj.weight` [3·16384, 3072], de-interleaved to [gate 8192 \| up 8192] (gate = checkpoint rows ::2, up = 1::2) |
-| `dmlp_wd` | [12, 8192, 3072] | bf16 | `mlp.down_proj.weight` [3·3072, 8192] |
-| `moe_wsplit` / `moe_wmerge` | [36, 3072, 3072] | bf16 | `split_linear` / `merge_linear` |
-| `moe_router` | [36, 12, 256, 768] | bf16 | `moe_mlp.gate` [12·256, 256] fp32: per head W^T (d × 256 experts) split hi \| mid \| lo bf16 (sum = fp32 exactly) |
-| `moe_bias` | [36, 3072] | fp32 | `router.expert_bias_ema` (selection bias, as in the golden harness) |
-| `moe_wg`, `moe_wu` | [36, 96, 256, 1280] | bf16 | `moe_mlp.W_gate` / `W_up` [3072, 256, 1280], this rank's 96 experts |
-| `moe_wdn` | [36, 96, 1280, 256] | bf16 | `moe_mlp.W_down` [3072, 1280, 256] |
-| `moe_sh_w1` / `moe_sh_w2` | [36, 3072, 2560] / [36, 1280, 3072] | bf16 | `shared_expert_fc1` / `fc2`; fc1 de-interleaved to [gate 1280 \| up 1280] |
-| `moe_msh_w1` / `moe_msh_w2` | [36, 3, 3072, 2560] / [36, 3, 1280, 3072] | bf16 | `modality_specific_shared_expert` fc1 [3·2560, 3072] (de-interleaved [gate \| up]) / fc2 [3·3072, 1280] |
-| `moe_place` | [36, 96] | int32 | runtime: flat expert id per local slot per layer (default contiguous [96r, 96r+96)); the rank's head set is fixed |
+| tensor | from | packer |
+|---|---|---|
+| `dmlp_wug`, `dmlp_wd` | `mlp.up_gate_proj` (de-interleaved to [gate \| up]) / `mlp.down_proj`, tile-major | `dense_kernels.pack_dense_mlp` |
+| `moe_wsplit`, `moe_wmerge`, `moe_sh_w1/w2`, `moe_msh_w1/w2` | `split_linear`, `merge_linear`, shared and modality-specific shared experts, tile-major | `dense_kernels.pack_moe_dense` |
+| `moe_router` [36, 12, 256, 768] bf16 | `moe_mlp.gate` [12·256, 256] fp32: per head W^T split hi \| mid \| lo bf16 (sum = fp32 exactly) | `router_kernel.pack_router` |
+| `moe_bias` [36, 3072] fp32 | `router.expert_bias_ema` (selection bias, as in the golden harness) | `magi2_moe_fast.pack_fast_shared_ck` |
+| `rx_wgu`, `rx_wd` | `moe_mlp.W_gate` / `W_up` / `W_down`, this rank's 96 experts | `routed_experts.pack_routed_experts` |
+| `moe_rinfo` [1, 8] int32 | the rank's expert / head offsets | `magi2_moe_y.rank_info` |
 
-EP shard default: rank r holds flat experts [96r, 96r + 96), contiguous. The MoE block owns the placement through
-`moe_place` (EPLB style, within the head structure); the packer uses it. Packing functions: `pack_attn`,
-`pack_mlp` + `mlp_workspace`.
+EP shard: rank r holds flat experts [96r, 96r + 96), contiguous (`magi2_moe_fast` module docstring).
 
 ### glue, for completeness
 `mhc_phi [40, 2 (attn, mlp), 128, 96, 3·48] bf16`: φ'_m = (mhc_norm(m) + 1) ⊙ φ_branch for m = video, audio,
@@ -186,7 +178,8 @@ bias_res[16] at 12, then 0 padding.
 `attn_gain [40, 4, 3072] fp32` (attention.pre_norm + 1 per modality, row 3 = pad = 0) and `mlp_gain [40, 4, 3072]`
 (mlp.pre_norm + 1); gathered per row by row_mod (indirect DMA), so xn pad rows come out exactly 0.
 Embedders: video [48, 12288] and audio [64, 12288] W^T split hi|lo bf16, plus biases. The text embedder
-[5120, 12288] fp32 is used by the once-per-request `magi2_text_embed` kernel, which writes `x0_text`.
+[5120, 12288] fp32 is packed per CP rank as a column slice split hi|mid|lo (`pack_text`) for the once-per-request
+`magi2_text_rows` kernel, which writes `x0g`.
 Head: final_norm_{video,audio} + 1 folded into final_linear_{video,audio}, W^T split hi|lo, video padded 48 → 64.
 
 ## 7. HBM budget per rank (24 GiB = 25.8 GB)
@@ -199,7 +192,7 @@ Head: final_norm_{video,audio} + 1 folded into final_linear_{video,audio}, W^T s
 | experts, 96 per rank × 36 layers × 1.97 MB | 6.79 |
 | glue weights + text embedder (fp32) | 0.37 |
 | **weights total** | **17.5** |
-| glue activations: X [S,12288] bf16 91 MB, x0_text 91 MB, xn 23, yo 23, coef [S,32] fp32, v [S,64] fp32 | 0.23 |
+| glue activations: X [S,12288] bf16 91 MB, x0g [16·1792, 768] bf16 44 MB, xn 23, yo 23, coef [S,32] fp32, v [S,64] fp32 | 0.18 |
 | attn workspace (cap) | 1.5 |
 | MLP workspace (cap) | 2.0 |
 | text encoder (on device) | 2.0 |
@@ -208,7 +201,7 @@ Head: final_norm_{video,audio} + 1 folded into final_linear_{video,audio}, W^T s
 The fallback if this does not fit: shard the attention / dense-MLP weights over CP-16 and all-gather
 under the previous layer. That saves up to ~6 GB.
 
-## 8. Giga kernel I/O (per rank, per step) and the host protocol (v1.2)
+## 8. Giga kernel I/O (per rank, per step) and the host protocol
 
 Kernel `magi2_giga_step(x_tok, temb4, x0g, txt_idx, rope, seg, row_mod, ltab, <weights of section 6>)`:
 - runtime per step: `x_tok [S, 64] fp32` (the reference's `x[:, :64]` rows: video channels in [0,48) with 48..63
@@ -220,23 +213,21 @@ Kernel `magi2_giga_step(x_tok, temb4, x0g, txt_idx, rope, seg, row_mod, ltab, <w
   text, 0 elsewhere), `rope [S, 96] fp32`, `seg [1, 4]`, `row_mod [S, 1]` (giga_cfg.rank_tables).
 - constant: `ltab [40, 12] int32` and the weights of section 6.
 - output: `v [S, 64] fp32` = the reference post-adapter rows (video cols [0,48), audio [0,64), others 0).
-- weights (v1.3, 2026-12-07): the glue/attention/dense inputs of section 6 (`emb_*`, `mhc_phi`, `mhc_coef`,
-  `attn_gain`, `mlp_gain`, `head_w`, `attn_*`, `dmlp_wug`, `dmlp_wd`) then the 12 `MOE_WEIGHTS` of magi2_moe_block
-  (`moe_wsplit, moe_wmerge, moe_router, moe_bias, moe_wg, moe_wu, moe_wdn, moe_sh_w1, moe_sh_w2, moe_msh_w1,
-  moe_msh_w2, moe_place`; the placeholder `ph_w` is gone). Keyword options: `cfg_name`, `rolled`, `debug_x` (also
-  return the final residual X), `skip` (profiling only: comma list of attn / mlp / moe).
+- weights: the glue/attention/dense inputs of section 6 (`emb_*`, `mhc_phi`, `mhc_coef`, `attn_gain`, `mlp_gain`,
+  `head_w`, `attn_*`, `dmlp_wug`, `dmlp_wd`) then the 11 `FAST_WEIGHTS` of magi2_moe_fast (`moe_wsplit, moe_router,
+  moe_bias, rx_wgu, rx_wd, moe_wmerge, moe_sh_w1, moe_sh_w2, moe_msh_w1, moe_msh_w2, moe_rinfo`). Keyword options:
+  `cfg_name`, `debug_x` (also return the final residual X).
 
 Host protocol (`Magi2NeuronPipeline`), implemented by
 `difflet/backends/neuron/ops_impl/magi2/dit.py: Magi2GigaDiT`:
 - `Magi2GigaDiT(checkpoint_root, *, cfg_name, device, video_thw, n_audio, timesteps, exec_mode, layers=None,
-  debug_x=False, skip="")`; `load(rank)` packs and uploads this rank's weights (MoE experts: only the rank's EP
+  debug_x=False)`; `load(rank)` packs and uploads this rank's weights (MoE experts: only the rank's EP
   rows, read with safetensors get_slice). `layers` (a truncated model) and `debug_x` are for parity runs;
 - `prepare(context [1, n, 5120] bf16 on the device, layout, rank)` once per request: tables, rope rows, x0g
   (text-rows op on the device);
 - `dit(x [S, 64] fp32, t/1000 (0-d fp32), step) -> v [S, 64] fp32` once per step: one giga op launch inside
   `torch.compile(backend="neuron", fullgraph=True)`. temb4 = row `step` of a table built on the host from the
-  schedule (`Magi2GigaDiT(..., timesteps=<t/1000 [steps]>)` or `dit.set_timesteps(...)`); without it the row is
-  built from `timestep` on the first use of each step index (one device-to-host read).
+  schedule (`Magi2GigaDiT(..., timesteps=<t/1000 [steps]>)` or `dit.set_timesteps(...)`).
 - The rope rows and the temb table are constants of the configuration / schedule computed once on the host in
   fp32 exactly as the reference (device sin/cos of arguments up to ~1000 rad would not be exact).
 CFG between rank r and r+16 and the FlowUniPC update run in the device sampler graph.
@@ -244,17 +235,3 @@ CFG between rank r and r+16 and the FlowUniPC update run in the device sampler g
 Residual stream (glue internal, listed for reference): `X [S, 12288] bf16` shared_hbm, stream n = columns
 [3072n, 3072n + 3072), updated in place. mHC coefficients of the current sub-block (post[4], res[16] in bf16 values)
 go in `coef [S, 32] fp32`. Sinkhorn runs batched over a program's tiles ([128, tiles·16]), off the per-tile path.
-
-## 9. Verified (CPU NKI simulator + offline neuronx-cc 2.29 compile for trn2; no device)
-
-Verified with small NKI probe kernels (compile + simulator):
-- `probe_loop.py`: `nl.fori_loop` layer loop with a runtime layer index into a stacked HBM weight
-  (`.ap(scalar_offset=l)`), a nested rolled tile loop with runtime bounds from an int32 table, the LNC2 program
-  split with `nki.lnc.core_barrier`. LNC1 and LNC2 simulation give max err 4.8e-7. Compiles at LNC2.
-- `probe_cc_loop.py`: `all_gather` inside a rolled `fori_loop`, multi-rank simulation (4 ranks) gives max err 0.
-  Compiles.
-- `probe_layers.py`: the planned structure: fori over layers, DMA of the ltab row by scalar_offset, scalar_load of
-  is_moe/slot, `nl.if_else(is_moe, all_reduce branch, all_gather branch)`, weight by slot, barriers between phases.
-  4-rank simulation at LNC1 and LNC2 gives max err 4.9e-7. neuronx-cc compiles it at LNC1 and LNC2 (3 s each).
-- Not yet verified: runtime behaviour on device (fori/if_else overhead, LNC2 barrier cost). That needs a device
-  window.

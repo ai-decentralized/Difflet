@@ -48,9 +48,6 @@ P = 128
 EPS = 1e-12
 WsSpec = my.WsSpec
 SORT_TU = 8  # sort tasks per pipeline stage (two stages in flight; 4: +3 ms/step)
-# "auto": compact combine + exact dense fallback on overflow; "compact" / "dense": one path (set the module
-# attribute in tests / profiling; "compact" alone is exact only while no out tile overflows)
-COMBINE = "auto"
 FAST_WEIGHTS = ("moe_wsplit", "moe_router", "moe_bias", "rx_wgu", "rx_wd", "moe_wmerge", "moe_sh_w1", "moe_sh_w2",
                 "moe_msh_w1", "moe_msh_w2", "moe_rinfo")
 
@@ -144,13 +141,6 @@ def fast_workspace(cfg, lnc: int = 2) -> list[WsSpec]:
         WsSpec("y_routed", (fc.S, fc.H), bf, buf),
         WsSpec("y_ovf", (1, 2), nl.int32, buf),
     ] + my.sort_workspace(y, lnc) + dk.moe_dense_workspace(fc, lnc)
-
-
-def workspace_bytes(cfg) -> int:
-    tot = 0
-    for s in fast_workspace(cfg):
-        tot += int(np.prod(s.shape)) * (2 if s.dtype in (nl.bfloat16, nl.uint16) else 4)
-    return tot
 
 
 # ------------------------------------------------------------------------------------------------ packing
@@ -295,7 +285,7 @@ def _route(fc: FCfg, xsT, t0: int, nt: int, g, bias, valid, pw2, bits, ids, wts)
 
 def _sender(fc: FCfg, xn, row_mod, w, ws, mi, p: int, npg: int):
     y = fc.y
-    H, heads, E, K, DH, KT = fc.H, fc.heads, fc.E, fc.top_k, fc.DH, fc.KT
+    heads, E, K, DH, KT = fc.heads, fc.E, fc.top_k, fc.DH, fc.KT
     chips, Q, CU, MW, IW, B0 = fc.chips, y.Q, y.CU, y.MW, y.IW, y.B0
     NW = fc.flat // 16
     send = ws["y_send"]
@@ -663,16 +653,14 @@ def _assemble(fc: FCfg, ws, p: int, npg: int):
 # ------------------------------------------------------------------------------------------------ the block
 
 
-def _lref(lref, field, default=None):
-    if isinstance(lref, dict):
-        return lref.get(field, default)
-    return getattr(lref, field, default)
+def _lref(lref, field):
+    return lref[field] if isinstance(lref, dict) else getattr(lref, field)
 
 
 def moe_fast_block(cfg, xn, yo, seg, row_mod, lref, w, ws, *, lag: int = 1):
     """Inline sub-kernel: yo [S, H] bf16 = the MoE MLP of xn [S, H] bf16 (layer lref; module docstring).
 
-    lref: dict / LayerRef with ``moe_idx`` (int or NkiScalar; default l - 2). w: dict of FAST_WEIGHTS (stacked over
+    lref: dict / LayerRef with ``moe_idx`` (int or NkiScalar). w: dict of FAST_WEIGHTS (stacked over
     the MoE layers; moe_rinfo [1, 8] int32 per rank). ws: dict of fast_workspace(cfg). row_mod [S, 1] int32 (3 =
     pad row: not routed); seg [1, 4] int32 (video_end, audio_end, text_end) for io's dense pieces."""
     fc = fcfg(cfg)
@@ -681,8 +669,6 @@ def moe_fast_block(cfg, xn, yo, seg, row_mod, lref, w, ws, *, lag: int = 1):
     npg = nl.num_programs(0)
     p = nl.program_id(0) if npg > 1 else 0
     mi = _lref(lref, "moe_idx")
-    if mi is None:
-        mi = _lref(lref, "l") - 2
     g_all = ncc.ReplicaGroup([list(range(fc.ranks))])
     g_chip = ncc.ReplicaGroup(chip_groups(fc.ranks))
 
@@ -697,12 +683,8 @@ def moe_fast_block(cfg, xn, yo, seg, row_mod, lref, w, ws, *, lag: int = 1):
     rx.routed_experts(ws["y_xg"], ws["y_tidx"].reshape((y.NTMAX * 1024,)), ws["y_texp"].reshape((1, y.T_MAX)),
                       ws["y_ntile"], mi, w["rx_wgu"], w["rx_wd"], ws["y_ys"], GT=y.align, LAG=lag)
     _bar(ws["y_ys"], npg)
-    if COMBINE == "dense":
-        _combine_dense(fc, ws, p, npg)
-    else:
-        ovf = _combine_compact(fc, ws, p, npg)
-        if COMBINE == "auto":
-            nl.if_else(ovf, lambda: _combine_dense(fc, ws, p, npg), lambda: None)
+    ovf = _combine_compact(fc, ws, p, npg)
+    nl.if_else(ovf, lambda: _combine_dense(fc, ws, p, npg), lambda: None)
     _bar(ws["y_cmb"], npg)
     ncc.reduce_scatter(srcs=[ws["y_cmb"]], dsts=[ws["y_rs"]], replica_group=g_chip, collective_dim=0, op=nl.add)
     ncc.all_to_all(srcs=[ws["y_rs"]], dsts=[ws["y_back"]], replica_group=g_all, collective_dim=0)
@@ -715,10 +697,9 @@ def moe_fast_block(cfg, xn, yo, seg, row_mod, lref, w, ws, *, lag: int = 1):
 # ------------------------------------------------------------------------------------------------ test entry
 
 
-def make_test_kernel(fc: FCfg, dynamic: bool = False, mi: int = 0, debug: bool = False, reps: int = 1):
+def make_test_kernel(fc: FCfg, dynamic: bool = False, mi: int = 0, debug: bool = False):
     """Standalone @nki.jit entry: (xn, seg, row_mod, <FAST_WEIGHTS>, mi_tab [1, 1] int32) -> yo (and routed with
-    debug). With dynamic the MoE index is read at runtime (as in the giga layer loop); reps runs the block that many
-    times (timing)."""
+    debug). With dynamic the MoE index is read at runtime (as in the giga layer loop)."""
 
     @nki.jit
     def moe_fast_test(xn, seg, row_mod, moe_wsplit, moe_router, moe_bias, rx_wgu, rx_wd, moe_wmerge, moe_sh_w1,
@@ -736,8 +717,7 @@ def make_test_kernel(fc: FCfg, dynamic: bool = False, mi: int = 0, debug: bool =
             lref = {"moe_idx": nisa.scalar_load(tab[0:1, 0:1])}
         else:
             lref = {"moe_idx": mi}
-        for _ in range(reps):
-            moe_fast_block(fc, xn, yo, seg, row_mod, lref, w, ws)
+        moe_fast_block(fc, xn, yo, seg, row_mod, lref, w, ws)
         if not debug:
             return yo
         _bar(yo, npg)

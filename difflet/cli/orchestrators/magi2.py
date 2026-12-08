@@ -12,9 +12,8 @@ fps, 100 steps (shift 7, video CFG 5, audio CFG 7). Nothing is compiled ahead of
 ``difflet compile`` is a no-op, every graph compiles at load into ``DIFFLET_COMPILE_CACHE``.
 
 The checkpoint: ``--model-path`` (stage flag), else ``$DIFFLET_MAGI2_MODEL_PATH`` (a local
-directory, e.g. ``/models/MAGI-2-preview``), else the HuggingFace cache.
-The DiT is built by the factory ``DIFFLET_MAGI2_DIT`` names (``pkg.module:callable``, called as
-``factory(model_path, parallel, device)``; default ``difflet.backends.neuron.magi2.dit:create_magi2_dit``).
+directory, e.g. ``/models/MAGI-2-preview``), else the HuggingFace cache. The DiT is the giga kernel's host
+wrapper (``difflet/backends/neuron/ops_impl/magi2/dit.py``: ``Magi2GigaDiT``).
 """
 
 from __future__ import annotations
@@ -132,7 +131,7 @@ class Magi2Orchestrator(ModelOrchestrator):
     def _stage_generate(self, args: argparse.Namespace) -> None:
         import json
 
-        from difflet.backends.neuron.magi2.pipeline import Magi2NeuronPipeline, load_dit_factory
+        from difflet.backends.neuron.magi2.pipeline import Magi2NeuronPipeline
         from difflet.backends.registry import get_backend
         from difflet.pipeline.parallel_config import DiffletParallelConfig
         from difflet.pipeline.path_resolver import resolve_model_path
@@ -149,9 +148,9 @@ class Magi2Orchestrator(ModelOrchestrator):
         pipe = Magi2NeuronPipeline(root, parallel=parallel, exec_mode=exec_mode,
                                    steps=args.steps or DEFAULT_STEPS)
         pipe.load()  # initialises the parallel mesh the DiT's groups come from
-        pipe.dit = load_dit_factory()(root, parallel, pipe.device)
-        if hasattr(pipe.dit, "set_timesteps"):  # Magi2GigaDiT: temb from the exact fp32 t/1000 table
-            pipe.dit.set_timesteps(pipe.timesteps)
+        from difflet.backends.neuron.ops_impl.magi2.dit import Magi2GigaDiT
+
+        pipe.dit = Magi2GigaDiT(root, device=str(pipe.device), timesteps=pipe.timesteps)
         times = pipe.generate(args.prompt or "", seed=args.seed, out_path=args.output if rank == 0 else None,
                               negative_prompt=args.negative_prompt)
         if rank == 0:

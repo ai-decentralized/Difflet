@@ -1,4 +1,4 @@
-"""MAGI-2 Preview text conditioning: prompt normalisation, tokenizer, Qwen3.5 feature extractor.
+"""MAGI-2 Preview text conditioning: prompt normalisation and tokenizer.
 
 Backend-neutral. Mirrors vLLM-Omni's ``vllm_omni/diffusion/models/magi2/conditioning.py`` and the
 prompt handling of ``pipeline_magi2.py`` (Apache-2.0, adapted from SandAI's MAGI-2 Preview):
@@ -6,15 +6,14 @@ prompt handling of ``pipeline_magi2.py`` (Apache-2.0, adapted from SandAI's MAGI
 * the prompt goes through ``normalize_prompt``: plain text is used byte for byte, a JSON prompt is
   rewritten to MAGI's compact markdown (``json_to_compact_markdown``); no chat template, no
   special tokens (the Qwen3.5 tokenizer adds none);
-* T2VA uses no ``<Figure N>`` token (that is image input only, ``ensure_figure_token``);
+* T2VA uses no ``<Figure N>`` token (that is image input only);
 * the negative prompt is ``DEFAULT_NEGATIVE_PROMPT`` unless ``MAGI2_NEGATIVE_PROMPT`` is set;
 * tokenizer: ``AutoTokenizer(text_encoder/, padding_side="right")`` with a CJK "isolated" split
   prepended to the pre-tokenizer; one prompt per call, ``max_length=7000``, truncation;
 * features: ``Qwen3_5TextModel(...).hidden_states[-(skip_layer + 1)]`` with ``skip_layer=2``. With
   transformers' output capture, ``hidden_states`` is ``(embeddings, layer 0 .. layer 62 outputs,
-  final_norm(layer 63 output))``, so ``hidden_states[-3]`` is the output of decoder layer 61:
-  :class:`Magi2TextEncoder` builds only the first 62 layers and no final norm (the same math,
-  2 of 64 layers cheaper, about 3 GB less).
+  final_norm(layer 63 output))``, so ``hidden_states[-3]`` is the output of decoder layer 61: the device
+  encoder (``difflet/backends/neuron/magi2/text_encoder.py``) runs only the first 62 layers and no final norm.
 """
 
 from __future__ import annotations
@@ -25,12 +24,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-import torch
-import torch.nn as nn
-
 MAX_LENGTH = 7000
-SKIP_LAYER = 2
-TEXT_HIDDEN_SIZE = 5120
 
 DEFAULT_NEGATIVE_PROMPT = (
     "Bright tones, overexposed, static, blurred details, subtitles, style, works, paintings, images, static, "
@@ -66,18 +60,6 @@ _CJK_PATTERN = (
 def negative_prompt() -> str:
     """The negative prompt the reference pipeline uses (``MAGI2_NEGATIVE_PROMPT`` overrides)."""
     return os.environ.get("MAGI2_NEGATIVE_PROMPT", DEFAULT_NEGATIVE_PROMPT)
-
-
-def ensure_figure_token(prompt: str) -> str:
-    """Image-conditioned (TI2VA) prompts only: append the ``<Figure 1>`` reference line."""
-    try:
-        value = json.loads(prompt)
-        if not isinstance(value, dict):
-            raise ValueError
-        value["reference_layer"] = ["The first frame refers to <Figure 1>"]
-        return json.dumps(value, ensure_ascii=False)
-    except (json.JSONDecodeError, TypeError, ValueError):
-        return prompt + "\nreference_layer:The first frame refers to <Figure 1>"
 
 
 # --- structured (JSON) prompts --------------------------------------------------------------
@@ -295,98 +277,12 @@ def tokenize(tokenizer, prompt: str, *, max_length: int = MAX_LENGTH, offsets: b
     )
 
 
-# --- feature extractor ----------------------------------------------------------------------
-
-
-class Magi2TextEncoder(nn.Module):
-    """Qwen3.5-27B truncated to the layers ``hidden_states[-(skip_layer + 1)]`` needs.
-
-    ``encode(prompt)`` returns ``[1, n_tokens, 5120]`` in ``dtype`` (the reference: bf16). The
-    weights are read into memory at load (``materialize=True``), so the first request does not
-    page-fault 50 GB of mmap'd safetensors.
-    """
-
-    def __init__(
-        self,
-        model_path: str | Path,
-        *,
-        dtype: torch.dtype = torch.bfloat16,
-        max_length: int = MAX_LENGTH,
-        skip_layer: int = SKIP_LAYER,
-        materialize: bool = True,
-    ) -> None:
-        super().__init__()
-        from transformers import AutoConfig, Qwen3_5TextModel
-
-        self.max_length = int(max_length)
-        self.skip_layer = int(skip_layer)
-        self.tokenizer = load_tokenizer(model_path)
-
-        config = AutoConfig.from_pretrained(str(model_path), local_files_only=True)
-        text_config = getattr(config, "text_config", config)
-        total = int(text_config.num_hidden_layers)
-        if not 0 <= self.skip_layer < total:
-            raise ValueError(f"skip_layer={skip_layer} outside a {total}-layer model")
-        self.num_layers = total - self.skip_layer if self.skip_layer else total
-        text_config.num_hidden_layers = self.num_layers
-        text_config.layer_types = list(text_config.layer_types)[: self.num_layers]
-        self.text_model = Qwen3_5TextModel.from_pretrained(
-            str(model_path),
-            config=text_config,
-            dtype=dtype,
-            local_files_only=True,
-        )
-        if self.skip_layer:
-            # hidden_states[-(skip+1)] is a raw decoder-layer output: no final norm.
-            self.text_model.norm = nn.Identity()
-        self.text_model.eval().requires_grad_(False)
-        if materialize:
-            with torch.no_grad():
-                for param in self.text_model.parameters():
-                    param.data = param.data.clone()
-
-    @property
-    def dtype(self) -> torch.dtype:
-        return self.text_model.embed_tokens.weight.dtype
-
-    def tokenize(self, prompt: str):
-        return tokenize(self.tokenizer, prompt, max_length=self.max_length)
-
-    @torch.inference_mode()
-    def encode(self, prompt: str) -> torch.Tensor:
-        inputs = self.tokenize(prompt)
-        device = self.text_model.embed_tokens.weight.device
-        outputs = self.text_model(
-            input_ids=inputs["input_ids"].to(device),
-            attention_mask=inputs["attention_mask"].to(device),
-            use_cache=False,
-            return_dict=True,
-        )
-        return outputs.last_hidden_state
-
-    forward = encode
-
-
-def pad_text_pair(context: torch.Tensor, context_null: torch.Tensor):
-    """The sampler's padding: both ``[1, L, D]`` zero-padded to ``max(L)``; true lengths kept."""
-    length = max(context.shape[1], context_null.shape[1])
-
-    def pad(x: torch.Tensor) -> torch.Tensor:
-        return torch.nn.functional.pad(x, (0, 0, 0, length - x.shape[1]))
-
-    return pad(context), pad(context_null), (int(context.shape[1]), int(context_null.shape[1]))
-
-
 __all__ = [
     "DEFAULT_NEGATIVE_PROMPT",
     "MAX_LENGTH",
-    "SKIP_LAYER",
-    "Magi2TextEncoder",
-    "ensure_figure_token",
     "json_to_compact_markdown",
     "load_tokenizer",
     "negative_prompt",
     "normalize_prompt",
-    "pad_text_pair",
     "tokenize",
 ]

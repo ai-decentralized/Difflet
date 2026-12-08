@@ -42,18 +42,6 @@ def test_negative_prompt_default_and_override(monkeypatch):
     assert conditioning.negative_prompt() == "blurry"
 
 
-def test_figure_token_only_appends():
-    assert conditioning.ensure_figure_token("a fox").endswith("\nreference_layer:The first frame refers to <Figure 1>")
-
-
-def test_pad_text_pair():
-    a, b = torch.ones(1, 3, 4), torch.ones(1, 5, 4)
-    pa, pb, lengths = conditioning.pad_text_pair(a, b)
-    assert pa.shape == pb.shape == (1, 5, 4)
-    assert lengths == (3, 5)
-    assert pa[:, 3:].abs().sum() == 0
-
-
 def test_turbo_chunk_plan_540p():
     padding, plan = turbo_vae.turbo_chunk_plan(32)
     assert padding == 3

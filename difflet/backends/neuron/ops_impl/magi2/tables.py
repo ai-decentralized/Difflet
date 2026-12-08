@@ -19,7 +19,7 @@ import math
 
 import torch
 
-from .giga_cfg import BranchLayout, Magi2GigaCfg
+from .giga_cfg import Magi2GigaCfg
 
 
 def _coords(shape, ref, offset_t=0.0) -> torch.Tensor:
@@ -77,6 +77,3 @@ def time_table(t_norm: torch.Tensor) -> torch.Tensor:
     e0 = sinusoid64(torch.zeros(1)).expand_as(e)
     return torch.stack([e, e, e0, torch.zeros_like(e)], 1).to(torch.bfloat16).contiguous()
 
-
-def layout_of(video_thw: tuple[int, int, int], n_audio: int, n_text: int) -> BranchLayout:
-    return BranchLayout(video_thw[0] * video_thw[1] * video_thw[2], n_audio, n_text)

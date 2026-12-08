@@ -55,14 +55,11 @@ import nki.isa as nisa
 import nki.language as nl
 import nki.lnc
 
+from ..magi2.mlp.routed_experts import RX_ALIGN as _RX_ALIGN  # the expert stage fixes the per-expert alignment
+
 P = 128
 BIG = float(1 << 23)          # search key of empty blocks (never < a rank)
 WsSpec = namedtuple("WsSpec", "name shape dtype buffer")
-
-try:  # the routed-expert stage fixes the per-expert tile alignment
-    from ..magi2.mlp.routed_experts import RX_ALIGN as _RX_ALIGN
-except Exception:  # pragma: no cover - routed_experts not importable
-    _RX_ALIGN = 4
 
 
 @dataclass(frozen=True)
@@ -210,115 +207,6 @@ def rank_info(k: YCfg, r: int) -> np.ndarray:
     two = int(0 < th < k.L)
     hl0 = 0 if th > 0 else 1
     return np.array([[k.B0 + j * k.WL, d0, d1, th, two, hl0, 0, 0]], np.int32)
-
-
-def owned_by(k: YCfg, h: int, e: int) -> tuple[int, int, int]:
-    """(rank, chip, chip-local bit) holding head h's expert e (flat f = E h + e)."""
-    f = k.E * h + e
-    r = f // k.L
-    return r, r // 4, f - k.CE * (r // 4)
-
-
-def pack_xg_meta(k: YCfg, sel: np.ndarray, w: np.ndarray, x: np.ndarray | None = None) -> np.ndarray:
-    """Host model of xg for one chip c (tests). sel [ranks, S, heads, K] int (head-local ids, -1 = none),
-    w [ranks, S, heads, K] float, x [ranks, S, heads, DH] or None. Returns a dict chip -> xg uint16 [NU, DH]
-    (bf16 bit patterns)."""
-    import ml_dtypes
-
-    out = {}
-    for c in range(k.ranks // 4):
-        hc0, off = chip_heads(k, c)
-        buf = np.zeros((k.NCH, k.CU * k.DH), np.uint16)
-        for jj in range(4):
-            for s in range(k.ranks):
-                ch = buf[jj * k.ranks + s]
-                rows = slice(jj * k.Q, jj * k.Q + k.Q)
-                if x is not None:
-                    xs = x[s, rows][:, [hc0, hc0 + 1]].astype(ml_dtypes.bfloat16).view(np.uint16)
-                    ch[0:k.B0] = xs.reshape(-1)
-                bits = np.zeros((4, k.Q, k.WL), np.uint16)
-                idw = np.zeros((k.Q, 4 * k.K), np.uint16)
-                for li in range(k.Q):
-                    row = jj * k.Q + li
-                    for hl in range(2):
-                        h = hc0 + hl
-                        for t in range(k.K):
-                            e = int(sel[s, row, h, t]) if h < k.heads else -1
-                            if e < 0:
-                                continue
-                            cb = hl * k.E + e - off
-                            idw[li, hl * k.K + t] = e
-                            idw[li, 2 * k.K + hl * k.K + t] = np.array(w[s, row, h, t], ml_dtypes.bfloat16).view(np.uint16)
-                            if 0 <= cb < k.CE:
-                                jr, lb = divmod(cb, k.L)
-                                bits[jr, li, lb // 16] |= np.uint16(1 << (lb % 16))
-                meta = np.concatenate([bits.transpose(1, 0, 2).reshape(k.Q, 4 * k.WL), idw], axis=1)
-                ch[k.B0:k.B0 + k.Q * k.MW] = meta.reshape(-1)
-        out[c] = buf.reshape(k.NU, k.DH)
-    return out
-
-
-def sort_ref(k: YCfg, xg_u16: np.ndarray, r: int):
-    """numpy reference of rank r's sort outputs from its chip's xg: dict tidx (slot -> unit, ZX pads, first 128 ntile
-    slots), texp, ntile, F [2, BR, NB, K] (slot or FPAD), W [2, BR, NB, K] float32, counts [L], and fc / wc [NRH, K]
-    (F / W in the combine's row order, wc 0 for pads)."""
-    import ml_dtypes
-
-    ri = rank_info(k, r)[0]
-    d = (int(ri[1]), int(ri[2]))
-    ch = xg_u16.reshape(k.NCH, k.CU * k.DH)
-    j = r % 4
-    nb, br, nbpc = k.NB, k.BR, k.nbpc
-    # M [NR(sort order), L], rows' units, ids/w
-    M = np.zeros((nb, br, k.L), bool)
-    ids = np.zeros((nb, br, 2, k.K), np.int64)
-    ws = np.zeros((nb, br, 2, k.K), np.float32)
-    for b in range(nb):
-        c, i = divmod(b, nbpc)
-        meta = ch[c, k.B0:k.B0 + k.Q * k.MW].reshape(k.Q, k.MW)
-        bits = meta[:, j * k.WL:(j + 1) * k.WL]
-        idw = meta[:, k.IW:k.IW + 4 * k.K]
-        for q in range(br):
-            li = q * nbpc + i
-            for e in range(k.L):
-                M[b, q, e] = (int(bits[li, e // 16]) >> (e % 16)) & 1
-            ids[b, q] = idw[li, 0:2 * k.K].reshape(2, k.K)
-            ws[b, q] = idw[li, 2 * k.K:].view(ml_dtypes.bfloat16).astype(np.float32).reshape(2, k.K)
-    Mf = M.reshape(-1, k.L)
-    cnt = Mf.sum(0)
-    A = P * k.align
-    ngr = -(-cnt // A)
-    start = np.concatenate([[0], np.cumsum(ngr)[:-1]]) * A
-    ntile = int(ngr.sum()) * k.align
-    T = k.T_MAX * P
-    tidx = np.full(T, k.ZX, np.int64)
-    texp = np.full(k.T_MAX, -1, np.int64)
-    slot_of = {}
-    for e in range(k.L):
-        rows = np.nonzero(Mf[:, e])[0]
-        th = int(ri[3])
-        hl = 1 if e >= th else 0
-        for n, g in enumerate(rows):
-            b, q = divmod(int(g), br)
-            c, i = divmod(b, nbpc)
-            tidx[start[e] + n] = c * k.CU + 2 * (q * nbpc + i) + hl
-            slot_of[(int(g), e)] = start[e] + n
-        texp[start[e] // P:(start[e] + ngr[e] * A) // P] = e
-    F = np.full((2, br, nb, k.K), k.FPAD, np.int64)
-    W = np.zeros((2, br, nb, k.K), np.float32)
-    for b in range(nb):
-        for q in range(br):
-            g = b * br + q
-            for hl in range(2):
-                for t in range(k.K):
-                    lid = int(ids[b, q, hl, t]) + d[hl]
-                    W[hl, q, b, t] = ws[b, q, hl, t]
-                    if 0 <= lid < k.L and M[b, q, lid]:
-                        F[hl, q, b, t] = slot_of[(g, lid)]
-    # combine order: row (c Q + li) 2 + hl, li = q nbpc + i, block b = c nbpc + i
-    fc = F.reshape(2, br, k.NCH, nbpc, k.K).transpose(2, 1, 3, 0, 4).reshape(k.NRH, k.K)
-    wc = (W * (F != k.FPAD)).reshape(2, br, k.NCH, nbpc, k.K).transpose(2, 1, 3, 0, 4).reshape(k.NRH, k.K)
-    return dict(tidx=tidx[:ntile * P], texp=texp[:ntile], ntile=ntile, F=F, W=W, counts=cnt, fc=fc, wc=wc)
 
 
 # ------------------------------------------------------------------------------------------------ workspace
@@ -869,38 +757,3 @@ def y_sort(k: YCfg, xg, rinfo, ws, mi, seg_blocks: int = 128, TU: int = 8):
 
     nl.fori_loop(0, (ntp_s + (2 * TU - 1)) // (2 * TU), pair, unroll=False)
 
-
-# ------------------------------------------------------------------------------------------------ test entry
-
-
-def make_sort_test_kernel(k: YCfg, mi: int = 0, seg_blocks: int = 128):
-    """@nki.jit (xg [NU, DH] bf16, rinfo [1, 8] int32) -> (tidx [NTMAX, 1024], texp [T_MAX, 1], ntile [1, 1],
-    fc [NRH, K] fp32, wc [NRH, K] bf16, counts [n_moe, L])."""
-
-    @nki.jit
-    def y_sort_test(xg, rinfo):
-        npg = nl.num_programs(0)
-        ws = {s.name: nl.ndarray(s.shape, dtype=s.dtype, buffer=s.buffer, name=s.name)
-              for s in sort_workspace(k, lnc=npg)}
-        y_sort(k, xg, rinfo, ws, mi, seg_blocks)
-        for name in ("y_tidx", "y_texp", "y_ntile", "y_fc", "y_wc", "y_counts"):
-            _bar(ws[name], npg)
-        outs = []
-        for name in ("y_tidx", "y_texp", "y_ntile", "y_fc", "y_wc", "y_counts"):
-            t = ws[name]
-            o = nl.ndarray(t.shape, dtype=t.dtype, buffer=nl.shared_hbm, name="o_" + name)
-            flat_n = int(np.prod(t.shape))
-            fo = o.reshape((flat_n // t.shape[-1], t.shape[-1]))
-            fi = t.reshape((flat_n // t.shape[-1], t.shape[-1]))
-            rows = fo.shape[0]
-            p = nl.program_id(0) if npg > 1 else 0
-            if p == 0:
-                for r0 in range(0, rows, P):
-                    n = min(P, rows - r0)
-                    sb = nl.ndarray((P, t.shape[-1]), dtype=t.dtype, buffer=nl.sbuf)
-                    nisa.dma_copy(dst=sb[0:n], src=fi[r0:r0 + n, :])
-                    nisa.dma_copy(dst=fo[r0:r0 + n, :], src=sb[0:n])
-            outs.append(o)
-        return tuple(outs)
-
-    return y_sort_test

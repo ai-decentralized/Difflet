@@ -44,11 +44,8 @@ chunk ahead.
 
 from __future__ import annotations
 
-import contextlib
-
 import numpy as np
 
-import nki
 import nki.isa as nisa
 import nki.language as nl
 
@@ -59,7 +56,6 @@ D, I_EXP, NLOC = 256, 1280, 96
 KT, JT = D // P, I_EXP // P
 JQ = JT // 2  # GEMM1 / eviction blocks of 2 hidden chunks
 PSUM_BANK = 2048  # bytes per partition
-ORDER = True  # each step's instructions in program order (the scheduler bunched the down matmuls -> PE waits)
 
 
 # ------------------------------------------------------------------------------------------------ packing
@@ -345,7 +341,8 @@ def routed_experts(xg, tidx, texp, ntile, layer, wgu, wd, ys, *, GT: int = RX_AL
         _load_experts(texp, ng, g0 + CG, CG + 2, GT, te1_n)
         _load_tidx(tidx, nt, g0 + CG + 3, CG, GT, PAD, ti_n)
         for s in range(CG):
-            with nl.no_reorder() if ORDER else contextlib.nullcontext():
+            # each step's instructions in program order (the scheduler bunched the down matmuls -> PE waits)
+            with nl.no_reorder():
                 sl, so = s % 2, (s + 1) % 2
                 _gather(xg, idx_c[:, GT * s:GT * (s + 1)], xr[so], GT)  # x of group l + 3
                 _w_load(wgu_s[sl], wgu, widx_c[:, s:s + 1])  # gate / up of group l + 2 (slot freed by GEMM1(l))
@@ -371,33 +368,3 @@ def routed_experts(xg, tidx, texp, ntile, layer, wgu, wd, ys, *, GT: int = RX_AL
 
     nl.fori_loop(0, nch, body, unroll=False)
 
-
-# ------------------------------------------------------------------------------------------------ test entry
-
-
-@nki.jit
-def routed_experts_entry(xg, tidx, texp, ntile, wgu, wd, layer: int = 0, GT: int = RX_ALIGN, CG: int = 16,
-                         LAG: int = 0, reps: int = 1):
-    """ys [len(tidx), 256] bf16 (rows past 128 ntile unspecified)."""
-    ys = nl.ndarray((int(np.prod(tidx.shape)), D), dtype=nl.bfloat16, buffer=nl.shared_hbm)
-    for _ in range(reps):
-        routed_experts(xg, tidx, texp, ntile, layer, wgu, wd, ys, GT=GT, CG=CG, LAG=LAG)
-    return ys
-
-
-def routed_experts_ref(xg, tidx, texp, ntile: int, w_gate, w_up, w_down):
-    """torch reference: [128 ntile, 256] bf16, ys[s] = bf16(expert_f32(xg[tidx[s]])) (expert_f32's roundings:
-    bf16 operands, fp32 GEMMs, SwiGLU7 in fp32, bf16 hidden, fp32 down). w_* [96, ...] the rank's experts."""
-    import torch
-
-    from .reference import swiglu7_pair_f32
-
-    xg, tidx, texp = torch.as_tensor(xg), torch.as_tensor(tidx).reshape(-1), torch.as_tensor(texp).reshape(-1)
-    ys = torch.zeros(P * ntile, D, dtype=torch.bfloat16)
-    te = texp[:ntile].long()
-    for e in torch.unique(te).tolist():
-        slots = (torch.nonzero(te == e).flatten()[:, None] * P + torch.arange(P)).flatten()
-        x = xg[tidx[slots].long()].float()
-        h = swiglu7_pair_f32(x @ w_gate[e].float(), x @ w_up[e].float()).to(torch.bfloat16)
-        ys[slots] = (h.float() @ w_down[e].float()).to(torch.bfloat16)
-    return ys

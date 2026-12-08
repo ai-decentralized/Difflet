@@ -1,5 +1,5 @@
 """Golden parity of the full giga kernel on 32 ranks (the real path: host wrapper Magi2GigaDiT, attention block,
-MoE block with EP over 32 ranks, dense stand-in, glue) vs the reference goldens (make_golden.py: 272p-class case,
+fast MoE block with EP over 32 ranks, dense MLP, glue) vs the reference goldens (make_golden.py: 272p-class case,
 latent 4 x 16 x 28 = 1792 video + 32 audio + 40 / 29 text rows, t = 992).
 
 32 ranks = cfg 2 x cp 16, S = 128 rows per rank (2048 per branch). ``--layers L`` runs checkpoint layers 0..L-1
@@ -141,7 +141,7 @@ def main() -> int:
     hchk = {"rope_maxabs": 0.0, "temb_maxabs": 0.0}
     for r in range(32):
         d = np.load(OUT / f"L{L}_r{r}.npz")
-        rr, nn, lo_r, b_r = r, int(d["n"]), int(d["lo"]), int(d["b"])
+        nn, lo_r, b_r = int(d["n"]), int(d["lo"]), int(d["b"])
         if nn:
             Xk[cu[b_r] + lo_r:cu[b_r] + lo_r + nn] = torch.from_numpy(d["X"][:nn])
             vk[cu[b_r] + lo_r:cu[b_r] + lo_r + nn] = torch.from_numpy(d["v"][:nn])

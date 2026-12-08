@@ -33,7 +33,7 @@ ceil(len / 2) (they share the middle row when len is odd; both write the same va
 trip counts (LNC2 rule) and no block is empty: nb = ceil(half / B_m) blocks of ceil(half / nb) valid rows in a fori
 loop, weights of slot ``mlp_slot[m]``. Pad rows [text_end, S) are written with zeros.
 
-Weight packing (this module owns it; replaces giga_contract 6's K-major dense tensors), tile-major so every
+Weight packing (this module owns it; giga_contract.md section 6), tile-major so every
 weight DMA moves >= 12 KiB contiguous per partition:
 
 * ``wug [slots, JT, 128, KT, 256]`` bf16: ``wug[s, j, p, k, c] = W_gate[128 k + p, 128 j + c]`` for c < 128 and
@@ -131,8 +131,7 @@ def pack_dense_layer(up_gate, down, cw: int = 512):
 
 
 def pack_dense_mlp(cfg, ck, layers: list[int]) -> dict:
-    """giga packer entry (replaces the K-major dmlp tensors of giga_contract 6; same signature as
-    ``pack.pack_dense_mlp``): slots 3 d + m of the dense ``layers`` (checkpoint ids, in dense order d).
+    """giga packer entry: slots 3 d + m of the dense ``layers`` (checkpoint ids, in dense order d).
     dmlp_wug [3 n_dense, JT, 128, KT, 256] bf16, dmlp_wd [3 n_dense, CT, 128, JT, CW] bf16 (module docstring)."""
     import torch
     H, F = cfg.H, cfg.ffn_dense
@@ -592,7 +591,7 @@ def _seg_scalars(seg):
 
 
 def shared_msse(cfg, xn, seg, mi, w, ws, *, blocks: tuple[int, int, int] = (512, 256, 256), act: str = "gelu",
-                round_gu: bool = True, fast: bool = True, static_balanced: bool = False):
+                round_gu: bool = True, fast: bool = True):
     """ws["mlp_ysm"] rows [0, text_end) (fp32) = shared_expert(xn) + modality_shared_expert_m(xn), m = the row's
     modality (seg); pad rows untouched. Rounding as the model: fc1 outputs bf16, SwiGLU7 in fp32 -> bf16 hidden,
     one fp32 chain over both fc2s. No collectives (overlaps the dispatch all-to-all). mi: moe index (int or
@@ -610,7 +609,7 @@ def shared_msse(cfg, xn, seg, mi, w, ws, *, blocks: tuple[int, int, int] = (512,
                        lambda r0, n, m=m: shared_msse_rows(xn, ysm, w, mi, m, r0, n, md, blocks[m], act, round_gu))
 
     def static_video():
-        for r0, n in program_blocks(S, npg, pid, 512, balanced=static_balanced):
+        for r0, n in program_blocks(S, npg, pid, 512, balanced=False):
             shared_msse_rows(xn, ysm, w, mi, 0, r0, n, md, n, act, round_gu)
 
     if fast:
@@ -619,7 +618,7 @@ def shared_msse(cfg, xn, seg, mi, w, ws, *, blocks: tuple[int, int, int] = (512,
         general()
 
 
-def merge_out(cfg, routed, seg, mi, w, ws, yo, *, block: int = 512, fast: bool = True, static_balanced: bool = False):
+def merge_out(cfg, routed, seg, mi, w, ws, yo, *, block: int = 512, fast: bool = True):
     """yo rows [0, text_end) = bf16(routed @ merge_linear^T + ws["mlp_ysm"]) (one fp32 sum, one cast); pad rows 0.
     routed [S, H] bf16 rows (the routed experts' output; pad rows not read). mi: moe index (int or runtime)."""
     S = cfg.S
@@ -637,7 +636,7 @@ def merge_out(cfg, routed, seg, mi, w, ws, yo, *, block: int = 512, fast: bool =
                                                                    src=_sb_rows(zero, n)))
 
     def static_all():
-        for r0, n in program_blocks(S, npg, pid, 512, balanced=static_balanced):
+        for r0, n in program_blocks(S, npg, pid, 512, balanced=False):
             merge_rows(routed, ysm, w, mi, yo, r0, n, md, n)
 
     if fast:
@@ -658,8 +657,8 @@ class _Cfg:
 
 @nki.jit
 def dense_mlp_entry(xn, wug, wd, seg, slot_tab=None, slots=(0, 1, 2), I: int = 8192, blocks=(512, 256, 256),
-                    act: str = "gelu", round_gu: bool = True, fast: bool = True, reps: int = 1):
-    """Standalone test / benchmark entry of ``dense_mlp_block``: xn [S, H] bf16, wug [slots, JT, 128, KT, 256],
+                    act: str = "gelu", round_gu: bool = True, fast: bool = True):
+    """Standalone test entry of ``dense_mlp_block``: xn [S, H] bf16, wug [slots, JT, 128, KT, 256],
     wd [slots, CT, 128, JT, CW], seg [1, 4] int32 -> yo [S, H] bf16. Slots: Python ints ``slots`` or, with
     ``slot_tab`` [1, 3] int32, runtime scalars read from it."""
     S, H = xn.shape
@@ -668,32 +667,16 @@ def dense_mlp_entry(xn, wug, wd, seg, slot_tab=None, slots=(0, 1, 2), I: int = 8
         st = nl.ndarray((1, 3), dtype=nl.int32, buffer=nl.sbuf)
         nisa.dma_copy(dst=st, src=slot_tab)
         slots = tuple(nisa.scalar_load(st[0:1, i:i + 1]) for i in range(3))
-    for _ in range(reps):
-        dense_mlp_block(_Cfg(S, H, I), xn, yo, wug, wd, slots, seg, blocks=tuple(blocks), act=act,
-                        round_gu=round_gu, fast=fast)
-    return yo
-
-
-@nki.jit
-def dense_mlp_fast_entry(xn, wug, wd, slot: int = 0, H: int = 3072, I: int = 8192, block: int = 512,
-                         act: str = "gelu", round_gu: bool = True, reps: int = 1):
-    """Benchmark entry: one weight slot for every row, static blocks (the all-video path alone).
-    Program p of the LNC2 pair computes rows [S p / 2, S (p + 1) / 2) in blocks of <= ``block`` rows."""
-    d = DenseDims(H=H, I=I, CW=min(512, H))
-    S = xn.shape[0]
-    pid, n_prog = nl.program_id(0), nl.num_programs()
-    yo = nl.ndarray((S, H), dtype=nl.bfloat16, buffer=nl.shared_hbm)
-    for _ in range(reps):
-        for r0, n in program_blocks(S, n_prog, pid, block):
-            dense_mlp_rows(xn, yo, wug, wd, slot, r0, n, d, n, act, round_gu)
+    dense_mlp_block(_Cfg(S, H, I), xn, yo, wug, wd, slots, seg, blocks=tuple(blocks), act=act, round_gu=round_gu,
+                    fast=fast)
     return yo
 
 
 @nki.jit
 def moe_dense_entry(xn, routed, seg, moe_wsplit, moe_wmerge, moe_sh_w1, moe_sh_w2, moe_msh_w1, moe_msh_w2,
                     mi_tab=None, mi: int = 0, heads: int = 12, DS: int = 1280, fast: bool = True,
-                    blocks=(512, 256, 256), reps: int = 1, parts: str = "split,shared,merge"):
-    """Standalone test / benchmark entry of the MoE layers' dense pieces: returns (yo [S, H] bf16,
+                    blocks=(512, 256, 256), parts: str = "split,shared,merge"):
+    """Standalone test entry of the MoE layers' dense pieces: returns (yo [S, H] bf16,
     xsT_all [H, S] bf16 = split_linear(xn)^T (heads in order), ysm [S, H] fp32). ``mi_tab`` [1, 1] int32: the
     moe index as a runtime scalar (else the int ``mi``)."""
     S, H = xn.shape
@@ -710,23 +693,22 @@ def moe_dense_entry(xn, routed, seg, moe_wsplit, moe_wmerge, moe_sh_w1, moe_sh_w
         mi = nisa.scalar_load(t[0:1, 0:1])
     npg = nl.num_programs(0)
     pid = nl.program_id(0) if npg > 1 else 0
-    for _ in range(reps):
-        if "split" in parts:  # the MoE block's phase A loop, here: static blocks of the program's rows
-            for r0, n in program_blocks(S, npg, pid, 512):
-                xT = nl.ndarray((P, md.KT, n), dtype=nl.bfloat16, buffer=nl.sbuf)
-                load_rows_T(xn, r0, n, xT, md.KT, n)
-                for h in range(md.heads):
-                    xsT = nl.ndarray((P, md.DH // P, n), dtype=nl.bfloat16, buffer=nl.sbuf)
-                    split_head_T(xT, n, moe_wsplit, mi, h, xsT)
-                    for q in range(md.DH // P):
-                        nisa.dma_copy(dst=xs_out[md.DH * h + P * q:md.DH * h + P * (q + 1), r0:r0 + n],
-                                      src=xsT[:, q, :])
-        if "shared" in parts:
-            shared_msse(cfg, xn, seg, mi, w, ws, blocks=tuple(blocks), fast=fast)
-            if npg > 1:
-                nki.lnc.core_barrier(ws["mlp_ysm"], (0, 1))
-        if "merge" in parts:
-            merge_out(cfg, routed, seg, mi, w, ws, yo, block=blocks[0], fast=fast)
+    if "split" in parts:  # the MoE block's phase A loop, here: static blocks of the program's rows
+        for r0, n in program_blocks(S, npg, pid, 512):
+            xT = nl.ndarray((P, md.KT, n), dtype=nl.bfloat16, buffer=nl.sbuf)
+            load_rows_T(xn, r0, n, xT, md.KT, n)
+            for h in range(md.heads):
+                xsT = nl.ndarray((P, md.DH // P, n), dtype=nl.bfloat16, buffer=nl.sbuf)
+                split_head_T(xT, n, moe_wsplit, mi, h, xsT)
+                for q in range(md.DH // P):
+                    nisa.dma_copy(dst=xs_out[md.DH * h + P * q:md.DH * h + P * (q + 1), r0:r0 + n],
+                                  src=xsT[:, q, :])
+    if "shared" in parts:
+        shared_msse(cfg, xn, seg, mi, w, ws, blocks=tuple(blocks), fast=fast)
+        if npg > 1:
+            nki.lnc.core_barrier(ws["mlp_ysm"], (0, 1))
+    if "merge" in parts:
+        merge_out(cfg, routed, seg, mi, w, ws, yo, block=blocks[0], fast=fast)
     return yo, xs_out, ws["mlp_ysm"]
 
 

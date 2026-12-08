@@ -116,27 +116,3 @@ def test_pipeline_end_to_end_with_stub_dit(exec_mode):
     np.testing.assert_allclose(results[0]["audio"], resample_audio(pipe_raw_audio(audio)).numpy(),
                                atol=1e-4)
 
-
-def test_dit_factories(monkeypatch, tmp_path):
-    """``DIFFLET_MAGI2_DIT`` picks the DiT factory (default: the giga wrapper's); a test factory reads its targets
-    from ``DIFFLET_MAGI2_STUB_LATENTS``."""
-    from difflet.backends.neuron.magi2 import pipeline as pl
-    from difflet.models.magi2.layout import Magi2RowLayout
-    from tests.unit.backends._neuron_magi2_toy import PIPE_VIDEO_SHAPE, STUB_LATENTS_ENV, pipe_targets
-
-    monkeypatch.delenv(pl.DIT_FACTORY_ENV, raising=False)
-    assert pl.load_dit_factory().__name__ == "create_magi2_dit"
-    with pytest.raises(ValueError, match="pkg.module:callable"):
-        pl.load_dit_factory("no_colon")
-    video, audio = pipe_targets()
-    torch.save({"latent": video}, tmp_path / "v.pt")
-    torch.save({"latent": audio}, tmp_path / "a.pt")
-    monkeypatch.setenv(pl.DIT_FACTORY_ENV, "tests.unit.backends._neuron_magi2_toy:create_stub_dit")
-    monkeypatch.setenv(STUB_LATENTS_ENV, f"{tmp_path / 'v.pt'},{tmp_path / 'a.pt'}")
-    dit = pl.load_dit_factory()("root", None, "cpu")
-    layout = Magi2RowLayout(video=24, audio=5, text=3, rows=20, cp=2)
-    dit.prepare(None, layout, 1)
-    target = layout.pack(video, audio)[1]
-    x = target + 2.0 * dit.sigmas[3]
-    torch.testing.assert_close(dit(x, None, 3), torch.full_like(x, 2.0))
-    assert PIPE_VIDEO_SHAPE == tuple(video.shape)

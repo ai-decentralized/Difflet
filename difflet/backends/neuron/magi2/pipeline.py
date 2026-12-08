@@ -259,29 +259,12 @@ class Magi2NeuronPipeline:
         return times
 
 
-#: ``pkg.module:callable`` of the DiT factory, called as ``factory(model_path, parallel, device)``.
-DIT_FACTORY_ENV = "DIFFLET_MAGI2_DIT"
-DEFAULT_DIT_FACTORY = "difflet.backends.neuron.magi2.dit:create_magi2_dit"
-
-
-def load_dit_factory(reference: str | None = None):
-    """The DiT factory ``reference`` (default: ``$DIFFLET_MAGI2_DIT``, else the giga kernel's)."""
-    import importlib
-
-    reference = reference or os.environ.get(DIT_FACTORY_ENV) or DEFAULT_DIT_FACTORY
-    module, _, name = reference.partition(":")
-    if not module or not name:
-        raise ValueError(f"{DIT_FACTORY_ENV}={reference!r}: expected 'pkg.module:callable'")
-    return getattr(importlib.import_module(module), name)
-
-
 def create_magi2_pipeline(*, model_path, parallel=None, **kwargs) -> Magi2NeuronPipeline:
-    """The registry's factory: the pipeline for ``model_path`` with the configured DiT factory
-    (``load()`` it, then set ``.dit`` with ``load_dit_factory()(model_path, parallel, device)``)."""
+    """The registry's factory: the pipeline for ``model_path`` (``load()`` it, then set ``.dit``, e.g.
+    ``Magi2GigaDiT(model_path, device=..., timesteps=pipe.timesteps)`` as the CLI does)."""
     kwargs.pop("dtype", None)
     kwargs.pop("shape", None)
     return Magi2NeuronPipeline(model_path, parallel=parallel, **kwargs)
 
 
-__all__ = ["DEFAULT_DIT_FACTORY", "DIT_FACTORY_ENV", "Magi2NeuronPipeline", "create_magi2_pipeline", "draw_noise",
-           "gather_strips_on_host", "load_dit_factory"]
+__all__ = ["Magi2NeuronPipeline", "create_magi2_pipeline", "draw_noise", "gather_strips_on_host"]

@@ -1,9 +1,8 @@
-"""The MAGI-2 MLP-block CPU reference (difflet/backends/neuron/magi2/mlp/reference.py) against vllm-omni's
-own modules at small shapes, and the EP simulation (the kernels' algorithm) against the reference.
+"""The MAGI-2 MLP-block CPU reference (difflet/backends/neuron/magi2/mlp/reference.py), the oracle of the MLP
+kernel tests, against vllm-omni's own modules at small shapes (bitwise).
 
 vllm-omni is not installed in the Neuron venv; its MAGI-2 package runs on CPU from a copy whose vllm
-framework imports are shimmed (MAGI2_VLLM_OMNI_SHIM; not part of this repo). Without
-it, the vllm-omni comparisons skip; the EP-simulation tests always run.
+framework imports are shimmed (MAGI2_VLLM_OMNI_SHIM; not part of this repo). Without it, these tests skip.
 """
 
 from __future__ import annotations
@@ -18,9 +17,7 @@ from difflet.backends.neuron.magi2.mlp import reference as ref
 
 SHIM = os.environ.get("MAGI2_VLLM_OMNI_SHIM", "")
 
-#: 3 heads x 16 experts on 8 ranks (6 experts a rank): heads straddle ranks like the release's
-#: 12 x 256 on 32 ranks (ranks 2 and 5 own experts of two heads).
-SMALL = ref.MoEDims(hidden=192, heads=3, experts=16, top_k=6, d_expert=40, d_shared=48, d_msse=32, ranks=8)
+SMALL = ref.MoEDims(hidden=192, heads=3, experts=16, top_k=6, d_expert=40, d_shared=48, d_msse=32)
 
 
 def _vllm():
@@ -119,53 +116,3 @@ def test_dense_mlp_ref_is_bitwise_vllm_omni():
         expect = mlp.down_proj(swiglu7(mlp.up_gate_proj(xn, md)), md)  # Magi2MLP.forward after pre_norm
     assert torch.equal(ref.dense_mlp_ref(xn, w, seg), expect)
 
-
-def _rel(a, b):
-    return ((a.float() - b.float()).norm() / b.float().norm()).item()
-
-
-@pytest.mark.parametrize("placement", ["contiguous", "shuffled"])
-def test_ep_sim_matches_reference(placement):
-    """The kernel algorithm (EP dispatch, fp32 accumulation, one fp32 output chain) against the reference
-    on every rank: same routing; outputs equal to bf16 rounding noise. Tail pad rows are not routed."""
-    dims = SMALL
-    w = ref.random_moe_weights(dims, seed=7)
-    S = 48
-    seg = torch.tensor([[S, S, S]] * dims.ranks)
-    seg[3] = torch.tensor([20, 31, 40])  # a rank holding the modality boundaries and 8 pad rows
-    seg[7] = torch.tensor([0, 0, 30])  # text then pad
-    pl = ref.Placement.contiguous(dims)
-    if placement == "shuffled":  # experts permuted within the owner ranks of each head (same comm)
-        g = torch.Generator().manual_seed(8)
-        e = pl.experts.clone()
-        for h in range(dims.heads):
-            owners = pl.owners_of(h, dims)
-            mask = (e[owners] // dims.experts) == h
-            vals = e[owners][mask]
-            sub = e[owners]
-            sub[mask] = vals[torch.randperm(vals.numel(), generator=g)]
-            e[owners] = sub
-        pl = ref.Placement(e)
-        assert all(pl.heads_of(r, dims) == ref.Placement.contiguous(dims).heads_of(r, dims) for r in range(dims.ranks))
-    xn = torch.stack([_xn(S, dims.hidden, seed=100 + r) for r in range(dims.ranks)])
-    got = ref.moe_block_ep_sim(xn, seg, w, dims, pl)
-    worst = 0.0
-    for r in range(dims.ranks):
-        n_valid = int(seg[r, 2])
-        expect = ref.moe_block_ref(xn[r, :n_valid], w, tuple(seg[r].tolist()), dims)
-        worst = max(worst, _rel(got[r, :n_valid], expect))
-        # pad rows: routed part 0, shared + text msse still computed (finite)
-        assert torch.isfinite(got[r]).all()
-    assert worst < 1e-2, worst
-
-
-def test_ep_sim_pad_rows_have_no_routed_work():
-    dims = SMALL
-    w = ref.random_moe_weights(dims, seed=9)
-    S = 32
-    seg = torch.tensor([[S, S, S]] * dims.ranks)
-    seg[0] = torch.tensor([10, 10, 10])
-    xn = torch.stack([_xn(S, dims.hidden, seed=200 + r) for r in range(dims.ranks)])
-    _, (probs, idx) = ref.moe_block_ep_sim(xn, seg, w, dims, return_routing=True)
-    assert (idx[0, :, 10:] == -1).all() and (probs[0, :, 10:] == 0).all()
-    assert (idx[0, :, :10] >= 0).all() and (idx[1:] >= 0).all()

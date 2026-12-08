@@ -430,10 +430,6 @@ class Qwen35TextLayers(nn.Module):
         return hidden
 
 
-def pad_to_chunk(length: int, chunk: int = CHUNK) -> int:
-    return max(chunk, -(-int(length) // chunk) * chunk)
-
-
 __all__ = [
     "CHUNK",
     "FullAttentionLayer",
@@ -444,7 +440,6 @@ __all__ = [
     "Qwen35TextLayers",
     "chunk_gated_delta_rule",
     "decoder_layer",
-    "pad_to_chunk",
     "rope_tables",
     "unit_lower_inverse",
 ]

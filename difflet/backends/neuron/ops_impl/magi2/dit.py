@@ -8,14 +8,13 @@ The pipeline's DiT protocol (difflet/backends/neuron/magi2/pipeline.py):
 - ``__call__(x [S, 64] fp32, timestep (t / 1000, 0-d fp32), step) -> v [S, 64] fp32``: one giga-kernel launch.
 
 The time-embedding rows of a step come from a table built on the host from the schedule's fp32 t / 1000 values
-(``set_timesteps``; exactly the reference's fp32 sinusoid, a constant of the schedule); without it, the
-step's row is built from ``timestep`` on its first use (one device-to-host read per step index).
+(``timesteps`` or ``set_timesteps``; exactly the reference's fp32 sinusoid, a constant of the schedule).
 
 Weights are packed per rank straight from the checkpoint (giga_contract.md section 6) and uploaded once; the
 MoE layers run the design-Y MoE block (magi2_moe_fast; expert parallel over all ranks: each rank holds its own
 experts).
 ``layers`` (checkpoint layer ids, default all 40) runs a truncated model for parity checks; ``debug_x`` makes the
-call return (v, X) with X the final residual [S, 4 H] bf16; ``skip`` leaves blocks out (profiling only).
+call return (v, X) with X the final residual [S, 4 H] bf16.
 """
 from __future__ import annotations
 
@@ -49,10 +48,10 @@ def _lnc() -> int:
         return 1
 
 
-def load_ops(cfg_name: str, skip: str = "", debug_x: bool = False):
+def load_ops(cfg_name: str, debug_x: bool = False):
     """(giga_op, text_op) for ``cfg_name``, registered once as ``difflet_neuron::magi2_giga_<cfg>[...]`` and
     ``difflet_neuron::magi2_text_rows_<cfg>`` (the static config is part of the op name)."""
-    key = (cfg_name, skip, debug_x)
+    key = (cfg_name, debug_x)
     if key in _OPS:
         return _OPS[key]
     from torch_neuronx import wrap_nki
@@ -64,7 +63,7 @@ def load_ops(cfg_name: str, skip: str = "", debug_x: bool = False):
     cfg = CFGS[cfg_name]
     giga_k, text_k = wrap_nki(magi2_giga_step), wrap_nki(magi2_text_rows)  # traceable; [grid] = LNC launch
     tag = cfg_name.replace("-", "_")
-    gtag = tag + ("_skip_" + skip.replace(",", "_") if skip else "") + ("_dbg" if debug_x else "")
+    gtag = tag + ("_dbg" if debug_x else "")
 
     def giga_fake(x_tok, *rest):
         v = torch.empty((cfg.S, 64), dtype=torch.float32, device=x_tok.device)
@@ -81,7 +80,7 @@ def load_ops(cfg_name: str, skip: str = "", debug_x: bool = False):
             mhc_coef, attn_gain, mlp_gain, head_w, attn_wqkv, attn_wg, attn_wo, attn_qgain, attn_kgain,
             attn_sink, attn_shift, dmlp_wug, dmlp_wd, moe_wsplit, moe_router, moe_bias, rx_wgu, rx_wd,
             moe_wmerge, moe_sh_w1, moe_sh_w2, moe_msh_w1, moe_msh_w2, moe_rinfo, cfg_name=cfg_name,
-            rolled=True, debug_x=debug_x, skip=skip)
+            debug_x=debug_x)
 
     if debug_x:
         @nki_op(f"difflet_neuron::magi2_giga_{gtag}", mutates_args={}, fake_fn=giga_fake)
@@ -159,7 +158,7 @@ class Magi2GigaDiT:
     def __init__(self, checkpoint_root: str | Path, *, cfg_name: str = "540p", device: str = "neuron",
                  video_thw: tuple[int, int, int] = (32, 32, 56), n_audio: int = 250,
                  timesteps: torch.Tensor | None = None, exec_mode: str = "compile",
-                 layers: list[int] | None = None, debug_x: bool = False, skip: str = ""):
+                 layers: list[int] | None = None, debug_x: bool = False):
         root = Path(checkpoint_root)
         self.ckpt_dir = root / "preview" if (root / "preview").is_dir() else root
         from .giga import CFGS
@@ -168,7 +167,7 @@ class Magi2GigaDiT:
         self.cfg: Magi2GigaCfg = CFGS[cfg_name]
         self.device = torch.device(device)
         self.video_thw, self.n_audio = tuple(video_thw), int(n_audio)
-        self.exec_mode, self.debug_x, self.skip = exec_mode, debug_x, skip
+        self.exec_mode, self.debug_x = exec_mode, debug_x
         self.layers = list(range(40)) if layers is None else list(layers)
         dense = tuple(l for l in FULL_DENSE if l in self.layers)
         assert len(self.layers) == self.cfg.n_layers and self.cfg.dense_layers == tuple(
@@ -177,7 +176,6 @@ class Magi2GigaDiT:
         self.rank: int | None = None
         self.w: dict[str, torch.Tensor] = {}
         self.temb: torch.Tensor | None = None
-        self._temb_rows: dict[int, torch.Tensor] = {}
         self._bands: torch.Tensor | None = None
         self._req: dict[str, torch.Tensor] = {}
         self.timings: dict[str, float] = {}
@@ -234,7 +232,7 @@ class Magi2GigaDiT:
                 self.w[k] = torch.zeros(1, 1, dtype=dt, device=self.device)
         self.w["ltab"] = torch.from_numpy(gc.layer_table(cfg)).to(self.device)
         self.timings["pack_s"], self.timings["upload_s"] = t_pack, t_up
-        giga, text = load_ops(self.cfg_name, self.skip, self.debug_x)
+        giga, text = load_ops(self.cfg_name, self.debug_x)
         call = _GigaCall(giga)
         if self.exec_mode == "compile":
             backend = "neuron" if self.device.type == "neuron" else "aot_eager"
@@ -246,13 +244,6 @@ class Magi2GigaDiT:
     def set_timesteps(self, t_norm: torch.Tensor) -> None:
         """The schedule's fp32 t / 1000 values [steps]: the per-step time-embedding table [steps, 4, 64] bf16."""
         self.temb = tables.time_table(t_norm.detach().float().cpu()).to(self.device)
-
-    def _temb4(self, timestep: torch.Tensor, step: int) -> torch.Tensor:
-        if self.temb is not None:
-            return self.temb[step]
-        if step not in self._temb_rows:
-            self._temb_rows[step] = tables.time_table(timestep.detach().float().cpu().reshape(1))[0].to(self.device)
-        return self._temb_rows[step]
 
     # ------------------------------------------------------------------ request
 
@@ -282,9 +273,11 @@ class Magi2GigaDiT:
         self.timings["prepare_s"] = time.perf_counter() - t0
 
     def __call__(self, x: torch.Tensor, timestep: torch.Tensor, step: int) -> torch.Tensor:
+        """``timestep`` (t / 1000) is the protocol's; the kernel takes row ``step`` of the time-embedding table."""
+        del timestep
         r, w = self._req, self.w
-        return self._giga(x, self._temb4(timestep, step), r["x0g"], r["txt_idx"], r["rope"], r["seg"],
-                          r["row_mod"], w["ltab"], *(w[k] for k in WEIGHT_ARGS))
+        return self._giga(x, self.temb[step], r["x0g"], r["txt_idx"], r["rope"], r["seg"], r["row_mod"], w["ltab"],
+                          *(w[k] for k in WEIGHT_ARGS))
 
 
 __all__ = ["Magi2GigaDiT", "load_ops"]

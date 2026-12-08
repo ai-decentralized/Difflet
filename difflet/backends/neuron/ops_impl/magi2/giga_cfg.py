@@ -147,8 +147,8 @@ class BranchLayout:
 
 
 def rank_tables(cfg: Magi2GigaCfg, rank: int, branch: BranchLayout) -> dict[str, np.ndarray]:
-    """seg [1,4], row_mod [S,1], txt_idx [S,1], rank_info [1,4] of ``rank`` (cfg index = rank // cp, cp index =
-    rank % cp). txt_idx = the row's index in the branch's text embedding (text rows), 0 elsewhere."""
+    """seg [1,4], row_mod [S,1], txt_idx [S,1] of ``rank`` (cp index = rank % cp). txt_idx = the row's index in the
+    branch's text embedding (text rows), 0 elsewhere."""
     assert branch.valid <= cfg.cp * cfg.S, (branch, cfg.cp * cfg.S)
     assert 1 <= branch.text <= cfg.text_max, (branch.text, cfg.text_max)
     c = rank % cfg.cp
@@ -165,7 +165,6 @@ def rank_tables(cfg: Magi2GigaCfg, rank: int, branch: BranchLayout) -> dict[str,
         "seg": np.array([[local[0], local[1], local[2], branch.valid]], np.int32),
         "row_mod": row_mod.reshape(cfg.S, 1),
         "txt_idx": txt_idx.reshape(cfg.S, 1),
-        "rank_info": np.array([[rank, rank // cfg.cp, c, 0]], np.int32),
     }
 
 

@@ -135,10 +135,6 @@ class Magi2AudioDecoder(nn.Module):
         self.decoder.to(device=device, dtype=dtype)
         self.eval().requires_grad_(False)
 
-    @property
-    def latent_fps(self) -> float:
-        return self.sample_rate / self.downsampling_ratio
-
     @torch.inference_mode()
     def decode(self, latents_bct: torch.Tensor) -> torch.Tensor:
         """``[1, 64, T]`` -> ``[1, 2, 2048 T]`` (the Oobleck decoder alone)."""

@@ -120,13 +120,6 @@ def pack_glue(cfg: Magi2GigaCfg, ck: Ckpt, layers: list[int]) -> dict[str, torch
     return out
 
 
-def text_embed_rows(ck: Ckpt, txt: torch.Tensor) -> torch.Tensor:
-    """Reference text pre-adapter rows: bf16(fp32 Linear(txt)) [n, W] (the once-per-request x0_text part)."""
-    w = ck.get("pre_adapter.text_embedder.weight").float()
-    b = ck.get("pre_adapter.text_embedder.bias").float()
-    return torch.nn.functional.linear(txt.float(), w, b).bfloat16()
-
-
 def pack_text(cfg: Magi2GigaCfg, ck: Ckpt, c: int) -> dict[str, torch.Tensor]:
     """Text pre-adapter slice of CP index ``c`` (text_rows.py): w_txt [P, 5120 / P, 3, Wc] bf16 = hi / mid / lo of
     text_embedder.weight^T[:, c Wc:(c + 1) Wc] (K-major), b_txt [1, Wc] fp32."""
@@ -137,19 +130,3 @@ def pack_text(cfg: Magi2GigaCfg, ck: Ckpt, c: int) -> dict[str, torch.Tensor]:
     w_txt = torch.stack([kmajor_chunks(parts[i]) for i in range(3)], 2).contiguous()  # [P, 40, 3, Wc]
     return {"w_txt": w_txt, "b_txt": b[None, :].contiguous()}
 
-
-def pack_dense_mlp(cfg: Magi2GigaCfg, ck: Ckpt, layers: list[int]) -> dict[str, torch.Tensor]:
-    """Dense SwiGLU7 MLP slots 3d + m of the dense ``layers`` (checkpoint ids, in dense order d):
-    dmlp_wug [3 n_dense, H, 2F] bf16 = up_gate_proj^T with columns de-interleaved to [gate F | up F]
-    (gate = checkpoint rows ::2, up = 1::2), dmlp_wd [3 n_dense, F, H] bf16 = down_proj^T."""
-    H, F = cfg.H, cfg.ffn_dense
-    wug = torch.empty(3 * len(layers), H, 2 * F, dtype=torch.bfloat16)
-    wd = torch.empty(3 * len(layers), F, H, dtype=torch.bfloat16)
-    for d, l in enumerate(layers):
-        ug = ck.get(f"block.layers.{l}.mlp.up_gate_proj.weight")          # [3 * 2F, H]
-        dn = ck.get(f"block.layers.{l}.mlp.down_proj.weight")             # [3 * H, F]
-        for m in range(3):
-            blk = ug[m * 2 * F:(m + 1) * 2 * F]
-            wug[3 * d + m] = torch.cat([blk[0::2], blk[1::2]], 0).t()
-            wd[3 * d + m] = dn[m * H:(m + 1) * H].t()
-    return {"dmlp_wug": wug, "dmlp_wd": wd}

@@ -15,7 +15,8 @@ Phases (both programs run every phase; trip counts are identical on both program
    Each K/V chunk goes to ws kv_src[c] and is all-gathered over the CP group (chunked, overlapped with the
    remaining projections).
    Layers whose three attention slots differ (multimodal layers 0, 1, 38, 39) take a 3-pass masked path
-   (nl.if_else on the slots, so one traced body serves all 40 layers).
+   (nl.if_else on the slots, so one traced body serves all 40 layers); an all-video rank (video_end >= S, 15 of
+   16 per CP group) runs one pass there instead (the other passes add exact zeros).
 2. Attention, head split (program p: heads 4c + 2p + {0, 1}, c = 0..5), a K-stationary flash attention with a
    global constant softmax shift EXP_BIAS and a sink:
    MM1 scores[key, q] = K^T tile (stationary) x Q^T block (moving); exp(scale*s - EXP_BIAS) on ScalarE straight
@@ -39,11 +40,7 @@ import nki
 import nki.collectives as ncc
 import nki.isa as nisa
 import nki.language as nl
-
-try:  # nki.lnc is a submodule
-    import nki.lnc as _lnc
-except Exception:  # pragma: no cover
-    _lnc = None
+import nki.lnc as _lnc
 
 P = 128
 D = 128  # head_dim
@@ -54,9 +51,6 @@ SCALE = D ** -0.5
 CHUNK = 512  # projection output columns per PSUM bank (fp32)
 HB = 4  # heads per projection / exchange chunk
 QB_MAX = 1024  # attention query block (2 PSUM banks of fp32 scores)
-# multimodal layers (0, 1, 38, 39): an all-video rank (15 of 16 per CP group) runs one modality pass of the
-# projections / o_proj instead of three (the other passes add exact zeros): -2.2 TF per step per rank
-ALL_VIDEO_1PASS = True   # False: the 3-pass path everywhere (tests compare the two)
 EXP_BIAS = 8.0  # P = exp(scale*s - EXP_BIAS); valid while every layer's logit bound M_l <= 79
 
 
@@ -107,16 +101,6 @@ def attn_workspace(cfg, lnc: int = 2) -> list[WsSpec]:
     if c.NCH > 1:
         ws.append(WsSpec("attn_kv_recv1", ((c.NCH - 1) * c.CP * HB, P, c.F), nl.bfloat16, buf))
     return ws
-
-
-def workspace_bytes(cfg) -> int:
-    tot = 0
-    for _, shape, dt, _ in attn_workspace(cfg):
-        n = 1
-        for s in shape:
-            n *= s
-        tot += n * (4 if dt == nl.float32 else 2)
-    return tot
 
 
 def _cfg(cfg) -> AttnCfg:
@@ -330,7 +314,6 @@ def _projections(ctx: _ProjCtx, ws, cp_group, multimodal: bool, npass: int = 3):
 
     kv_src = ws["attn_kv_src"]
     qT = ws["attn_qT"]
-    T = c.T
     # V_aug staging for one chunk: [128 rows, HB, nt, 129]; column 128 = row validity
     vst = nl.ndarray((P, HB, ctx.nt, DA), dtype=nl.bfloat16, buffer=nl.sbuf)
     for h in range(HB):
@@ -525,7 +508,7 @@ def _attend_head(c: AttnCfg, h, kv_blk, qT, oT, tabs, LAG=2, NPB=4, NKV=3):
 
 
 def _attention(c: AttnCfg, p, np_, ws, w, lref):
-    H, T, S, R = c.H, c.T, c.S, c.CP
+    H, T, R = c.H, c.T, c.CP
     l = _lref(lref, "l")
     # per-layer tables broadcast to all partitions (attn_shift is only checked at pack time: EXP_BIAS is global)
     sink = nl.ndarray((P, H), dtype=nl.float32, buffer=nl.sbuf)
@@ -626,13 +609,13 @@ def _oproj(c: AttnCfg, p, np_, ws, w, lref, yo, multimodal: bool, mm_masks=None,
 
 
 def attn_block(cfg, xn, yo, rope, seg, row_mod, lref, w, ws, cp_group):
-    """Inline sub-kernel (giga_contract v1.1).
+    """Inline sub-kernel (giga_contract.md).
 
     lref: LayerRef (or dict) with `l` and `attn_slot` = (v, a, t), each int or NkiScalar.
     w: dict of stacked weights (attn_wqkv, attn_wg, attn_wo, attn_qgain, attn_kgain, attn_sink, attn_shift).
     ws: dict name -> tensor of attn_workspace(cfg). cp_group: ReplicaGroup or the list of CP groups
     (e.g. [[0..15], [16..31]]). seg [1, 4] int32 (video_end, ...): on the multimodal layers an all-video rank
-    (video_end >= S) runs one modality pass instead of three (bit-identical, ALL_VIDEO_1PASS)."""
+    (video_end >= S) runs one modality pass instead of three (the other passes add exact zeros: bit-identical)."""
     c = _cfg(cfg)
     if not isinstance(cp_group, ncc.ReplicaGroup):
         cp_group = ncc.ReplicaGroup([list(g) for g in cp_group])
@@ -646,16 +629,12 @@ def attn_block(cfg, xn, yo, rope, seg, row_mod, lref, w, ws, cp_group):
             _projections(ctx, ws, cp_group, multimodal, npass)
         return run
 
-    if ALL_VIDEO_1PASS:
-        sg = nl.ndarray((1, 4), dtype=nl.int32, buffer=nl.sbuf)
-        nisa.dma_copy(dst=sg, src=seg)
-        ve = nisa.scalar_load(sg[0:1, 0:1])
+    sg = nl.ndarray((1, 4), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=sg, src=seg)
+    ve = nisa.scalar_load(sg[0:1, 0:1])
 
-        def multi(phase):     # the multimodal variant of phase 1 / 3: one pass on an all-video rank
-            return lambda: nl.if_else(ve >= c.S, phase(True, 1), phase(True, 3))
-    else:
-        def multi(phase):
-            return phase(True, 3)
+    def multi(phase):     # the multimodal variant of phase 1 / 3: one pass on an all-video rank
+        return lambda: nl.if_else(ve >= c.S, phase(True, 1), phase(True, 3))
 
     if isinstance(sv, int) and isinstance(sa, int) and isinstance(st, int):
         (phase1(False) if sv == sa == st else multi(phase1))()

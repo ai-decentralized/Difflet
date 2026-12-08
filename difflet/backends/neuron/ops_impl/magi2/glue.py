@@ -164,7 +164,6 @@ NTR = 3                  # contraction: PSUM ring of transposed 128-column chunk
 LOOK = 2                 # contraction: transposes this many chunks ahead of their matmuls (LOOK < NTR)
 NSB = 3                  # SBUF ring of the rounded mix / branch halves of the leave
 LEAVE_PATTERN = "AAB"    # leave chunk engines, A: ACT mix, DVE branch, GpSimd add; B: ACT mix + branch, DVE add
-EXACT_LEAVE = True       # leave rounds like the reference (False: one rounding of the fp32 sum; trace-time switch)
 ACT, DVE, POOL = nisa.engine.scalar, nisa.engine.vector, nisa.engine.gpsimd
 
 
@@ -367,7 +366,7 @@ def run_interleaved(*gens):
                 gens.remove(g)
 
 
-def phase_a(cfg, gk, ring, ld, n, leave: bool, exact: bool, w_sb, ncols, out: dict):
+def phase_a(cfg, gk, ring, ld, n, leave: bool, w_sb, ncols, out: dict):
     """Leave (X' in place in ld["xs"]) and the contraction X' @ w_sb plus row sums of squares; leaves
     out["pl"] [n, ncols] fp32 SBUF and out["ss"] [n, 1] fp32."""
     H, ns = cfg.H, cfg.n_streams
@@ -410,17 +409,13 @@ def phase_a(cfg, gk, ring, ld, n, leave: bool, exact: bool, w_sb, ncols, out: di
             kind = LEAVE_PATTERN[k % len(LEAVE_PATTERN)]
             pm = ring.next()
             nisa.nc_matmul(dst=pm, stationary=smats[g], moving=xs[:, g, cs], accumulate=False)
-            if exact:
-                pb = ring.next()
-                nisa.nc_matmul(dst=pb, stationary=bmats[g], moving=y[:, cs], accumulate=False)
-                mb, bb = mring[k % NSB], bring[k % NSB]
-                nisa.tensor_copy(dst=mb, src=pm, engine=ACT)
-                nisa.tensor_copy(dst=bb, src=pb, engine=DVE if kind == "A" else ACT)
-                nisa.tensor_tensor(dst=xs[:, g, cs], data1=mb, data2=bb, op=nl.add,
-                                   engine=POOL if kind == "A" else DVE)
-            else:
-                nisa.nc_matmul(dst=pm, stationary=bmats[g], moving=y[:, cs], accumulate=True)
-                nisa.tensor_copy(dst=xs[:, g, cs], src=pm, engine=ACT)
+            pb = ring.next()
+            nisa.nc_matmul(dst=pb, stationary=bmats[g], moving=y[:, cs], accumulate=False)
+            mb, bb = mring[k % NSB], bring[k % NSB]
+            nisa.tensor_copy(dst=mb, src=pm, engine=ACT)
+            nisa.tensor_copy(dst=bb, src=pb, engine=DVE if kind == "A" else ACT)
+            nisa.tensor_tensor(dst=xs[:, g, cs], data1=mb, data2=bb, op=nl.add,
+                               engine=POOL if kind == "A" else DVE)
 
     def stage(j):                         # transposes of 128-column chunk j, then the PSUM -> SBUF copy
         pt = tring[:, j % NTR, :, :]
@@ -543,8 +538,7 @@ def phase_b_head(cfg, rm, v, r0, n, a: dict):
 
 
 def boundary(cfg, *, X, yo, coef, xn, v, row_mod, tiles, gstage, leave: bool, enter,
-             layer=None, mhc_phi=None, mhc_coef=None, gain=None, head_w=None, gk=None, exact_leave=None):
-    exact = EXACT_LEAVE if exact_leave is None else exact_leave
+             layer=None, mhc_phi=None, mhc_coef=None, gain=None, head_w=None, gk=None):
     if gk is None:
         gk = GlueConsts()
     st = hw = None
@@ -564,7 +558,7 @@ def boundary(cfg, *, X, yo, coef, xn, v, row_mod, tiles, gstage, leave: bool, en
         if ti + 1 < len(tiles):
             nxt = load_inputs(cfg, X, yo, coef, row_mod, *tiles[ti + 1], leave)
         a_out = {}
-        run_interleaved(phase_a(cfg, gk, ring, ld, n, leave, exact, w_sb, ncols, a_out),
+        run_interleaved(phase_a(cfg, gk, ring, ld, n, leave, w_sb, ncols, a_out),
                         prev() if prev is not None else None)
         if leave:
             store_streams(cfg, X, ld["xs"], r0, n)

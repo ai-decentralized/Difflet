@@ -275,18 +275,6 @@ class NeuronMagi2TextEncoderApplication(TorchNeuronApplicationBase):
         """``(context [1, Lc, 5120], context_null [1, Ln, 5120])`` on the device, unpadded."""
         return self.encode(prompt), self.negative_embedding(negative)
 
-    def release(self) -> None:
-        """Drop the weights and the cached embeddings from the device."""
-        self.module = None
-        self.is_loaded = False
-        self._negative.clear()
-        self._tables.clear()
-        import gc
-
-        gc.collect()
-        if self.device.type == "neuron":
-            torch.neuron.empty_cache()
-
 
 __all__ = [
     "BUCKETS",

@@ -219,25 +219,6 @@ class Magi2StubDiT:
         return (x - self.target) / self.sigmas[step]
 
 
-#: ``video.pt,audio.pt`` for ``create_stub_dit`` (each with a ``latent`` entry).
-STUB_LATENTS_ENV = "DIFFLET_MAGI2_STUB_LATENTS"
-
-
-def create_stub_dit(model_path, parallel, device) -> Magi2StubDiT:
-    """A DiT factory (``DIFFLET_MAGI2_DIT=tests.unit.backends._neuron_magi2_toy:create_stub_dit``): the stub aiming at
-    the latents ``$DIFFLET_MAGI2_STUB_LATENTS`` names."""
-    import os
-
-    from difflet.models.magi2.unipc import FlowUniPCTable
-
-    del model_path, parallel
-    paths = [p for p in os.environ.get(STUB_LATENTS_ENV, "").split(",") if p]
-    if len(paths) != 2:
-        raise ValueError(f"{STUB_LATENTS_ENV} must name 'video.pt,audio.pt' (each with a 'latent')")
-    video, audio = (torch.load(p, map_location="cpu")["latent"] for p in paths)
-    return Magi2StubDiT(video, audio, FlowUniPCTable.build(100, shift=7.0), device)
-
-
 # --- end-to-end pipeline with a stub DiT ------------------------------------------------------
 
 PIPE_VIDEO_SHAPE = (1, 48, 2, 4, 3)  # 24 video tokens, 4 latent rows (one per rank at world 4)
