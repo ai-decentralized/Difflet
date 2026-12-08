@@ -1,10 +1,11 @@
 """Qwen-Image DiT as a GPU component.
 
-The module is the backend-neutral ``_QwenImageTransformerTraceModule``, whose
-``difflet.ops`` calls bind to the selected backend at import time. It is built on the
-meta device, materialized in the requested dtype, and filled from the diffusers
-``transformer/`` safetensors through the shared checkpoint loader (at tp=1 every rank's
-slice is the whole tensor).
+The module is ``CudaQwenImageTransformer`` (``modeling.py``): the backend-neutral
+``_QwenImageTransformerTraceModule``, whose ``difflet.ops`` calls bind to the selected backend
+at import time, with CUDA's context-parallel forward. It is built on the meta device,
+materialized in the requested dtype, and filled from the diffusers ``transformer/``
+safetensors through the shared checkpoint loader (at tp=1 every rank's slice is the whole
+tensor).
 """
 
 from __future__ import annotations
@@ -28,6 +29,13 @@ WARMUP_VALID_TEXT_TOKENS = 37
 
 
 class CudaQwenImageTransformerApplication(GpuComponent):
+    """The DiT on one device.
+
+    Under context parallelism ``cp_degree`` processes each hold the whole DiT on a cp mesh;
+    each carries one block of the image tokens through the blocks, and every one returns the
+    whole prediction (``modeling.py``).
+    """
+
     # dynamic=True: one graph for every prompt length. dynamic=False specialised per trimmed
     # prompt length and hit dynamo's recompile limit; dynamic=None's automatic-dynamic graph
     # failed its own guard on the next length and compiled a third graph (torch 2.11 / 2.14,
@@ -36,6 +44,11 @@ class CudaQwenImageTransformerApplication(GpuComponent):
     # dynamo's guard on a None block argument errors once ("'NoneType' object has no attribute
     # 'size'") and forces a second compile; the second warm-up takes it at load.
     warmup_passes_when_compiled = 2
+    # Every CP rank computes the text stream and the timestep modulation whole, with one GPU's
+    # GEMM shapes; FP32 reductions there could move a rank away from one GPU's numbers. The
+    # image rows' GEMMs on a rank's half keep one GPU's kernels with the setting kept, and the
+    # skinny proj_out runs on every row after the gather (modeling.py).
+    cp_fp32_gemm_reductions = False
 
     def __init__(
         self,
@@ -44,9 +57,12 @@ class CudaQwenImageTransformerApplication(GpuComponent):
         config: QwenImageDiTConfig,
         device=None,
         torch_compile: bool = False,
+        cp_degree: int = 1,
     ):
+        if cp_degree > 1:
+            _refuse_an_uneven_token_split(config, cp_degree)
         super().__init__(
-            config=MeshSpec(tp=int(config.tp_degree)),
+            config=MeshSpec(cp=cp_degree, tp=int(config.tp_degree)),
             device=device,
             dtype=config.torch_dtype,
             torch_compile=torch_compile,
@@ -54,19 +70,48 @@ class CudaQwenImageTransformerApplication(GpuComponent):
         self.model_path = model_path
         self.dit_config = config
 
+    def _refuse_load_without_its_world(self) -> None:
+        """A cp>1 DiT holds one block of the image tokens per process: loading it needs a
+        process group of the mesh's world size (the CLI re-execs itself under torchrun for
+        this). Refuse before the weights are read rather than fail in the warm-up's first
+        collective. Compile needs no group: the CLI parent writes the manifest before torchrun
+        starts the ranks."""
+        need = self.config.world_size
+        if need == 1:
+            return
+        dist = torch.distributed
+        have = dist.get_world_size() if dist.is_available() and dist.is_initialized() else None
+        if have != need:
+            raise RuntimeError(
+                f"Qwen-Image on mesh {self.config} runs one process per GPU on {need} GPUs, but "
+                f"this process has {'no' if have is None else f'a world-{have}'} "
+                "torch.distributed process group: run under "
+                f"`torchrun --nproc_per_node={need}` (the difflet CLI does this for "
+                "--cp-degree)"
+            )
+
+    def load(
+        self, compiled_model_path, start_rank_id=None, local_ranks_size=None, skip_warmup=False
+    ):
+        self._refuse_load_without_its_world()
+        super().load(
+            compiled_model_path,
+            start_rank_id=start_rank_id,
+            local_ranks_size=local_ranks_size,
+            skip_warmup=skip_warmup,
+        )
+
     def build_module(self) -> torch.nn.Module:
         from accelerate import init_empty_weights
 
-        from difflet.models.qwen_image.modeling_qwen_image import _QwenImageTransformerTraceModule
+        from difflet.backends.cuda.qwen_image.modeling import CudaQwenImageTransformer
 
         self._init_runtime()
         # Eager GPU execution lets the prompt padding mask reach the attention
         # (Trainium/TPU keep dropping it: the mask path does not trace under XLA), and
         # the padding is sliced off before the DiT: same output, flash SDPA back.
         with init_empty_weights(include_buffers=False):
-            module = _QwenImageTransformerTraceModule(
-                self.dit_config, apply_text_mask=True, trim_text_padding=True
-            )
+            module = CudaQwenImageTransformer(self.dit_config)
         return module
 
     def load_weights(self, module: torch.nn.Module) -> None:
@@ -111,6 +156,19 @@ class CudaQwenImageTransformerApplication(GpuComponent):
             raise RuntimeError("model is not loaded; call load() first")
         return self.module(
             hidden_states, timestep, encoder_hidden_states, encoder_hidden_states_mask, guidance
+        )
+
+
+def _refuse_an_uneven_token_split(config: QwenImageDiTConfig, cp_degree: int) -> None:
+    """Refuse, before any load, a shape whose image tokens do not split evenly over the CP
+    group. (An uneven Ulysses head split is refused earlier, by the shared GPU policy.)"""
+    tokens = config.image_seq_len
+    if tokens % cp_degree:
+        raise ValueError(
+            f"Qwen-Image context parallelism splits the image tokens evenly over --cp-degree "
+            f"{cp_degree}, but {config.height}x{config.width} has {tokens} ({config.packed_height}"
+            f" x {config.packed_width} after the VAE and the 2x2 patches): pick a shape whose "
+            "token count divides by the CP degree"
         )
 
 

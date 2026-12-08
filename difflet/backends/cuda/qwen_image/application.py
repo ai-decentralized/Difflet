@@ -62,6 +62,9 @@ class CudaQwenImageApplication(GpuApplication):
         )
 
         parallel = self.parallel
+        # Context parallelism: every process runs the whole pipeline on the same inputs, and
+        # the DiT splits the image tokens over the CP group (``modeling.py``).
+        cp_degree = int(parallel.cp_degree)
         self.config = QwenImageDiTConfig.from_pretrained(
             self.transformer_path,
             height=self.shape["height"],
@@ -70,14 +73,15 @@ class CudaQwenImageApplication(GpuApplication):
             batch_size=self.batch_size,
             tp_degree=int(parallel.tp_degree),
             torch_dtype=self.dtype,
-            context_parallel_enabled=int(getattr(parallel, "cp_degree", 1)) > 1,
-            cp_mode=getattr(parallel, "cp_mode", "gather_kv"),
+            context_parallel_enabled=cp_degree > 1,
+            cp_mode=parallel.cp_mode,
         )
         self.transformer = CudaQwenImageTransformerApplication(
             model_path=self.transformer_path,
             config=self.config,
             device=self.device,
             torch_compile=self.torch_compile,
+            cp_degree=cp_degree,
         )
 
     # ------------------------------------------------ encoder / VAE / loop
