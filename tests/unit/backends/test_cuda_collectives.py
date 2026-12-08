@@ -123,3 +123,36 @@ def test_world_size_one_creates_no_process_group(monkeypatch):
     monkeypatch.setattr(torch.distributed, "new_group", _no_new_group)
     pm.init_parallel_mesh(MeshSpec(tp=1))
     assert pm.get_cfg_group() == [[0]] and pm.get_cp_group() == [[0]]
+
+
+@pytest.mark.parametrize("backend", ["nccl", "gloo"])
+def test_the_cp_group_runs_on_a_high_priority_nccl_stream(monkeypatch, backend):
+    """On NCCL the cp group's exchanges get a high-priority stream (they overlap attention);
+    the other axes keep the default, and gloo takes no NCCL options."""
+    dist = torch.distributed
+    created = []
+
+    class _Options:
+        def __init__(self, is_high_priority_stream=False):
+            self.is_high_priority_stream = is_high_priority_stream
+
+    def _new_group(ranks, pg_options=None):
+        created.append((list(ranks), pg_options))
+        return ("group", tuple(ranks))
+
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 4)
+    monkeypatch.setattr(dist, "get_backend", lambda group=None: backend)
+    monkeypatch.setattr(dist, "new_group", _new_group)
+    nccl = type("ProcessGroupNCCL", (), {"Options": _Options})
+    monkeypatch.setattr(dist, "ProcessGroupNCCL", nccl, raising=False)
+    spec = MeshSpec(cfg=2, cp=2)
+    pm.init_parallel_mesh(spec)
+    by_ranks = {tuple(r): opts for r, opts in created}
+    assert all(by_ranks[tuple(r)] is None for r in spec.axis_groups("cfg"))
+    for r in spec.axis_groups("cp"):
+        opts = by_ranks[tuple(r)]
+        assert (opts is not None and opts.is_high_priority_stream) == (backend == "nccl")
+    assert pm.get_cp_group() == ("group", (0, 1))

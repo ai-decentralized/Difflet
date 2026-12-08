@@ -60,7 +60,7 @@ Three entry points share one engine:
 
 | Backend | `DIFFLET_BACKEND` | Status | Models | Parallelism | Details |
 |---|---|---|---|---|---|
-| NVIDIA GPUs | `cuda` | ✅ Supported (subset) | FLUX.1-dev, Qwen-Image, Wan 2.1/2.2, HunyuanVideo 1.0/1.5, LTX-2, MiniMax-H3 | DP, CFG-parallel (Wan, LTX-2, HunyuanVideo 1.5) | [GPU features](#nvidia-gpus) |
+| NVIDIA GPUs | `cuda` | ✅ Supported (subset) | FLUX.1-dev, Qwen-Image, Wan 2.1/2.2, HunyuanVideo 1.0/1.5, LTX-2, MiniMax-H3 | DP, CFG-parallel (Wan, LTX-2, HunyuanVideo 1.5), CP (Wan) | [GPU features](#nvidia-gpus) |
 | AWS Trainium2 (AOT) | `trainium` | ✅ Supported | All [supported models](#supported-models) | TP, CP, SP, CFG-parallel, DP | [Trainium features](#trainium) |
 | AWS Trainium2 / Trainium3 (native PyTorch) | `neuron` | ✅ Supported | FLUX.1-dev, Qwen-Image, Wan 2.1/2.2, HunyuanVideo 1.0/1.5, LTX-2 | TP, CP, SP, CFG-parallel, DP; FP8 (`--quant mxfp8`) on Trainium3 | [Native backend results](docs/verification/neuron-backend-results.md) |
 | Cloud TPU | `tpu` | 🧪 Experimental | FLUX.1-dev, Qwen-Image, Wan, HunyuanVideo, LTX-2 (`difflet serve` and the benchmark runners) | TP | [v5e benchmarks](benchmark/v5e/RESULTS.md) |
@@ -122,8 +122,8 @@ see the per-model limits below.
 |---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
 | FLUX.1-dev | ✅ image | ✅ image | ✅ | ❌ | ✅ ² | — ¹ | ❌ | ❌ |
 | Qwen-Image | ✅ image | ✅ image ³ | ✅ | ✅ | ✅ | — ⁴ | ❌ | ❌ |
-| Wan 2.2 | ✅ video | ✅ video | ✅ | ❌ | ✅ ⁵ | ✅ ⁶ | ❌ | ❌ |
-| Wan 2.1 ¹¹ | ✅ video | ✅ video | ✅ | ❌ | ✅ ⁵ | ✅ ⁶ | ❌ | ❌ |
+| Wan 2.2 | ✅ video | ✅ video | ✅ | ❌ | ✅ ⁵ | ✅ ⁶ | CP ✅ ¹³ | ❌ |
+| Wan 2.1 ¹¹ | ✅ video | ✅ video | ✅ | ❌ | ✅ ⁵ | ✅ ⁶ | CP ✅ ¹³ | ❌ |
 | HunyuanVideo (original) | ✅ video ⁷ | ✅ video ⁷ | ✅ ⁷ | ❌ | ✅ ⁵ | — ¹ | ❌ | ❌ |
 | LTX-2 | ✅ video ⁸ | ✅ video ⁸ | ✅ ⁸ | ❌ | ✅ ⁵ | ✅ ¹² | ❌ | ❌ |
 | HunyuanVideo 1.5 | ✅ video ⁹ | ✅ video ⁹ | ✅ ⁹ | ❌ | ✅ ⁵ | ✅ ⁶ | ❌ | ❌ |
@@ -180,6 +180,10 @@ TeaCache (adaptive), TAEF1, and `--host-vae` are refused on GPUs for these model
    sizes: frames come out 24.9 to 44.6 dB PSNR from one GPU's, and bit-identical to one GPU
    running the pair at batch 1. On two RTX PRO 6000 96 GB, a 512×768×121 video finishes 1.96×
    faster; see the [LTX-2 CUDA guide](docs/verification/ltx2-cuda.md).
+13. Context parallelism: `--cp-degree 2 --cp-mode ulysses` (or `gather_kv`) splits one
+   request's sequence across two GPUs under `torchrun`, `difflet run` only; ring attention and
+   CP together with `--cfg-parallel` are refused. On two RTX PRO 6000s over PCIe, frames are
+   bit-identical to one GPU, and Wan 2.2 at 480×832×81 runs 1.83× faster than on one card.
 
 Measured timings against stock diffusers, and the full pass/limit matrix, are in
 [docs/verification/gpu-backend-results.md](docs/verification/gpu-backend-results.md).

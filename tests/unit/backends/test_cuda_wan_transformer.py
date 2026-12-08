@@ -131,22 +131,51 @@ def test_cfg_parallel_builds_on_a_cfg_two_mesh(tmp_path, monkeypatch):
     assert manifest["world_size"] == 2
 
 
-def test_cfg_parallel_load_without_a_world_two_group_is_refused_before_the_weights(
-    tmp_path, monkeypatch
+def test_context_parallel_builds_on_a_cp_mesh(tmp_path, monkeypatch):
+    """--cp-degree 2: the expert's mesh is cp=2, and the manifest the CLI parent writes before
+    torchrun starts the ranks records it."""
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    transformer = tmp_path / "transformer"
+    _reference(transformer)
+    cfg = _config(transformer, context_parallel_enabled=True, cp_mode="ulysses")
+    app = CudaWanTransformerApplication(
+        model_path=str(transformer), config=cfg, device="cpu", cp_degree=2
+    )
+    assert app.config == MeshSpec(cp=2, tp=1)
+    cache = tmp_path / "cache"
+    app.compile(str(cache))
+    manifest = json.loads((cache / "cuda_manifest.json").read_text())
+    assert manifest["mesh"] == {"dp": 1, "cfg": 1, "cp": 2, "tp": 1}
+    assert manifest["world_size"] == 2
+
+
+@pytest.mark.parametrize(
+    "overrides,cp_degree",
+    [
+        (dict(cfg_parallel_enabled=True, batch_size=2), 1),
+        (dict(context_parallel_enabled=True, cp_mode="ulysses"), 2),
+    ],
+    ids=["cfg", "cp"],
+)
+def test_a_multi_process_load_without_its_world_is_refused_before_the_weights(
+    tmp_path, monkeypatch, overrides, cp_degree
 ):
-    """A direct API caller loading a cfg=2 expert in a plain process must be told to run
-    under torchrun before ~70 GB of weights are read, not fail at the warm-up gather."""
+    """A direct API caller loading a cfg=2 or cp=2 expert in a plain process must be told to
+    run under torchrun before ~70 GB of weights are read, not fail at the warm-up's first
+    collective."""
     monkeypatch.delenv("WORLD_SIZE", raising=False)
     import difflet.backends.cuda.wan.transformer as wan_transformer
 
     def _no_load(*a, **kw):
-        raise AssertionError("weights were read before the cfg world was checked")
+        raise AssertionError("weights were read before the world was checked")
 
     monkeypatch.setattr(wan_transformer, "load_checkpoint_into", _no_load)
     transformer = tmp_path / "transformer"
     _reference(transformer)
-    cfg = _config(transformer, cfg_parallel_enabled=True, batch_size=2)
-    app = CudaWanTransformerApplication(model_path=str(transformer), config=cfg, device="cpu")
+    cfg = _config(transformer, **overrides)
+    app = CudaWanTransformerApplication(
+        model_path=str(transformer), config=cfg, device="cpu", cp_degree=cp_degree
+    )
     cache = tmp_path / "cache"
     app.compile(str(cache))  # the CLI parent's compile needs no process group
     assert not torch.distributed.is_initialized()
@@ -264,6 +293,132 @@ def test_cfg_parallel_forward_matches_the_serial_batch(tmp_path, monkeypatch):
         torch.testing.assert_close(result["out"], expected, rtol=1e-5, atol=1e-5)
 
 
+# ------------------------------------------------ context parallel on two gloo ranks
+
+CP_WORLD = 2
+# 32x32 pixels, 5 frames -> a 2x4x4 latent, 8 patch tokens: 4 per rank.
+CP_GEOMETRY = dict(GEOMETRY, height=32, width=32)
+
+
+def _cp_worker(rank: int, transformer_dir: str, work_dir: str, cp_mode: str) -> None:
+    os.environ.update(WORLD_SIZE=str(CP_WORLD), RANK=str(rank), LOCAL_RANK=str(rank))
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{work_dir}/rendezvous",
+        rank=rank,
+        world_size=CP_WORLD,
+        timeout=datetime.timedelta(seconds=30),
+    )
+    try:
+        from types import SimpleNamespace
+
+        import torch.nn.functional as F
+
+        from difflet.backends.cuda.wan.fused_block import _attend
+        from difflet.models.wan import modeling_wan
+
+        cfg = WanDiTConfig.from_pretrained(
+            transformer_dir,
+            **CP_GEOMETRY,
+            torch_dtype=torch.float32,
+            context_parallel_enabled=True,
+            cp_mode=cp_mode,
+        )
+        app = CudaWanTransformerApplication(
+            model_path=transformer_dir, config=cfg, device="cpu", cp_degree=CP_WORLD
+        )
+        cache = Path(work_dir) / f"cache-{rank}"
+        app.compile(str(cache))
+        app.load(str(cache))  # the warm-up runs the CP attention and the gather too
+
+        # Each rank must carry only its sequence shard through the blocks, with its GEMMs
+        # reducing in FP32 (the rank's shorter GEMMs then keep one GPU's kernels).
+        block_tokens, reduced_precision = [], []
+
+        def _record(_module, args):
+            block_tokens.append(int(args[0].shape[1]))
+            reduced_precision.append(
+                torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
+            )
+
+        app.module.blocks[0].register_forward_pre_hook(_record)
+        inputs = torch.load(Path(work_dir) / "inputs.pt")
+        with torch.no_grad():
+            out = app(*inputs)
+
+        # The fused eager blocks' attention on this rank's shard, against SDPA over the whole
+        # sequence: the CUDA path a bf16 expert takes on a GPU, with the same exchange.
+        g = torch.Generator().manual_seed(3)
+        q, k, v = (torch.randn(1, 2, 8, 8, generator=g) for _ in range(3))
+        attn = SimpleNamespace(
+            head_dim=8,
+            context_parallel_enabled=True,
+            is_cross_attention=False,
+            cp_mode=cp_mode,
+            cp_group=pm.get_cp_group(),
+        )
+        shard = lambda t: t.chunk(CP_WORLD, dim=2)[rank]  # noqa: E731
+        fused = _attend(attn, *(shard(t) for t in (q, k, v)))
+        fused_expected = shard(F.scaled_dot_product_attention(q, k, v, scale=8**-0.5))
+        torch.save(
+            {
+                "out": out,
+                "block_tokens": block_tokens,
+                "reduced_precision": reduced_precision,
+                "attention_module": modeling_wan.ulysses_attention.__module__,
+                "fused_error": float((fused - fused_expected).abs().max()),
+            },
+            Path(work_dir) / f"rank-{rank}.pt",
+        )
+    finally:
+        pm.destroy_parallel_mesh()
+        dist.destroy_process_group()
+
+
+@pytest.mark.multirank
+@pytest.mark.parametrize("cp_mode", ["ulysses", "gather_kv"])
+def test_context_parallel_forward_matches_one_process(tmp_path, monkeypatch, cp_mode):
+    """Two ranks, one sequence shard each, gathered back to the whole prediction.
+
+    Each rank runs the blocks on half of the patch tokens, attends the whole sequence through
+    its cp_mode's exchange, and the all-gather hands both ranks the full output, equal to one
+    process running the whole sequence (FP32).
+    """
+    if not dist.is_available() or not dist.is_gloo_available():
+        pytest.skip("torch.distributed with gloo is unavailable in this torch build")
+    transformer = tmp_path / "transformer"
+    _reference(transformer)
+
+    one_cfg = WanDiTConfig.from_pretrained(transformer, **CP_GEOMETRY, torch_dtype=torch.float32)
+    one = CudaWanTransformerApplication(model_path=str(transformer), config=one_cfg, device="cpu")
+    one.compile(str(tmp_path / "one-cache"))
+    one.load(str(tmp_path / "one-cache"))
+    inputs = _inputs(one_cfg)
+    with torch.no_grad():
+        expected = one(*inputs)
+    assert expected.shape == (1, 4, 2, 4, 4)
+    torch.save(inputs, tmp_path / "inputs.pt")
+
+    monkeypatch.setenv("DIFFLET_BACKEND", "cuda")
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
+    mp.spawn(
+        _cp_worker,
+        args=(str(transformer), str(tmp_path), cp_mode),
+        nprocs=CP_WORLD,
+        join=True,
+    )
+    assert not dist.is_initialized()
+
+    for rank in range(CP_WORLD):
+        result = torch.load(tmp_path / f"rank-{rank}.pt")
+        assert result["attention_module"] == "difflet.backends.cuda.ops_impl.attention"
+        assert result["block_tokens"] == [4], result["block_tokens"]
+        assert result["reduced_precision"] == [False]
+        torch.testing.assert_close(result["out"], expected, rtol=1e-5, atol=1e-5)
+        assert result["fused_error"] < 1e-5
+
+
 # --- --torch-compile for the Wan experts ------------------------------------------------------
 
 
@@ -334,13 +489,13 @@ def _block_module(tmp_path, num_layers=1):
         lambda b: setattr(b.attn1, "tp_degree", 2),
         lambda b: setattr(b.attn2, "sp_enabled", True),
         lambda b: setattr(b.ffn, "sp_enabled", True),
-        lambda b: setattr(b.attn1, "context_parallel_enabled", True),
+        lambda b: b.attn1.__dict__.update(context_parallel_enabled=True, cp_mode="ring"),
         lambda b: setattr(b.attn1, "rope_layout", "half_split"),
         lambda b: b.attn1.register_buffer("constmax_sigma", torch.ones(128, 1), persistent=False),
         lambda b: setattr(b, "norm2", torch.nn.Identity()),
         lambda b: setattr(b, "norm2", torch.nn.LayerNorm(16, elementwise_affine=False)),
     ],
-    ids=["tp", "sp", "ffn-sp", "cp", "half-split-rope", "constmax", "no-norm2", "plain-norm2"],
+    ids=["tp", "sp", "ffn-sp", "cp-ring", "half-split-rope", "constmax", "no-norm2", "plain-norm2"],
 )
 def test_the_fused_forward_fits_only_the_layout_it_computes(tmp_path, change):
     from difflet.backends.cuda.wan.fused_block import _fits
@@ -349,6 +504,16 @@ def test_the_fused_forward_fits_only_the_layout_it_computes(tmp_path, change):
     assert _fits(block)
     change(block)
     assert not _fits(block)
+
+
+@pytest.mark.parametrize("cp_mode", ["ulysses", "gather_kv"])
+def test_the_fused_forward_fits_context_parallel_in_the_cuda_modes(tmp_path, cp_mode):
+    from difflet.backends.cuda.wan.fused_block import _fits
+
+    block = _block_module(tmp_path).blocks[0]
+    for attn in (block.attn1, block.attn2):  # the modeling flags both; only attn1 shards
+        attn.context_parallel_enabled, attn.cp_mode = True, cp_mode
+    assert _fits(block)
 
 
 def test_a_block_that_does_not_fit_keeps_the_modeling_forward(tmp_path, monkeypatch):

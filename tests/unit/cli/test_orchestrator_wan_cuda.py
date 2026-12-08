@@ -88,10 +88,32 @@ def launches(monkeypatch):
 
 @pytest.mark.parametrize(
     "over,world_size",
-    [({}, 1), ({"cfg_parallel": True}, 2), ({"cfg_parallel": True, "tp_degree": 1}, 2)],
+    [
+        ({}, 1),
+        ({"cfg_parallel": True}, 2),
+        ({"cfg_parallel": True, "tp_degree": 1}, 2),
+        ({"cp_degree": 2, "cp_mode": "ulysses"}, 2),
+    ],
 )
 def test_world_size_is_cfg_times_cp_times_tp(over, world_size):
     assert _orch(SPEC, **over).world_size == world_size
+
+
+@pytest.mark.parametrize("cp_mode", ["ulysses", "gather_kv"])
+def test_cp_degree_reaches_the_pipeline_and_re_execs_under_torchrun(
+    recorder, saved, launches, cp_mode
+):
+    calls, _ = launches
+    orch = _orch(SPEC, cp_degree=2, cp_mode=cp_mode)
+    orch.compile()
+    _, kw = recorder[0]
+    assert (kw["parallel"].cp_degree, kw["parallel"].cp_mode) == (2, cp_mode)
+    assert kw["parallel"].cfg_parallel_enabled is False
+    user = ["/venv/bin/difflet", "generate", "--model-id", WAN22, "--cp-degree", "2"]
+    orch.generate(argv=user)
+    ((world_size, argv, _env),) = calls
+    assert world_size == 2 and argv == ["-m", "difflet.cli.main", *user[1:]]
+    assert len(recorder) == 1 and saved == []  # the ranks load and write
 
 
 def test_compile_with_cfg_parallel_builds_the_cfg_parallel_config(recorder, launches):

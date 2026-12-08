@@ -30,12 +30,27 @@ class CudaWanTransformerApplication(GpuComponent):
     the modeling scatters the [uncond, cond] batch of 2 by cfg rank and all-gathers
     the outputs, so every rank returns the full batch. ``config.batch_size`` is then 2,
     which the warm-up's example inputs follow.
+
+    Under context parallelism ``cp_degree`` processes each hold the whole expert on a cp
+    mesh: the modeling scatters the patch sequence by cp rank, attends across the CP group
+    (``config.cp_mode``) and all-gathers the output, so every rank returns the full
+    prediction for the same batch.
     """
 
     def __init__(
-        self, *, model_path: str, config: WanDiTConfig, device=None, torch_compile: bool = False
+        self,
+        *,
+        model_path: str,
+        config: WanDiTConfig,
+        device=None,
+        torch_compile: bool = False,
+        cp_degree: int = 1,
     ):
-        mesh = MeshSpec(cfg=2 if config.cfg_parallel_enabled else 1, tp=1)
+        mesh = MeshSpec(
+            cfg=2 if config.cfg_parallel_enabled else 1,
+            cp=cp_degree if config.context_parallel_enabled else 1,
+            tp=1,
+        )
         super().__init__(
             config=mesh, device=device, dtype=config.torch_dtype, torch_compile=torch_compile
         )
@@ -43,11 +58,12 @@ class CudaWanTransformerApplication(GpuComponent):
         self.model_path = model_path
         self.dit_config = config
 
-    def _refuse_cfg_without_its_world(self) -> None:
-        """A cfg=2 expert holds one CFG branch per process: loading it needs the world-2
-        process group (the CLI re-execs itself under torchrun for this). Refuse before the
-        weights are read rather than fail in the warm-up gather. Compile needs no group:
-        the CLI parent writes the manifest before torchrun starts the ranks."""
+    def _refuse_load_without_its_world(self) -> None:
+        """A cfg=2 or cp>1 expert holds one CFG branch or sequence shard per process: loading
+        it needs a process group of the mesh's world size (the CLI re-execs itself under
+        torchrun for this). Refuse before the weights are read rather than fail in the
+        warm-up's first collective. Compile needs no group: the CLI parent writes the manifest
+        before torchrun starts the ranks."""
         need = int(self.config.world_size)
         if need == 1:
             return
@@ -55,11 +71,11 @@ class CudaWanTransformerApplication(GpuComponent):
         have = dist.get_world_size() if dist.is_available() and dist.is_initialized() else None
         if have != need:
             raise RuntimeError(
-                f"Wan CFG-parallel runs one CFG branch per process on {need} GPUs, "
+                f"Wan on mesh {self.config} runs one process per GPU on {need} GPUs, "
                 f"but this process has {'no' if have is None else f'a world-{have}'} "
                 "torch.distributed process group: run under "
                 f"`torchrun --nproc_per_node={need}` (the difflet CLI does this for "
-                "--cfg-parallel)"
+                "--cfg-parallel and --cp-degree)"
             )
 
     def load(
@@ -69,7 +85,7 @@ class CudaWanTransformerApplication(GpuComponent):
         local_ranks_size=None,
         skip_warmup: bool = False,
     ) -> None:
-        self._refuse_cfg_without_its_world()
+        self._refuse_load_without_its_world()
         super().load(
             compiled_model_path,
             start_rank_id=start_rank_id,
@@ -135,11 +151,6 @@ class CudaWanTransformerApplication(GpuComponent):
             torch.zeros(batch, dtype=dtype),
             torch.zeros(batch, int(cfg.text_seq_len), int(cfg.text_dim), dtype=dtype),
         )
-
-    def forward(self, hidden_states, timestep, encoder_hidden_states):
-        if self.module is None or not self.is_loaded:
-            raise RuntimeError("model is not loaded; call load() first")
-        return self.module(hidden_states, timestep, encoder_hidden_states)
 
 
 __all__ = ["CudaWanTransformerApplication"]

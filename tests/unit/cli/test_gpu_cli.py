@@ -20,6 +20,7 @@ from difflet.backends.gpu.policy import guidance_scale_2_refusal
 from difflet.cli.orchestrators import wan as trainium_wan
 from difflet.models.spec import gpu_model_specs
 from difflet.platforms.base import PARALLEL_MODE_FLAGS
+from difflet.registry import resolve_model
 
 SPECS = gpu_model_specs()
 
@@ -222,9 +223,19 @@ def _refusals():
         cases = [
             ({"tp_degree": 2}, PARALLEL_MODE_FLAGS["tp"]),
             ({"sp_enabled": True}, PARALLEL_MODE_FLAGS["sp"]),
-            ({"cp_degree": 2}, PARALLEL_MODE_FLAGS["cp"]),
             *(({attr: _REFUSED_VALUES[attr]}, label) for attr, label in spec.refused_cli_flags),
         ]
+        # A --cp-mode without --cp-degree > 1 asks for no parallelism.
+        cases.append(({"cp_mode": "ulysses"}, "cp_mode='ulysses' requires cp_degree > 1"))
+        if spec.cp_modes:
+            # Ring attention is not implemented on the GPU backends.
+            cases.append(({"cp_degree": 2, "cp_mode": "ring"}, "--cp-mode ring"))
+        else:
+            cases.append(({"cp_degree": 2}, PARALLEL_MODE_FLAGS["cp"]))
+        if "ulysses" in spec.cp_modes:
+            heads = resolve_model(spec.cli_model_ids[0]).require_capabilities().num_attention_heads
+            over = {"cp_degree": heads + 1, "cp_mode": "ulysses"}
+            cases.append((over, f"{heads} attention heads over"))
         if not spec.accepts_cfg_parallel:
             # A true-CFG model has the pair to split; the split is what is missing.
             refusal = "not implemented" if spec.guidance == "cfg" else "does not apply"
@@ -238,7 +249,9 @@ def _refusals():
                     over = {"guidance_scale_2": 7.0, "model_id": model_id}
                     cases.append((over, guidance_scale_2_refusal(spec, model_id)))
         for over, expected in cases:
-            yield pytest.param(spec, over, expected, id=f"{spec.model_type}-{next(iter(over))}")
+            yield pytest.param(
+                spec, over, expected, id=f"{spec.model_type}-{'-'.join(map(str, over.values()))}"
+            )
 
 
 @pytest.mark.parametrize("spec,over,expected", list(_refusals()))
@@ -309,7 +322,7 @@ def test_batch_dispatch_refuses_before_request_or_model_io(spec, command, monkey
         "difflet.pipeline.path_resolver.resolve_model_path",
         lambda *a, **kw: pytest.fail("refuse before resolving the snapshot"),
     )
-    with pytest.raises(SystemExit, match="--cp-degree"):
+    with pytest.raises(SystemExit, match="--tp-degree"):
         cli.main(
             [
                 command,
@@ -317,7 +330,7 @@ def test_batch_dispatch_refuses_before_request_or_model_io(spec, command, monkey
                 spec.cli_model_ids[0],
                 "--requests",
                 "r.jsonl",
-                "--cp-degree",
+                "--tp-degree",
                 "2",
             ]
         )
@@ -325,13 +338,13 @@ def test_batch_dispatch_refuses_before_request_or_model_io(spec, command, monkey
 
 def test_run_refuses_unsupported_flags_before_any_download(spec, recorder, monkeypatch):
     # run() is download → compile → generate: a refusal that lived only in compile/generate
-    # would let `difflet run --cp-degree 2` pull the snapshot first.
+    # would let `difflet run --tp-degree 2` pull the snapshot first.
     monkeypatch.setattr(
         "difflet.pipeline.path_resolver.resolve_model_path",
         lambda *a, **kw: pytest.fail("must refuse before resolving the snapshot"),
     )
     with pytest.raises(SystemExit) as exc:
-        _orch(spec, cp_degree=2).run()
+        _orch(spec, tp_degree=2).run()
     assert "not supported" in str(exc.value) and recorder == []
 
 
