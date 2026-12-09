@@ -1,0 +1,37 @@
+# Difflet image for the PyTorch-native `neuron` backend: one image for Trainium2 and Trainium3.
+# The compile target is detected at run time (difflet/backends/neuron/ops_impl/platform.py).
+#
+# Base: AWS's torch-neuronx container for Neuron SDK 2.33.1. It carries the toolchain the
+# serving fleet's DLAMI venv runs: torch 2.14.0, torch-neuronx 2.14.3.0.1+b1b6c66,
+# neuronx-cc 2.28.7631, nki 0.7.0. Difflet's own dependencies are pinned by
+# requirements-neuron-native.lock, applied as constraints as CI does: the local-wheel lines are
+# dropped, so the toolchain stays the base image's.
+#
+# Build:
+#   docker build -f Dockerfile.neuron -t difflet-neuron .
+# Run: pass the Neuron devices to use and mount the caches, so compiled NEFFs and weights
+# outlive the container (keep one cache directory per instance family: trn2 and trn3 NEFFs differ):
+#   docker run --rm --device /dev/neuron0 \
+#     -v /mnt/nvme/difflet-cache/trn2:/root/.cache -e HF_TOKEN \
+#     difflet-neuron run --model-id black-forest-labs/FLUX.1-dev --tp-degree 4 \
+#       --prompt "a cat" --output /root/.cache/cat.png
+#   docker run -d --device /dev/neuron0 -p 8091:8091 \
+#     -v /mnt/nvme/difflet-cache/trn2:/root/.cache -e HF_TOKEN \
+#     difflet-neuron serve --model-id black-forest-labs/FLUX.1-dev --tp-degree 4
+
+FROM public.ecr.aws/neuron/torch-neuronx:2.14.0-neuronx-py314-sdk2.33.1-ubuntu26.04@sha256:08b4dc7023f4170f368eda63fddbe4b7660c19ae01dcad9713584220024a3af9
+
+COPY requirements-neuron-native.lock pyproject.toml README.md LICENSE NOTICE /src/
+COPY difflet /src/difflet
+# sentencepiece: the T5 tokenizers of FLUX and Wan; pyzstd and ninja as in docs/serving/gateway-setup.md.
+RUN sed -E -e '/ @ /d' -e 's/\+(cpu|cu[0-9]+)$//' /src/requirements-neuron-native.lock > /tmp/constraints.txt \
+ && pip install --no-cache-dir -c /tmp/constraints.txt /src sentencepiece pyzstd ninja \
+ && rm -rf /src /tmp/constraints.txt
+
+ENV DIFFLET_BACKEND=neuron
+EXPOSE 8091
+# The base image's check probes SageMaker's :8080/ping; ECS uses the task definition's healthCheck
+# (`difflet serve` answers GET /health on 8091).
+HEALTHCHECK NONE
+ENTRYPOINT ["difflet"]
+CMD ["--help"]

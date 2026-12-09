@@ -99,7 +99,8 @@ include = ["difflet*"]
 exclude = ["tests*", "examples*", "benchmark*", "scripts*", "docs*"]
 
 [tool.setuptools.package-data]
-difflet = ["py.typed", "bench/*.yaml", "bench/suites/*.yaml", "serving/gateway/*.svg"]
+# **/*.json: the attention const-max tables and planner measurements read at run time.
+difflet = ["py.typed", "bench/*.yaml", "bench/suites/*.yaml", "serving/gateway/*.svg", "**/*.json"]
 
 [tool.black]
 line-length = 100
