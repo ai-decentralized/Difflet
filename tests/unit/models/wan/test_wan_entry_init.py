@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from difflet.pipeline.parallel_config import DiffletParallelConfig
+from difflet.pipeline.parallel_config import CP_MODES, DiffletParallelConfig
 from difflet.models.wan import entry
 from difflet.registry import resolve_model
 
@@ -103,11 +103,10 @@ def test_registry_builds_the_cuda_wan_application(tmp_path, monkeypatch):
     "parallel,expected",
     [
         (DiffletParallelConfig(tp_degree=4), "not supported"),
-        (DiffletParallelConfig(tp_degree=1, cp_degree=2, cp_mode="ring"), "--cp-mode ring"),
         (DiffletParallelConfig(tp_degree=1, sp_enabled=True), "not supported"),
     ],
 )
-def test_cuda_refuses_tp_sp_and_ring_up_front(tmp_path, parallel, expected):
+def test_cuda_refuses_tp_and_sp_up_front(tmp_path, parallel, expected):
     # Refused before either 14B expert is touched, not at the first collective.
     with pytest.raises(NotImplementedError, match=expected):
         _create_on_cuda(tmp_path, parallel)
@@ -121,7 +120,7 @@ def test_cuda_accepts_cfg_parallel(tmp_path, monkeypatch):
     assert app.parallel.cfg_parallel_enabled is True
 
 
-@pytest.mark.parametrize("cp_mode", ["ulysses", "gather_kv"])
+@pytest.mark.parametrize("cp_mode", CP_MODES)
 def test_cuda_accepts_context_parallel(tmp_path, monkeypatch, cp_mode):
     """--cp-degree 2 splits each request's sequence over two GPUs under torchrun."""
     monkeypatch.setenv("DIFFLET_BACKEND", "cpu")

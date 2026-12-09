@@ -27,6 +27,7 @@ os.environ.setdefault("DIFFLET_BACKEND", "cpu")
 from difflet.backends.cuda.ops_impl import parallel_mesh as pm  # noqa: E402
 from difflet.backends.cuda.wan.transformer import CudaWanTransformerApplication  # noqa: E402
 from difflet.models.wan.dit_config import WanDiTConfig  # noqa: E402
+from difflet.pipeline.parallel_config import CP_MODES  # noqa: E402
 from difflet.pipeline.parallel_mesh import MeshSpec  # noqa: E402
 
 if _PINNED:
@@ -376,7 +377,7 @@ def _cp_worker(rank: int, transformer_dir: str, work_dir: str, cp_mode: str) -> 
 
 
 @pytest.mark.multirank
-@pytest.mark.parametrize("cp_mode", ["ulysses", "gather_kv"])
+@pytest.mark.parametrize("cp_mode", CP_MODES)
 def test_context_parallel_forward_matches_one_process(tmp_path, monkeypatch, cp_mode):
     """Two ranks, one sequence shard each, gathered back to the whole prediction.
 
@@ -489,13 +490,12 @@ def _block_module(tmp_path, num_layers=1):
         lambda b: setattr(b.attn1, "tp_degree", 2),
         lambda b: setattr(b.attn2, "sp_enabled", True),
         lambda b: setattr(b.ffn, "sp_enabled", True),
-        lambda b: b.attn1.__dict__.update(context_parallel_enabled=True, cp_mode="ring"),
         lambda b: setattr(b.attn1, "rope_layout", "half_split"),
         lambda b: b.attn1.register_buffer("constmax_sigma", torch.ones(128, 1), persistent=False),
         lambda b: setattr(b, "norm2", torch.nn.Identity()),
         lambda b: setattr(b, "norm2", torch.nn.LayerNorm(16, elementwise_affine=False)),
     ],
-    ids=["tp", "sp", "ffn-sp", "cp-ring", "half-split-rope", "constmax", "no-norm2", "plain-norm2"],
+    ids=["tp", "sp", "ffn-sp", "half-split-rope", "constmax", "no-norm2", "plain-norm2"],
 )
 def test_the_fused_forward_fits_only_the_layout_it_computes(tmp_path, change):
     from difflet.backends.cuda.wan.fused_block import _fits
@@ -506,8 +506,8 @@ def test_the_fused_forward_fits_only_the_layout_it_computes(tmp_path, change):
     assert not _fits(block)
 
 
-@pytest.mark.parametrize("cp_mode", ["ulysses", "gather_kv"])
-def test_the_fused_forward_fits_context_parallel_in_the_cuda_modes(tmp_path, cp_mode):
+@pytest.mark.parametrize("cp_mode", CP_MODES)
+def test_the_fused_forward_fits_context_parallel_in_every_cp_mode(tmp_path, cp_mode):
     from difflet.backends.cuda.wan.fused_block import _fits
 
     block = _block_module(tmp_path).blocks[0]
