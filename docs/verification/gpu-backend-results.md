@@ -36,7 +36,7 @@ Statuses: **PASS** (ran end to end) / **LIMIT** (works with a documented constra
 | `--cfg-parallel` (2 GPUs) | N/A: one pass per step | N/A: guidance-distilled | PASS, bit-identical | PASS, bit-identical |
 | `--dp` × `--cfg-parallel` | N/A | N/A | NOT MEASURED (needs 4 GPUs) | NOT MEASURED |
 | `--cp-degree 2`, ulysses / gather_kv | PASS, bit-identical, 1.27× (gather_kv) at 1024×1024 | PASS, bit-identical, 1.24× (gather_kv) at 1024×1024 | PASS, bit-identical, 1.83× at 81 frames | PASS, bit-identical, 1.83× at 81 frames |
-| `--cp-degree 2 --cp-mode ring` | N/A: refused | N/A: refused | PASS, within the noise floor, 1.89× at 81 frames | LIMIT: 9 frames seed 1 0.2 dB under one GPU's attention-kernel floor; 1.89× at 81 frames |
+| `--cp-degree 2 --cp-mode ring` | LIMIT: not bit-identical; seeds 0 and 1 of 12 under one GPU's memory-efficient-kernel distance, above its cuDNN one; 1.32× at 1024×1024 | N/A: refused | PASS, within the noise floor, 1.89× at 81 frames | LIMIT: 9 frames seed 1 0.2 dB under one GPU's attention-kernel floor; 1.89× at 81 frames |
 | CP × `--cfg-parallel` | N/A: refused | N/A: refused | N/A: refused | N/A: refused |
 | TP, `--sp` | PASS on 2 GPUs (DiT forward gated) | PASS on 2 GPUs (and 4) | PASS on 2 GPUs, TP2 and TP2 with SP bit-identical, 1.38× at 81 frames | PASS on 2 GPUs at 9 frames |
 | TP × `--cfg-parallel` or `--cp-degree` | N/A: refused | N/A: refused | N/A: refused | N/A: refused |
@@ -554,6 +554,43 @@ moves 46.5 GB/s each way at once; `NCCL_P2P_USE_CUDA_MEMCPY=1` made the all-gath
 its own but hung the model's run. The forward's speedup grows with the shape: 1.44× (gather-KV) at
 928×1664, 1.56× (gather-KV) and 1.59× (Ulysses) at 2048×2048. For throughput rather than one
 image's latency, two replicas (`--dp 2`) use the two cards better.
+
+### Ring
+
+`--cp-mode ring` keeps each GPU's queries (the prompt and its half of the image) and attends them
+to its own image keys and values while handing them to the other GPU, then to the other GPU's; the
+prompt's keys and values, which both GPUs hold, join as one more partial on each. The partials
+merge in FP32 by their log-sum-exp. Each partial leaves SDPA's flash kernel in BF16 before the
+merge, so ring images are not bit-identical to one GPU's. The bar, as for Wan's ring: per seed,
+PSNR against one GPU at or above the documented 35 dB, or at or above one GPU's own distance from
+itself when its DiT runs SDPA's memory-efficient kernel instead of flash, or its GEMMs reduce in
+FP32; and one DiT forward no further from one GPU than those two. Same two cards, the controls on
+one of them; 1024×1024, 50 steps, the four prompts above cycled over seeds 0–11.
+
+| Seed | Ring vs one GPU | One GPU, memory-efficient kernel | One GPU, cuDNN kernel |
+|---|---|---|---|
+| 0 | 30.61 dB | 44.21 dB | 30.32 dB |
+| 1 | 30.42 dB | 31.01 dB | 30.12 dB |
+| 2 / 3 | 45.16 / 38.29 dB | 52.65 / 44.82 dB | 52.87 / 31.71 dB |
+| 4–11 | 39.53–52.72 dB | 36.62–52.92 dB | 40.46–52.15 dB |
+| Mean of 12 | 43.24 dB | 44.19 dB | 42.98 dB |
+
+Ten of twelve seeds pass. Seeds 0 and 1 are under 35 dB and under the memory-efficient kernel's
+distance, and above the cuDNN kernel's: one GPU's own image of seed 0 moves 30.3 dB with one kernel
+swap and 44.2 dB with the other, and ring lands with the first. FP32 GEMM reductions leave seeds 0
+and 1 unchanged on one GPU. One DiT forward (37 prompt tokens) differs from one GPU's by a relative
+L1 of 1.62 × 10⁻² at t = 0.95 and 2.31 × 10⁻³ at t = 0.4, against 1.80 × 10⁻² and 1.99 × 10⁻³ on
+the memory-efficient kernel and 1.83 × 10⁻² and 1.56 × 10⁻³ with FP32 reductions: 0.88× and 1.16×
+the larger of the two.
+
+| Shape, steps | One GPU | `--cp-mode ring` | `--cp-mode gather_kv` | `--cp-mode ulysses` |
+|---|---|---|---|---|
+| 1024×1024, 50 | 16.6 s | 12.6 s (1.32×) | 13.2 s (1.26×) | 14.1 s (1.18×) |
+
+Medians of three requests after a warm-up, the four columns one after another on the same two
+cards; Ulysses and gather-KV images were again bit-identical to one GPU's. Peak memory per card
+is one GPU's (60.0 GiB on one GPU, 60.1 GiB with ring). Ring with `--torch-compile` was not run on
+a GPU.
 
 ## Context parallelism for FLUX.1-dev
 
