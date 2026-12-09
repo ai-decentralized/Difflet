@@ -18,10 +18,11 @@ Kernel selection (flash / cuDNN / efficient / math) is torch's. No ``flash-attn`
 Context parallelism: ``ulysses_attention`` trades the sequence shard for a head shard with one
 ``torch.distributed`` all-to-all over the CP group each way, and runs ``attention`` on the local
 heads over the whole sequence; ``joint_ulysses_attention`` does the same for a sharded image
-stream beside a replicated text stream. Gather-KV needs no op here: the gather-KV hooks return
-``None``, so the modeling all-gathers K and V and calls ``attention``. Ring attention
-(``ring_attention``, ``joint_ring_attention``) is not implemented; it raises naming the
-``--cp-mode`` to use instead.
+stream beside a replicated text stream. ``ring_attention`` keeps the query shard and passes the
+K/V shards around the CP group point to point, merging the partial results by their log-sum-exp.
+Gather-KV needs no op here: the gather-KV hooks return ``None``, so the modeling all-gathers K
+and V and calls ``attention``. The joint text + image ring (``joint_ring_attention``) is not
+implemented; it raises naming the ``--cp-mode`` to use instead.
 """
 
 from __future__ import annotations
@@ -122,8 +123,129 @@ def gather_kv_attention(q, k, v, *, scale: float, constmax_sigma=None):
     return None
 
 
-def ring_attention(*args, **kwargs):
-    raise _cp_mode_not_implemented("ring attention (--cp-mode ring)", "ulysses or gather_kv")
+def ring_attention(
+    q, k, v, *, scale: float, causal: bool = False, token_major: bool = False,
+    constmax_ok: bool = True,
+):
+    """Ring context-parallel self-attention over a sequence sharded on the CP group.
+
+    ``q, k, v``: ``[B, H, S/cp, d]``, or ``[B, S/cp, H, d]`` with ``token_major`` (the
+    projections' own layout, as Wan's modeling passes it); the output is ``[B, H, S/cp, d]``
+    either way. Every rank's shard has the same length. ``constmax_ok`` selects among the neuron
+    backend's ring kernels and is ignored here.
+
+    Each rank keeps its query shard and attends it to every rank's K/V shard in turn
+    (``_ring_partials``), and the ``cp`` partial results merge in FP32 by their log-sum-exp into
+    the softmax over the whole sequence. The math is one dense softmax; the output differs from
+    a single attention call only by rounding, since each partial leaves the kernel in the input
+    dtype before the merge. Non-causal only: no caller needs a causal mask across rotated
+    shards.
+    """
+    del constmax_ok
+    if causal:
+        raise NotImplementedError("ring_attention supports non-causal attention only")
+    if token_major:
+        q, k, v = (t.transpose(1, 2) for t in (q, k, v))
+    if get_mesh_spec().cp == 1:
+        return attention(q, k, v, scale=scale)
+    out, _ = _ring_partials(q, k, v, scale=scale, group=get_cp_group())
+    return out.to(q.dtype)
+
+
+@torch.compiler.disable
+def _ring_partials(q, k, v, *, scale: float, group):
+    """The ring over ``group``: ``q`` (``[B, H, L, d]``) attended to every rank's K/V shard, as
+    the merged partial ``(out, lse)``: ``out`` ``[B, H, L, d]`` in FP32 and ``lse`` ``[B, H, L]``,
+    each query row's log-sum-exp of its scaled scores over all the keys.
+
+    Round ``i`` attends to the shard that started on the rank ``i`` places before this one.
+    Before it attends, the round starts passing that shard to the next rank and receiving the
+    following one from the previous rank (``_RingShift``), so on a GPU the transfer runs beside
+    the round's attention; ``cp - 1`` transfers in all. Each round's partial folds into the
+    running one (``_merge_partials``). Returning the log-sum-exp lets a caller fold in partials
+    of its own over other keys. Run eagerly under ``torch.compile``: the point-to-point calls do
+    not trace.
+    """
+    cp = dist.get_world_size(group)
+    out = lse = None
+    for step in range(cp):
+        shift = _RingShift(k, v, group=group) if step < cp - 1 else None
+        o_r, l_r = _attention_with_lse(q, k, v, scale=scale)
+        if out is None:
+            out, lse = o_r.float(), l_r
+        else:
+            lse = _merge_partials(out, lse, o_r, l_r)
+        if shift is not None:
+            k, v = shift.wait()
+    return out, lse
+
+
+class _RingShift:
+    """This rank's K/V shard on its way to the next rank of ``group`` and the previous rank's on
+    its way here, started asynchronously; ``wait()`` returns the received ``(k, v)``.
+
+    Each of K and V goes by one ``all_to_all_single`` whose split sizes send the whole shard to
+    the next rank and nothing to the others, so only one shard crosses per round. Not
+    ``isend``/``irecv``: the caching allocator holds point-to-point buffers until the
+    communicator's stream reaches them on the GPU, and with the host a forward ahead of the GPU
+    a 40-layer Wan forward at 480x832x81 reserved about 25 GiB more than it used; a collective's
+    buffers are free again at ``wait()``. A shard travels token-major (``[B, S, H, d]``), the
+    layout the projections produce, so a head-major view of it is sent without a copy and the
+    received shard comes back as the same view.
+    """
+
+    def __init__(self, k, v, *, group):
+        cp = dist.get_world_size(group)
+        me = dist.get_rank(group)
+        self._send = [t.transpose(1, 2).contiguous() for t in (k, v)]
+        self._recv = [torch.empty_like(t) for t in self._send]
+        n = self._send[0].numel()
+        to_next = [n if j == (me + 1) % cp else 0 for j in range(cp)]
+        from_prev = [n if j == (me - 1) % cp else 0 for j in range(cp)]
+        self._works = [
+            dist.all_to_all_single(
+                r.view(-1), s.view(-1), from_prev, to_next, group=group, async_op=True
+            )
+            for s, r in zip(self._send, self._recv)
+        ]
+
+    def wait(self):
+        for work in self._works:
+            work.wait()
+        return tuple(t.transpose(1, 2) for t in self._recv)
+
+
+def _attention_with_lse(q, k, v, *, scale: float):
+    """Attention on ``[B, H, L, d]`` with each query row's log-sum-exp ``[B, H, L]`` (FP32,
+    natural log of the scaled scores' exponential sum), which the ring merge needs and
+    ``F.scaled_dot_product_attention`` does not return.
+
+    On CUDA it is SDPA's own flash kernel (``aten._scaled_dot_product_flash_attention``), the
+    kernel ``attention`` gets from SDPA for these calls (BF16, head dim up to 256), so each ring
+    partial is computed as one GPU computes the whole; it accepts the head-major views of
+    token-major tensors as they are. On CPU (the gloo tests) it is the CPU flash kernel.
+    """
+    if q.is_cuda:
+        flash = torch.ops.aten._scaled_dot_product_flash_attention
+    else:
+        flash = torch.ops.aten._scaled_dot_product_flash_attention_for_cpu
+    out, lse = flash(q, k, v, scale=scale)[:2]
+    return out, lse
+
+
+def _merge_partials(out, lse, o_r, l_r):
+    """Fold the partial ``(o_r, l_r)`` into the running ``(out, lse)``: ``out`` (FP32) is
+    updated in place and the merged log-sum-exp returned.
+
+    Partials over disjoint key sets with log-sum-exps ``a`` and ``b`` combine into
+    ``m = log(e^a + e^b)``, and the merged output weighs each by its share of the softmax mass,
+    ``e^(a - m)`` and ``e^(b - m)``, which sum to one: ``out + e^(b - m) (o_r - out)``.
+    ``logaddexp`` and the weight exponentiate nothing positive, so large scores cannot
+    overflow. One of the two may be empty (log-sum-exp ``-inf``, finite output): it weighs 0.
+    """
+    merged = torch.logaddexp(lse, l_r)
+    out.lerp_(o_r.float(), torch.exp(l_r - merged).unsqueeze(-1))
+    return merged
 
 
 def joint_ring_attention(*args, **kwargs):
