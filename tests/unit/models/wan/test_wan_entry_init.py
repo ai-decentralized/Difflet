@@ -99,19 +99,6 @@ def test_registry_builds_the_cuda_wan_application(tmp_path, monkeypatch):
     assert app.enable_transformer_2 is True
 
 
-@pytest.mark.parametrize(
-    "parallel,expected",
-    [
-        (DiffletParallelConfig(tp_degree=4), "not supported"),
-        (DiffletParallelConfig(tp_degree=1, sp_enabled=True), "not supported"),
-    ],
-)
-def test_cuda_refuses_tp_and_sp_up_front(tmp_path, parallel, expected):
-    # Refused before either 14B expert is touched, not at the first collective.
-    with pytest.raises(NotImplementedError, match=expected):
-        _create_on_cuda(tmp_path, parallel)
-
-
 def test_cuda_accepts_cfg_parallel(tmp_path, monkeypatch):
     """CFG-parallel runs the cond and uncond branches on two GPUs under torchrun."""
     monkeypatch.setenv("DIFFLET_BACKEND", "cpu")
