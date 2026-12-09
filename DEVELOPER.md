@@ -188,8 +188,8 @@ scripts/cpu-gate.sh                              # CPU-host gate (no SDK, no GPU
 
 What the GPU flow supports: one request shape per process; data-parallel replicas (`--dp`,
 `serve --dp-degree`, one GPU each); CFG-parallel for Wan and HunyuanVideo 1.5, context
-parallelism (`--cp-mode ulysses`, `ring` or `gather_kv` for Wan; `ulysses` or `gather_kv` for
-HunyuanVideo 1.0, HunyuanVideo 1.5, Qwen-Image and FLUX.1-dev), and tensor parallelism with
+parallelism (`--cp-mode ulysses`, `ring` or `gather_kv` for Wan and HunyuanVideo 1.5; `ulysses`
+or `gather_kv` for HunyuanVideo 1.0, Qwen-Image and FLUX.1-dev), and tensor parallelism with
 Megatron sequence parallelism inside the TP group (`--tp-degree 2`, 4 or 8, `--sp`) for FLUX.1-dev,
 Qwen-Image, Wan, HunyuanVideo 1.0 and HunyuanVideo 1.5, and tensor parallelism without `--sp` for
 LTX-2 and MiniMax-H3; HunyuanVideo 1.5 and LTX-2 also run it beside `--cfg-parallel` (`difflet run`

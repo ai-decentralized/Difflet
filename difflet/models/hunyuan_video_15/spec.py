@@ -20,8 +20,8 @@ SPEC = ModelSpec(
     default_guidance_scale=6.0,
     accepts_negative_prompt=True,
     accepts_cfg_parallel=True,
-    # Ring attention raises on the GPU backends; gather-KV all-gathers K and V in the modeling.
-    cp_modes=("gather_kv", "ulysses"),
+    # Gather-KV all-gathers K and V in the modeling; ring and Ulysses are the backend's joint ops.
+    cp_modes=("gather_kv", "ring", "ulysses"),
     # The degrees that divide the DiT's 16 attention heads and its 8192 FFN columns.
     tp_degrees=(2, 4, 8),
     accepts_sequence_parallel=True,

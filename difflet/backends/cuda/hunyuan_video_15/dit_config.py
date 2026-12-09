@@ -42,7 +42,7 @@ class HunyuanVideo15DiTConfig:
     tp_degree: int = 1
     sp_enabled: bool = False
     #: Context parallelism: the video tokens split over ``cp_degree`` processes, attending in
-    #: ``cp_mode`` (``ulysses`` or ``gather_kv``; the spec's ``cp_modes``).
+    #: ``cp_mode`` (``ulysses``, ``ring`` or ``gather_kv``; the spec's ``cp_modes``).
     cp_degree: int = 1
     cp_mode: str = "ulysses"
 
