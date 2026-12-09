@@ -60,7 +60,7 @@ Three entry points share one engine:
 
 | Backend | `DIFFLET_BACKEND` | Status | Models | Parallelism | Details |
 |---|---|---|---|---|---|
-| NVIDIA GPUs | `cuda` | ✅ Supported (subset) | FLUX.1-dev, Qwen-Image, Wan 2.1/2.2, HunyuanVideo 1.0/1.5, LTX-2, MiniMax-H3 | DP, CFG-parallel (Wan, LTX-2, HunyuanVideo 1.5), CP (Wan) | [GPU features](#nvidia-gpus) |
+| NVIDIA GPUs | `cuda` | ✅ Supported (subset) | FLUX.1-dev, Qwen-Image, Wan 2.1/2.2, HunyuanVideo 1.0/1.5, LTX-2, MiniMax-H3 | DP, CFG-parallel (Wan, LTX-2, HunyuanVideo 1.5), CP (Wan), TP and SP (FLUX.1-dev) | [GPU features](#nvidia-gpus) |
 | AWS Trainium2 (AOT) | `trainium` | ✅ Supported | All [supported models](#supported-models) | TP, CP, SP, CFG-parallel, DP | [Trainium features](#trainium) |
 | AWS Trainium2 / Trainium3 (native PyTorch) | `neuron` | ✅ Supported | FLUX.1-dev, Qwen-Image, Wan 2.1/2.2, HunyuanVideo 1.0/1.5, LTX-2 | TP, CP, SP, CFG-parallel, DP; FP8 (`--quant mxfp8`) on Trainium3 | [Native backend results](docs/verification/neuron-backend-results.md) |
 | Cloud TPU | `tpu` | 🧪 Experimental | FLUX.1-dev, Qwen-Image, Wan, HunyuanVideo, LTX-2 (`difflet serve` and the benchmark runners) | TP | [v5e benchmarks](benchmark/v5e/RESULTS.md) |
@@ -114,13 +114,13 @@ Which features each model supports today. ✅ = supported · ⚠️ = supported 
 
 ### NVIDIA GPUs
 
-`DIFFLET_BACKEND=cuda`. Each model copy runs on one GPU at tp=1, with no ahead-of-time compile
-step. Hardware coverage includes RTX PRO 6000 Blackwell (96 GB), A100 80 GB and B200 180GB;
-see the per-model limits below.
+`DIFFLET_BACKEND=cuda`. Each model copy runs on one GPU at tp=1 (FLUX.1-dev also across GPUs with
+`--tp-degree`), with no ahead-of-time compile step. Hardware coverage includes RTX PRO 6000
+Blackwell (96 GB), A100 80 GB and B200 180GB; see the per-model limits below.
 
 | Model | CLI generation | Serving | `--torch-compile` | TeaCache (fixed cadence) | DP | CFG-parallel | TP / CP / SP | Multi-shape |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| FLUX.1-dev | ✅ image | ✅ image | ✅ | ❌ | ✅ ² | — ¹ | ❌ | ❌ |
+| FLUX.1-dev | ✅ image | ✅ image | ✅ | ❌ | ✅ ² | — ¹ | TP, SP ✅ ¹⁴ | ❌ |
 | Qwen-Image | ✅ image | ✅ image ³ | ✅ | ✅ | ✅ | — ⁴ | ❌ | ❌ |
 | Wan 2.2 | ✅ video | ✅ video | ✅ | ❌ | ✅ ⁵ | ✅ ⁶ | CP ✅ ¹³ | ❌ |
 | Wan 2.1 ¹¹ | ✅ video | ✅ video | ✅ | ❌ | ✅ ⁵ | ✅ ⁶ | CP ✅ ¹³ | ❌ |
@@ -184,6 +184,11 @@ TeaCache (adaptive), TAEF1, and `--host-vae` are refused on GPUs for these model
    request's sequence across two GPUs under `torchrun`, `difflet run` only; ring attention and
    CP together with `--cfg-parallel` are refused. On two RTX PRO 6000s over PCIe, frames are
    bit-identical to one GPU, and Wan 2.2 at 480×832×81 runs 1.83× faster than on one card.
+14. Tensor parallelism: `--tp-degree 2` (or 4, 8) shards FLUX.1-dev's DiT across GPUs under
+   `torchrun`, and `--sp` adds Megatron sequence parallelism inside the TP group; `difflet run`
+   only. On RTX PRO 6000s over PCIe, output passes the gate relative to diffusers' own bf16 noise
+   floor over eight seeds, a 1024² request runs 1.29× faster on two cards than on one (1.44× on four), and
+   each card holds 22.8 GiB instead of 33.8 GiB.
 
 Measured timings against stock diffusers, and the full pass/limit matrix, are in
 [docs/verification/gpu-backend-results.md](docs/verification/gpu-backend-results.md).

@@ -2,19 +2,21 @@
 
 At world size 1 every collective returns its input or takes this rank's
 local slice (scatters, which were always local narrows on Trainium and TPU too).
-At world size > 1 the group-taking collectives run
-``torch.distributed`` all-gather / all-reduce over the group ``parallel_mesh``
-built (``get_cfg_group()`` / ``get_cp_group()``). Tensor parallel across
-processes — the tp-group collectives and the sequence-parallel operators —
-raises ``NotImplementedError``. Semantics match
-``difflet/backends/cpu/ops_impl/collectives.py`` line for line at tp=1 and
-``difflet/backends/tpu/ops_impl/collectives.py`` for the surface and error
-behaviour.
+At world size > 1 each collective is one functional collective
+(``torch.distributed._functional_collectives``) over a group ``parallel_mesh``
+built: the TP group (``get_tp_group()``) for the tensor- and sequence-parallel
+operators and for the ``*_region`` helpers called without a group, else the group
+the caller passes (``get_cfg_group()`` / ``get_cp_group()``). Functional collectives
+run eagerly and trace under ``torch.compile``, so compiled blocks take the same path.
+Semantics match the native-Trainium backend's
+(``difflet/backends/neuron/ops_impl/collectives.py``) and, at tp=1,
+``difflet/backends/cpu/ops_impl/collectives.py``.
 """
 
 from __future__ import annotations
 
 import torch
+import torch.distributed._functional_collectives as fc
 
 from difflet.backends.cuda.ops_impl.parallel_mesh import (  # noqa: F401  (re-exported)
     axis_replica_groups,
@@ -24,20 +26,12 @@ from difflet.backends.cuda.ops_impl.parallel_mesh import (  # noqa: F401  (re-ex
     get_cp_group,
     get_cp_mesh,
     get_mesh_spec,
+    get_tp_group,
     get_tp_groups,
     get_tp_rank,
     get_tp_size,
     init_parallel_mesh,
 )
-
-_TP_UNSUPPORTED = "tensor parallelism (tp > 1) is not supported on the CUDA backend yet"
-
-
-def _not_single_process(what: str):
-    raise NotImplementedError(
-        f"{what}: {_TP_UNSUPPORTED} (the CUDA backend runs tp=1; multi-process collectives take "
-        "the torch.distributed group from get_cfg_group() / get_cp_group())"
-    )
 
 
 def _global_rank() -> int:
@@ -57,16 +51,54 @@ def _group_size(group) -> int:
     return torch.distributed.get_world_size(group)
 
 
+def _process_group(group):
+    """The ``torch.distributed`` group a collective over ``group`` (size > 1) runs on.
+
+    Replica lists of size > 1 are the TP axis's: a ``RowParallelLinear`` keeps
+    ``get_tp_groups()`` as its ``tensor_parallel_group``, which Flux's single block
+    reduces over. They run on this rank's TP group. A mesh initialised before
+    ``torch.distributed`` has replica lists only, and nothing to run a collective on.
+    """
+    if _is_replica_lists(group) and group == get_tp_groups():
+        group = get_tp_group()
+    if _is_replica_lists(group):
+        raise RuntimeError(
+            f"no torch.distributed group for replica groups {group} on the CUDA parallel mesh "
+            f"{get_mesh_spec()}: initialise torch.distributed before init_parallel_mesh()"
+        )
+    return group
+
+
+def _tp_group():
+    return _process_group(get_tp_group())
+
+
+def _wait(tensor):
+    # Eager functional collectives return an AsyncCollectiveTensor; under tracing
+    # they already end in wait_tensor and return a plain tensor.
+    return tensor.wait() if isinstance(tensor, fc.AsyncCollectiveTensor) else tensor
+
+
+def _gather_dim(tensor, dim: int, group):
+    """All-gather over ``group``, concatenated in group-rank order along ``dim``."""
+    return _wait(fc.all_gather_tensor(tensor.contiguous(), dim % tensor.dim(), group))
+
+
+def _all_reduce(tensor, group):
+    """Sum over ``group`` into a new tensor (the input is untouched)."""
+    return _wait(fc.all_reduce(tensor, "sum", group))
+
+
 def gather_tp_dim(tensor, *, dim: int):
     if get_tp_size() == 1:
         return tensor
-    return _not_single_process("gather_tp_dim")
+    return _gather_dim(tensor, dim, _tp_group())
 
 
 def reduce_tp(tensor):
     if get_tp_size() == 1:
         return tensor
-    return _not_single_process("reduce_tp")
+    return _all_reduce(tensor, _tp_group())
 
 
 def scatter_tp_dim(tensor, *, dim: int):
@@ -94,10 +126,12 @@ def gather_from_sequence_parallel_region(tensor, *, dim: int):
 
 
 def reduce_scatter_to_sequence_parallel_region(tensor, *, dim: int):
-    """Megatron-SP ``ḡ`` operator: reduce the partial and scatter along ``dim``."""
+    """Megatron-SP ``ḡ`` operator: sum the row-parallel partials over the TP group and
+    keep this rank's chunk along ``dim``."""
     if get_tp_size() == 1:
         return tensor
-    return _not_single_process("reduce_scatter_to_sequence_parallel_region")
+    axis = dim % tensor.dim()
+    return _wait(fc.reduce_scatter_tensor(tensor.contiguous(), "sum", axis, _tp_group()))
 
 
 # --------------------------------------------------------------------------
@@ -151,26 +185,34 @@ def get_cp_rank_spmd(global_rank):
 def gather_from_tensor_model_parallel_region_with_dim(tensor, gather_dim: int, process_group=None):
     """All-gather over ``process_group`` (default the TP group), concatenated in
     group-rank order along ``gather_dim``."""
-    group = get_tp_groups() if process_group is None else process_group
-    size = _group_size(group)
-    if size == 1:
+    if process_group is None:
+        return gather_tp_dim(tensor, dim=gather_dim)
+    if _group_size(process_group) == 1:
         return tensor
-    if _is_replica_lists(group):
-        return _not_single_process("gather_from_tensor_model_parallel_region_with_dim")
-    tensor = tensor.contiguous()
-    parts = [torch.empty_like(tensor) for _ in range(size)]
-    torch.distributed.all_gather(parts, tensor, group=group)
-    return torch.cat(parts, dim=gather_dim)
+    return _gather_dim(tensor, gather_dim, _process_group(process_group))
 
 
 def scatter_to_process_group_spmd(tensor, partition_dim: int, rank, process_group=None):
-    """Take this rank's slice along ``partition_dim`` — local narrow, no collective."""
+    """Take this rank's slice along ``partition_dim`` — local narrow, no collective.
+
+    ``rank`` is a Python int: one process runs one rank, and ``SPMDRank.get_rank()`` returns
+    one. With ``process_group=None`` (the TP group) it may be the global rank, mapped to its TP
+    coordinate; with an explicit group it is the caller's coordinate in that group."""
     group = get_tp_groups() if process_group is None else process_group
     group_size = _group_size(group)
     if group_size == 1:
         return tensor
     if isinstance(rank, torch.Tensor):
-        rank = int(rank.item())
+        # As on the neuron and TPU backends: a tensor rank would need a host sync here, and a
+        # graph break under torch.compile.
+        raise TypeError(
+            "the CUDA backend runs one process per rank, so the scatter rank must be a Python "
+            "int (SPMDRank.get_rank() returns one); got a tensor"
+        )
+    if process_group is None:
+        # Model code passes the global rank (SPMDRank.get_rank()); the TP shard is its
+        # TP coordinate, which a TP-local rank already is (tp is the innermost axis).
+        rank = get_mesh_spec().axis_rank(int(rank), "tp")
     dim = partition_dim % tensor.dim()
     dim_size = tensor.shape[dim]
     if dim_size % group_size != 0:
@@ -186,14 +228,11 @@ def reduce_from_tensor_model_parallel_region(tensor, process_group=None):
     a ``RowParallelLinear`` exposes as ``tensor_parallel_group`` (Flux's single
     block merges two reduces into this one).
     """
-    group = get_tp_groups() if process_group is None else process_group
-    if _group_size(group) == 1:
+    if process_group is None:
+        return reduce_tp(tensor)
+    if _group_size(process_group) == 1:
         return tensor
-    if _is_replica_lists(group):
-        return _not_single_process("reduce_from_tensor_model_parallel_region")
-    out = tensor.clone()
-    torch.distributed.all_reduce(out, op=torch.distributed.ReduceOp.SUM, group=group)
-    return out
+    return _all_reduce(tensor, _process_group(process_group))
 
 
 def scatter_to_tensor_model_parallel_region(tensor, dim: int = -1):
@@ -226,6 +265,7 @@ __all__ = [
     "get_mesh_spec",
     "get_tensor_model_parallel_rank",
     "get_tensor_model_parallel_size",
+    "get_tp_group",
     "get_tp_groups",
     "get_tp_rank",
     "get_tp_size",

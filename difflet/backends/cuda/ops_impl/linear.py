@@ -2,8 +2,8 @@
 
 The bodies live in ``difflet.backends._torch_megatron.linear`` and are
 built here against the CUDA collectives, so the same sharding code serves TPU and
-CUDA. At world size 1 those collectives are the identity; the tensor-parallel
-collectives across processes are not supported yet.
+CUDA. At world size 1 those collectives are the identity; at tp > 1 they run over the
+mesh's TP process group.
 """
 
 from difflet.backends._torch_megatron.linear import build_parallel_layers

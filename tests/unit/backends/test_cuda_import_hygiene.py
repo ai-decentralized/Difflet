@@ -50,7 +50,12 @@ SCANNED = [
     Path("difflet/models/minimax_h3/scheduling_minimax_h3.py"),
 ]
 
-OPS_MODULES = ("attention", "collectives", "embeddings", "linear", "mx", "norm", "platform")
+
+def _ops_modules() -> list[str]:
+    """Every ``ops_impl`` module ``difflet.ops`` dispatches to, from its export table."""
+    from difflet.ops import _EXPORTS
+
+    return sorted({module for module, _ in _EXPORTS.values()})
 
 
 def _is_forbidden(module: str) -> bool:
@@ -86,7 +91,7 @@ def test_cuda_backend_has_no_forbidden_imports():
     assert violations == [], violations
 
 
-@pytest.mark.parametrize("module", OPS_MODULES)
+@pytest.mark.parametrize("module", _ops_modules())
 def test_cuda_ops_impl_provides_the_ops_contract(module):
     from difflet.ops import _EXPORTS
 
