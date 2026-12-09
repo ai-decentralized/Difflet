@@ -11,12 +11,13 @@ different order, so results agree with the modeling within bf16 rounding, not bi
 ``fuse_blocks`` replaces each block's ``forward`` with ``fused_block_forward`` at load. The
 CUDA transformer does this for a bf16 model in eager mode only: the kernels round where bf16
 does, and under ``--torch-compile`` inductor fuses the same chains itself. The fused forward
-is written for one layout, which the CUDA backend runs today: tp=1 without sequence
-parallelism, context parallelism in the modes the backend implements (``ulysses``,
-``gather_kv``), the interleaved rotary, no const-max attention sigma, an affine
-cross-attention norm, and one timestep per sample. The shared modeling supports more than
-that, so ``fuse_blocks`` checks each block at load (``_fits``) and leaves any other block on
-the modeling's forward, and ``fused_block_forward`` hands a per-token timestep, or one
+is written for the layouts the CUDA backend runs: tensor parallelism (each rank's heads and
+FFN columns, the q/k RMS over every head's channels through a sum over the TP group) with or
+without Megatron sequence parallelism, context parallelism in the modes the backend
+implements (``ulysses``, ``gather_kv``), the interleaved rotary, no const-max attention sigma,
+an affine cross-attention norm, and one timestep per sample. The shared modeling supports more
+than that, so ``fuse_blocks`` checks each block at load (``_fits``) and leaves any other block
+on the modeling's forward, and ``fused_block_forward`` hands a per-token timestep, or one
 timestep for a whole batch, back to it.
 """
 
@@ -29,7 +30,11 @@ import torch.nn.functional as F
 
 from difflet.backends.cuda.ops_impl.attention import ulysses_attention
 from difflet.backends.cuda.ops_impl.collectives import (
+    gather_from_sequence_parallel_region,
     gather_from_tensor_model_parallel_region_with_dim,
+    reduce_scatter_to_sequence_parallel_region,
+    reduce_tp,
+    scatter_to_process_group_spmd,
 )
 
 #: The context-parallel modes ``_attend`` runs; the modeling also has ring, which the CUDA
@@ -110,6 +115,7 @@ if HAS_TRITON:
         weight_ptr,
         cos_ptr,
         sin_ptr,
+        rstd_ptr,
         out_ptr,
         x_row_stride,
         rows_per_batch,
@@ -117,29 +123,47 @@ if HAS_TRITON:
         eps,
         HEAD_DIM: tl.constexpr,
         BLOCK: tl.constexpr,
+        RSTD_GIVEN: tl.constexpr,
+        ROTATE: tl.constexpr,
     ):
         row = tl.program_id(0)
         cols = tl.arange(0, BLOCK)
         mask = cols < n
         base = x_ptr + row * x_row_stride
         x = tl.load(base + cols, mask=mask, other=0.0).to(tl.float32)
-        rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) / n + eps)
+        if RSTD_GIVEN:
+            # A head shard: the statistic covers every rank's channels (``_global_rstd``).
+            rstd = tl.load(rstd_ptr + row)
+        else:
+            rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) / n + eps)
         weight = tl.load(weight_ptr + cols, mask=mask, other=0.0).to(tl.float32)
         # The norm stores bf16 before the rotation reads it, as the unfused ops do.
         own = (x * rstd * weight).to(tl.bfloat16).to(tl.float32)
-        pair = cols ^ 1
-        pair_x = tl.load(base + pair, mask=mask, other=0.0).to(tl.float32)
-        pair_weight = tl.load(weight_ptr + pair, mask=mask, other=0.0).to(tl.float32)
-        partner = (pair_x * rstd * pair_weight).to(tl.bfloat16).to(tl.float32)
-        # Interleaved pairs (2i, 2i+1) of each head: out[2i] = x[2i] cos[2i] - x[2i+1] sin[2i+1],
-        # out[2i+1] = x[2i] sin[2i+1] + x[2i+1] cos[2i].
-        channel = cols % HEAD_DIM
-        even = (cols % 2) == 0
-        table = (row % rows_per_batch) * HEAD_DIM
-        cos = tl.load(cos_ptr + table + tl.where(even, channel, channel - 1), mask=mask, other=0.0)
-        sin = tl.load(sin_ptr + table + tl.where(even, channel + 1, channel), mask=mask, other=0.0)
-        out = tl.where(even, own * cos - partner * sin, partner * sin + own * cos)
-        tl.store(out_ptr + row * n + cols, out.to(tl.bfloat16), mask=mask)
+        if ROTATE:
+            pair = cols ^ 1
+            pair_x = tl.load(base + pair, mask=mask, other=0.0).to(tl.float32)
+            pair_weight = tl.load(weight_ptr + pair, mask=mask, other=0.0).to(tl.float32)
+            partner = (pair_x * rstd * pair_weight).to(tl.bfloat16).to(tl.float32)
+            # Interleaved pairs (2i, 2i+1) of each head: out[2i] = x[2i] cos[2i] - x[2i+1]
+            # sin[2i+1], out[2i+1] = x[2i] sin[2i+1] + x[2i+1] cos[2i].
+            channel = cols % HEAD_DIM
+            even = (cols % 2) == 0
+            table = (row % rows_per_batch) * HEAD_DIM
+            cos = tl.load(
+                cos_ptr + table + tl.where(even, channel, channel - 1), mask=mask, other=0.0
+            )
+            sin = tl.load(
+                sin_ptr + table + tl.where(even, channel + 1, channel), mask=mask, other=0.0
+            )
+            own = tl.where(even, own * cos - partner * sin, partner * sin + own * cos)
+        tl.store(out_ptr + row * n + cols, own.to(tl.bfloat16), mask=mask)
+
+    @triton.jit
+    def _sum_squares_kernel(x_ptr, out_ptr, x_row_stride, n, BLOCK: tl.constexpr):
+        row = tl.program_id(0)
+        cols = tl.arange(0, BLOCK)
+        x = tl.load(x_ptr + row * x_row_stride + cols, mask=cols < n, other=0.0).to(tl.float32)
+        tl.store(out_ptr + row, tl.sum(x * x, axis=0))
 
 
 def layer_norm(
@@ -202,23 +226,31 @@ def rms_norm_rotary(
     x: torch.Tensor,
     weight: torch.Tensor,
     eps: float,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
     head_dim: int,
+    *,
+    rstd: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """RMS norm over all of ``x``'s channels (fp32, weighted, bf16 store), then the interleaved
     rotary of every head with the ``(1, S, 1, head_dim)`` fp32 tables: what
     ``rms_norm_fp32`` and ``apply_rotary_emb`` compute in sequence, in one pass. ``x`` is a
     projection's output or a channel slice of one: unit stride across channels, rows
     ``x.stride(1)`` apart and batches ``tokens * x.stride(1)`` apart (row ``b * tokens + t`` is
-    read at ``row * x.stride(1)``)."""
+    read at ``row * x.stride(1)``).
+
+    Without tables (``cos is None``) only the norm runs. ``rstd``, one fp32 value per row, replaces
+    the row's own ``1 / RMS``: a tensor-parallel rank's ``x`` holds its heads only, and the norm
+    is over every head's channels (``_global_rstd``)."""
     batch, tokens, channels = x.shape
     out = torch.empty((batch, tokens, channels), dtype=torch.bfloat16, device=x.device)
+    rotate = cos is not None
     _rms_norm_rotary_kernel[(batch * tokens,)](
         x,
         weight,
-        cos.contiguous(),
-        sin.contiguous(),
+        cos.contiguous() if rotate else x,
+        sin.contiguous() if rotate else x,
+        rstd if rstd is not None else x,
         out,
         x.stride(1),
         tokens,
@@ -226,9 +258,64 @@ def rms_norm_rotary(
         float(eps),
         HEAD_DIM=head_dim,
         BLOCK=triton.next_power_of_2(channels),
+        RSTD_GIVEN=rstd is not None,
+        ROTATE=rotate,
         num_warps=16,
     )
     return out
+
+
+def sum_squares(x: torch.Tensor) -> torch.Tensor:
+    """The fp32 sum of squares of each row of a bf16 ``(B, S, C)`` ``x``, flattened to
+    ``(B * S,)``; ``x`` is strided as ``rms_norm_rotary``'s is."""
+    batch, tokens, channels = x.shape
+    out = torch.empty(batch * tokens, dtype=torch.float32, device=x.device)
+    _sum_squares_kernel[(batch * tokens,)](
+        x, out, x.stride(1), channels, BLOCK=triton.next_power_of_2(channels), num_warps=16
+    )
+    return out
+
+
+def _global_rstd(x: torch.Tensor, eps: float, tp_degree: int) -> torch.Tensor:
+    """``1 / RMS`` of each row of a ``(B, S, C)`` head shard over all ``C * tp_degree`` channels
+    (fp32, one value per row): this rank's sum of squares, summed over the TP group, as
+    ``WanAttention._global_rms_norm`` computes it."""
+    return torch.rsqrt(reduce_tp(sum_squares(x)) / (x.shape[-1] * tp_degree) + eps)
+
+
+def _qk_norm(attn, norm, x: torch.Tensor, rotary_emb) -> torch.Tensor:
+    """The q or k RMS norm of ``attn`` (over every head's channels), with the self-attention's
+    rotary. At tp > 1 ``x`` holds this rank's heads: the statistic is summed over the TP group
+    and the weight is this rank's slice of the full one, as in ``WanAttention._global_rms_norm``.
+    """
+    eps = float(norm.eps)
+    if attn.tp_degree == 1:
+        if rotary_emb is None:
+            return F.rms_norm(x, (x.shape[-1],), weight=norm.weight, eps=eps)
+        return rms_norm_rotary(x, norm.weight, eps, *rotary_emb, attn.head_dim)
+    weight = scatter_to_process_group_spmd(norm.weight, 0, attn._rank_util.get_rank(), None)
+    rstd = _global_rstd(x, eps, attn.tp_degree)
+    cos, sin = rotary_emb if rotary_emb is not None else (None, None)
+    return rms_norm_rotary(x, weight, eps, cos, sin, attn.head_dim, rstd=rstd)
+
+
+def _row_parallel(linear, x: torch.Tensor, sequence_parallel: bool) -> torch.Tensor:
+    """A row-parallel linear on this rank's input columns. Without SP the layer itself sums the
+    partials over the TP group. With SP they are reduce-scattered to this rank's sequence shard
+    and the bias is added once, after the sum (the layer's ``reduce_output=False`` forward adds
+    it to every rank's partial, which the modeling then takes back out)."""
+    if not sequence_parallel:
+        return linear(x)
+    out = reduce_scatter_to_sequence_parallel_region(F.linear(x, linear.weight), dim=1)
+    return out if linear.bias is None else out + linear.bias
+
+
+def _feed_forward(ffn, x: torch.Tensor) -> torch.Tensor:
+    """``WanFeedForward.forward``, with SP's reduce-scatter through ``_row_parallel``."""
+    if ffn.sp_enabled:
+        x = gather_from_sequence_parallel_region(x, dim=1)
+    x = F.gelu(ffn.net_in(x), approximate="tanh")
+    return _row_parallel(ffn.net_out, x, ffn.sp_enabled)
 
 
 def _attend(attn, q, k, v) -> torch.Tensor:
@@ -250,41 +337,41 @@ def _attend(attn, q, k, v) -> torch.Tensor:
     return F.scaled_dot_product_attention(q, k, v, scale=scale)
 
 
-def _attention(attn, hidden_states, kv_source, rotary_emb) -> torch.Tensor:
-    """``WanAttention.forward`` at tp=1 without sequence parallelism: the q/k RMS norm (with
-    the rotary for self-attention) in one kernel each, and attention on the head views so q,
-    k and v are not copied into a head-major layout (``_attend``)."""
-    q = attn.to_q(hidden_states)
-    k = attn.to_k(kv_source)
+def _attention(attn, hidden_states, encoder_hidden_states, rotary_emb) -> torch.Tensor:
+    """``WanAttention.forward``: the q/k RMS norm (with the rotary for self-attention) in one
+    kernel each, and attention on the head views so q, k and v are not copied into a
+    head-major layout (``_attend``). At tp > 1 the projections hold this rank's heads; with SP
+    ``hidden_states`` arrives as this rank's sequence shard, is gathered before the projections,
+    and the output is reduce-scattered back to it. Cross-attention keys and values come from
+    ``encoder_hidden_states`` (the text, never sharded); self-attention passes ``None``."""
+    if attn.sp_enabled:
+        hidden_states = gather_from_sequence_parallel_region(hidden_states, dim=1)
+    kv_source = hidden_states if encoder_hidden_states is None else encoder_hidden_states
+    q = _qk_norm(attn, attn.norm_q, attn.to_q(hidden_states), rotary_emb)
+    k = _qk_norm(attn, attn.norm_k, attn.to_k(kv_source), rotary_emb)
     v = attn.to_v(kv_source)
-    if rotary_emb is not None:
-        cos, sin = rotary_emb
-        q = rms_norm_rotary(q, attn.norm_q.weight, attn.norm_q.eps, cos, sin, attn.head_dim)
-        k = rms_norm_rotary(k, attn.norm_k.weight, attn.norm_k.eps, cos, sin, attn.head_dim)
-    else:
-        q = F.rms_norm(q, (q.shape[-1],), weight=attn.norm_q.weight, eps=float(attn.norm_q.eps))
-        k = F.rms_norm(k, (k.shape[-1],), weight=attn.norm_k.weight, eps=float(attn.norm_k.eps))
     batch = q.shape[0]
     q, k, v = (
         t.unflatten(-1, (attn.local_heads, attn.head_dim)).transpose(1, 2) for t in (q, k, v)
     )
     out = _attend(attn, q, k, v)
     out = out.transpose(1, 2).reshape(batch, out.shape[2], -1)
-    return attn.to_out[1](attn.to_out[0](out))
+    return attn.to_out[1](_row_parallel(attn.to_out[0], out, attn.sp_enabled))
 
 
 def fused_block_forward(block, hidden_states, encoder_hidden_states, temb, rotary_emb):
     """``WanTransformerBlock.forward`` with each elementwise chain in one kernel. The kernels
     read sample ``b``'s modulation at row ``b``, so a call whose ``temb`` is not one row per
     sample (a per-token 4-D ``temb``, or one timestep broadcast over the batch) takes the
-    modeling's forward; only the call knows ``temb``'s shape."""
+    modeling's forward; only the call knows ``temb``'s shape. With SP every elementwise chain
+    runs on this rank's sequence shard."""
     if temb.ndim != 3 or temb.shape[0] != hidden_states.shape[0]:
         return type(block).forward(block, hidden_states, encoder_hidden_states, temb, rotary_emb)
     shift, scale, gate, c_shift, c_scale, c_gate = (block.scale_shift_table + temb.float()).chunk(
         6, dim=1
     )
     norm_h = layer_norm(hidden_states, block.norm1.eps, shift=shift, scale=scale)
-    attn_out = _attention(block.attn1, norm_h, norm_h, rotary_emb)
+    attn_out = _attention(block.attn1, norm_h, None, rotary_emb)
     hidden_states = gated_residual(hidden_states, attn_out, gate)
 
     norm2 = block.norm2
@@ -292,7 +379,7 @@ def fused_block_forward(block, hidden_states, encoder_hidden_states, temb, rotar
     hidden_states = hidden_states + _attention(block.attn2, norm_h, encoder_hidden_states, None)
 
     norm_h = layer_norm(hidden_states, block.norm3.eps, shift=c_shift, scale=c_scale)
-    return gated_residual(hidden_states, block.ffn(norm_h), c_gate)
+    return gated_residual(hidden_states, _feed_forward(block.ffn, norm_h), c_gate)
 
 
 def _fits(block) -> bool:
@@ -300,19 +387,16 @@ def _fits(block) -> bool:
     docstring names, checked once at load."""
     for attn in (block.attn1, block.attn2):
         if (
-            attn.tp_degree != 1
-            or attn.sp_enabled
-            or (attn.context_parallel_enabled and attn.cp_mode not in _CP_MODES)
+            (attn.context_parallel_enabled and attn.cp_mode not in _CP_MODES)
             or attn.rope_layout != "interleaved"
             or hasattr(attn, "constmax_sigma")
+            # At tp > 1 the q/k norm weights are sliced by the rank the model hands its
+            # attentions (``_rank_util``); a block built outside the model has none.
+            or (attn.tp_degree > 1 and attn._rank_util is None)
         ):
             return False
     norm2 = block.norm2
-    return (
-        not block.ffn.sp_enabled
-        and isinstance(norm2, torch.nn.LayerNorm)
-        and norm2.elementwise_affine
-    )
+    return isinstance(norm2, torch.nn.LayerNorm) and norm2.elementwise_affine
 
 
 def fuse_blocks(module) -> int:
