@@ -18,6 +18,11 @@
 #   docker run -d --device /dev/neuron0 -p 8091:8091 \
 #     -v /mnt/nvme/difflet-cache/trn2:/root/.cache -e HF_TOKEN \
 #     difflet-neuron serve --model-id black-forest-labs/FLUX.1-dev --tp-degree 4
+# Devices keep their host names and core numbers inside the container (probed on trn3): map them as
+# --device /dev/neuronN, never renamed. Without NEURON_RT_VISIBLE_CORES, difflet uses cores from 0, which
+# works only when the mapped devices start at neuron0 (neuron-ls cannot probe from inside the container).
+# For any other device, set NEURON_RT_VISIBLE_CORES in host numbering, e.g. 32-35 for /dev/neuron8 on trn3
+# (4 logical cores per device; check `neuron-ls` on the host).
 
 FROM public.ecr.aws/neuron/torch-neuronx:2.14.0-neuronx-py314-sdk2.33.1-ubuntu26.04@sha256:08b4dc7023f4170f368eda63fddbe4b7660c19ae01dcad9713584220024a3af9
 
