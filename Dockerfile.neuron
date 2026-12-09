@@ -9,20 +9,22 @@
 #
 # Build:
 #   docker build -f Dockerfile.neuron -t difflet-neuron .
-# Run: pass the Neuron devices to use and mount the caches, so compiled NEFFs and weights
-# outlive the container (keep one cache directory per instance family: trn2 and trn3 NEFFs differ):
-#   docker run --rm --device /dev/neuron0 \
-#     -v /mnt/nvme/difflet-cache/trn2:/root/.cache -e HF_TOKEN \
+# Run: map every Neuron device of the instance, pick the cores with NEURON_RT_VISIBLE_CORES, and mount
+# the caches, so compiled NEFFs and weights outlive the container (one cache directory per instance
+# family: trn2 and trn3 NEFFs differ):
+#   DEVICES=$(ls /dev/neuron[0-9]* | sed 's/^/--device=/')
+#   docker run --rm $DEVICES -e NEURON_RT_VISIBLE_CORES=0-3 \
+#     -v /mnt/nvme/difflet-cache/trn3:/root/.cache -e HF_TOKEN \
 #     difflet-neuron run --model-id black-forest-labs/FLUX.1-dev --tp-degree 4 \
 #       --prompt "a cat" --output /root/.cache/cat.png
-#   docker run -d --device /dev/neuron0 -p 8091:8091 \
-#     -v /mnt/nvme/difflet-cache/trn2:/root/.cache -e HF_TOKEN \
+#   docker run -d $DEVICES -e NEURON_RT_VISIBLE_CORES=0-3 -p 8091:8091 \
+#     -v /mnt/nvme/difflet-cache/trn3:/root/.cache -e HF_TOKEN \
 #     difflet-neuron serve --model-id black-forest-labs/FLUX.1-dev --tp-degree 4
-# Devices keep their host names and core numbers inside the container (probed on trn3): map them as
-# --device /dev/neuronN, never renamed. Without NEURON_RT_VISIBLE_CORES, difflet uses cores from 0, which
-# works only when the mapped devices start at neuron0 (neuron-ls cannot probe from inside the container).
-# For any other device, set NEURON_RT_VISIBLE_CORES in host numbering, e.g. 32-35 for /dev/neuron8 on trn3
-# (4 logical cores per device; check `neuron-ls` on the host).
+# Devices (probed on trn3.48xlarge): map all of them, not a subset. With a subset, multi-rank runs abort in
+# the Neuron runtime (tdrv_get_bdf_workaround: assertion on trn3), because the container cannot read the
+# devices' PCI addresses. Cores keep their host numbering (4 logical cores per trn3 device: /dev/neuron8 is
+# 32-35; `neuron-ls` on the host shows them); without NEURON_RT_VISIBLE_CORES difflet starts at core 0.
+# Never rename a device (--device /dev/neuron8:/dev/neuron0 fails). trn2 is not yet verified.
 
 FROM public.ecr.aws/neuron/torch-neuronx:2.14.0-neuronx-py314-sdk2.33.1-ubuntu26.04@sha256:08b4dc7023f4170f368eda63fddbe4b7660c19ae01dcad9713584220024a3af9
 
