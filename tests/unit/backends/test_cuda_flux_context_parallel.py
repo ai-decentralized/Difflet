@@ -3,7 +3,7 @@
 Two spawned ranks with ``DIFFLET_BACKEND=cuda`` run a tiny DiT with ``cp_degree=2``: each
 carries half of the image tokens beside the whole prompt through the double-stream blocks, half
 of the joint ``[text ‖ image]`` sequence through the single-stream blocks, attends across the
-CP group (Ulysses or gather-KV) in one GPU's key order and all-gathers the rows before
+CP group (Ulysses, ring or gather-KV) in one GPU's key order and all-gathers the rows before
 ``norm_out``, which must equal one process running the whole sequence (FP32), for one prompt
 and for a batch of two.
 """
@@ -132,7 +132,12 @@ def _cp_worker(rank: int, directory: str, work_dir: str, cp_mode: str) -> None:
 
         directory, work_dir = Path(directory), Path(work_dir)
         calls = []
-        for name in ("joint_ulysses_attention", "ulysses_attention"):
+        for name in (
+            "joint_ulysses_attention",
+            "ulysses_attention",
+            "joint_ring_attention",
+            "ring_attention",
+        ):
             real = getattr(modeling, name)
 
             def record(*args, _name=name, _real=real, **kwargs):
@@ -203,7 +208,7 @@ def _cp_worker(rank: int, directory: str, work_dir: str, cp_mode: str) -> None:
 
 
 @pytest.mark.multirank
-@pytest.mark.parametrize("cp_mode", ["ulysses", "gather_kv"])
+@pytest.mark.parametrize("cp_mode", ["ulysses", "ring", "gather_kv"])
 def test_context_parallel_forward_matches_one_process(tmp_path, monkeypatch, cp_mode):
     if not dist.is_available() or not dist.is_gloo_available():
         pytest.skip("torch.distributed with gloo is unavailable in this torch build")
@@ -235,13 +240,13 @@ def test_context_parallel_forward_matches_one_process(tmp_path, monkeypatch, cp_
             ("single", [(IMAGE_TOKENS + TEXT_TOKENS) // CP], True),
             ("norm_out", [IMAGE_TOKENS], True),
         ]
-        if cp_mode == "ulysses":
+        if cp_mode in ("ulysses", "ring"):
             # The double blocks in one GPU's [text ‖ image] order, the single blocks over the
             # joint sequence.
             assert (
                 result["calls"]
-                == [("joint_ulysses_attention", True)] * layers
-                + [("ulysses_attention", None)] * single
+                == [(f"joint_{cp_mode}_attention", True)] * layers
+                + [(f"{cp_mode}_attention", None)] * single
             )
         else:
             assert result["calls"] == []
@@ -280,7 +285,7 @@ def test_the_component_records_its_mesh_and_refuses_a_load_without_its_world(
         component.load(str(tmp_path / "cache"))
 
 
-@pytest.mark.parametrize("cp_mode", ["ulysses", "gather_kv"])
+@pytest.mark.parametrize("cp_mode", ["ulysses", "ring", "gather_kv"])
 def test_the_component_refuses_an_uneven_token_split(tmp_path, cp_mode):
     """Before any load. An uneven Ulysses head split is the shared GPU policy's to refuse."""
     from difflet.backends.cuda.flux.transformer import CudaFluxTransformerApplication

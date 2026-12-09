@@ -36,7 +36,7 @@ Statuses: **PASS** (ran end to end) / **LIMIT** (works with a documented constra
 | `--cfg-parallel` (2 GPUs) | N/A: one pass per step | N/A: guidance-distilled | PASS, bit-identical | PASS, bit-identical |
 | `--dp` × `--cfg-parallel` | N/A | N/A | NOT MEASURED (needs 4 GPUs) | NOT MEASURED |
 | `--cp-degree 2`, ulysses / gather_kv | PASS, bit-identical, 1.27× (gather_kv) at 1024×1024 | PASS, bit-identical, 1.24× (gather_kv) at 1024×1024 | PASS, bit-identical, 1.83× at 81 frames | PASS, bit-identical, 1.83× at 81 frames |
-| `--cp-degree 2 --cp-mode ring` | LIMIT: not bit-identical; seeds 0 and 1 of 12 under one GPU's memory-efficient-kernel distance, above its cuDNN one; 1.32× at 1024×1024 | N/A: refused | PASS, within the noise floor, 1.89× at 81 frames | LIMIT: 9 frames seed 1 0.2 dB under one GPU's attention-kernel floor; 1.89× at 81 frames |
+| `--cp-degree 2 --cp-mode ring` | LIMIT: not bit-identical; seeds 0 and 1 of 12 under one GPU's memory-efficient-kernel distance, above its cuDNN one; 1.32× at 1024×1024 | LIMIT: not bit-identical; 5 of 12 seeds 0.2–1.2 dB under one GPU's attention-kernel distances, the 12-seed mean above both; 1.35× at 1024×1024 | PASS, within the noise floor, 1.89× at 81 frames | LIMIT: 9 frames seed 1 0.2 dB under one GPU's attention-kernel floor; 1.89× at 81 frames |
 | CP × `--cfg-parallel` | N/A: refused | N/A: refused | N/A: refused | N/A: refused |
 | TP, `--sp` | PASS on 2 GPUs (DiT forward gated) | PASS on 2 GPUs (and 4) | PASS on 2 GPUs, TP2 and TP2 with SP bit-identical, 1.38× at 81 frames | PASS on 2 GPUs at 9 frames |
 | TP × `--cfg-parallel` or `--cp-degree` | N/A: refused | N/A: refused | N/A: refused | N/A: refused |
@@ -632,6 +632,42 @@ One DiT forward takes 303.1 ms on one GPU, 242.1 ms with gather-KV and 251.0 ms 
 of the rows take 64% of one GPU's GEMM time (118.7 of 184.3 ms); the kernel cuBLAS would choose at a
 rank's rows for the 12288-to-3072 projections is faster (107 ms of GEMM time in all, 230.5 ms per
 forward with gather-KV), but it does not give one GPU's result. NCCL moves about 14 GB/s each way between these cards, as for Qwen-Image.
+
+### Ring
+
+`--cp-mode ring` runs the double-stream blocks as Qwen-Image's ring does (each GPU's prompt and
+image queries attend its own image keys and values, then the other GPU's, with the prompt's as one
+more partial) and the single-stream blocks as a plain ring over the two halves of the joint
+sequence. The partials merge in FP32 by their log-sum-exp after leaving SDPA's flash kernel in
+BF16, so ring images are not bit-identical to one GPU's. The bar, as for Qwen-Image's ring: per
+seed, PSNR against one GPU at or above one GPU's own distance from itself on SDPA's
+memory-efficient kernel instead of flash, or with FP32 GEMM reductions (seeds 0–3); one DiT
+forward no further from one GPU than those two. Same two cards, the controls on one of them;
+1024×1024, 28 steps, guidance 3.5, the four prompts above cycled over seeds 0–11.
+
+| Seed | Ring vs one GPU | Memory-efficient kernel | cuDNN kernel | FP32 GEMM reductions |
+|---|---|---|---|---|
+| 0 | 39.17 dB | 41.21 dB | 40.97 dB | 40.34 dB |
+| 1 | 41.79 dB | 42.68 dB | 43.44 dB | 43.66 dB |
+| 4 / 5 / 6 | 46.41 / 40.10 / 38.54 dB | 46.84 / 41.81 / 38.75 dB | 46.97 / 41.30 / 43.31 dB | |
+| 2, 3, 7–11 | 39.87–46.59 dB | 33.25–47.56 dB | 31.70–41.70 dB | 38.38–39.53 dB (2, 3) |
+| Mean of 12 | 42.76 dB | 42.02 dB | 40.20 dB | |
+
+Seven of twelve seeds pass; seeds 0, 1, 4, 5 and 6 are 0.2–1.2 dB under the nearest control. Over
+the twelve seeds ring is closer to one GPU on average than either kernel swap, and its farthest
+image (38.5 dB) is closer than theirs (33.2 and 31.7 dB). One DiT forward differs from one GPU's by
+a relative L1 of 5.66 × 10⁻³ at t = 0.95 and 6.05 × 10⁻³ at t = 0.4, against 4.82 × 10⁻³ and
+5.29 × 10⁻³ on the memory-efficient kernel and 4.31 × 10⁻³ and 4.77 × 10⁻³ with FP32 reductions:
+1.17× and 1.14× the larger of the two. A ring partial rounds to BF16 once more than one attention
+call, and a double block merges three of them.
+
+| Shape, steps | One GPU | `--cp-mode ring` | `--cp-mode gather_kv` | `--cp-mode ulysses` |
+|---|---|---|---|---|
+| 1024×1024, 28 | 8.9 s | 6.6 s (1.35×) | 7.1 s (1.25×) | 7.4 s (1.20×) |
+
+Medians of three requests after a warm-up, the four columns one after another on the same two
+cards; Ulysses and gather-KV images were again bit-identical to one GPU's. Peak memory per card is
+one GPU's (37.5 GiB). Ring with `--torch-compile` was not run on a GPU.
 
 ## Fixed-cadence TeaCache for FLUX.1-dev
 

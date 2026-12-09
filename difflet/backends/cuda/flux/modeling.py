@@ -9,12 +9,18 @@ GPU's numbers for the rows it holds:
   their rotary rows, through the 19 blocks; the 512 text tokens stay whole on every rank, so the
   text stream's GEMMs keep one GPU's shapes. The attention keeps one GPU's ``[text ‖ image]``
   key order: Ulysses through ``joint_ulysses_attention`` with ``text_first``, gather-KV by
-  all-gathering the image keys and values behind the text's.
+  all-gathering the image keys and values behind the text's. Ring
+  (``joint_ring_attention``) passes the image keys and values around the CP group and folds in
+  the text's.
 - **Single-stream blocks.** The image rows are all-gathered once, joined behind the text as on
   one GPU, and each rank takes one contiguous block of that joint sequence (and of the rotary
   rows) through the 38 blocks. Contiguous blocks in rank order are the joint sequence in one
   GPU's order, so ``ulysses_attention`` and an all-gather of the keys and values both attend
-  in that order, with no text row computed twice.
+  in that order, with no text row computed twice; ring passes those blocks around the CP group
+  as ``ring_attention`` passes any sequence's.
+
+Ulysses and gather-KV compute one GPU's numbers; ring's partials merge by their log-sum-exp, so
+it matches one GPU to rounding, not bit for bit.
 - **Output.** The joint rows are all-gathered before the text is dropped and ``norm_out``
   runs, so ``norm_out`` and the 3072-to-64 ``proj_out`` run on every image token, as on one
   GPU: on half of the rows that projection rounds differently.
@@ -43,7 +49,9 @@ from difflet.models.flux.modeling_flux import (
 from difflet.ops import (
     gather_from_tensor_model_parallel_region_with_dim,
     get_cp_rank_spmd,
+    joint_ring_attention,
     joint_ulysses_attention,
+    ring_attention,
     scatter_to_process_group_spmd,
     ulysses_attention,
 )
@@ -56,8 +64,20 @@ def _attend(query, key, value, *, text_len: int, cp_mode: str, group) -> torch.T
     ``text_len`` > 0 (a double block): the first ``text_len`` rows are the whole text and the
     rest this rank's image block; the keys are ``[text ‖ every image token]``. ``text_len`` 0
     (a single block): the rows are this rank's block of the joint sequence. ``cp_mode`` is
-    ``ulysses`` or ``gather_kv`` (the model's spec refuses the others)."""
+    ``ulysses``, ``ring`` or ``gather_kv``."""
     scale = 1.0 / math.sqrt(query.shape[-1])
+    if cp_mode == "ring":
+        if not text_len:
+            return ring_attention(query, key, value, scale=scale)
+        return joint_ring_attention(
+            query,
+            key[:, :, text_len:],
+            value[:, :, text_len:],
+            key[:, :, :text_len],
+            value[:, :, :text_len],
+            scale=scale,
+            text_first=True,
+        )
     if cp_mode == "ulysses":
         if not text_len:
             return ulysses_attention(query, key, value, scale=scale)
