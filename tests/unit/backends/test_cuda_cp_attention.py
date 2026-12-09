@@ -1,9 +1,9 @@
 """Context-parallel attention on the CUDA backend across real ranks under gloo.
 
-Ulysses, joint (image sharded, text replicated) Ulysses, gather-KV and ring at cp=2 and cp=4, in
-FP32, against attention over the whole sequence. The all-to-all, all-gather and point-to-point
-calls are backend-agnostic ``torch.distributed`` calls, so CPU ranks under gloo take the path a
-``torchrun`` launch takes on NCCL. Spawned ranks and a file rendezvous, as in
+Ulysses, gather-KV, ring and the joint (image sharded, text replicated) Ulysses and ring at cp=2
+and cp=4, in FP32, against attention over the whole sequence. The all-to-all, all-gather and
+point-to-point calls are backend-agnostic ``torch.distributed`` calls, so CPU ranks under gloo take
+the path a ``torchrun`` launch takes on NCCL. Spawned ranks and a file rendezvous, as in
 test_cuda_multirank.py.
 """
 
@@ -184,6 +184,99 @@ def _check_ring_large_scores(rank, cp):
     torch.testing.assert_close(out, _shard(CPU_A.attention(q, k, v, scale=SCALE), rank, cp))
 
 
+def _joint_ring_case(rank, cp, *, seed, text_first, text_valid_len=None, q_scale=1.0):
+    """This rank's ``joint_ring_attention`` output and the reference rows: one process's joint
+    attention over every image key and the text (the CPU oracle), at the rows the rank holds."""
+    s_txt = 5
+    q_img, k_img, v_img = _bhsd(S, seed=seed)
+    q_txt, k_txt, v_txt = _bhsd(s_txt, seed=seed + 1)
+    q_img, q_txt = q_img * q_scale, q_txt * q_scale
+    rows = [q_txt, q_img] if text_first else [q_img, q_txt]
+    ref = CPU_A.joint_ring_attention(
+        torch.cat(rows, dim=2),
+        k_img,
+        v_img,
+        k_txt,
+        v_txt,
+        scale=SCALE,
+        text_valid_len=text_valid_len,
+    )
+    ref_txt, ref_img = (
+        (ref[:, :, :s_txt], ref[:, :, s_txt:]) if text_first else (ref[:, :, S:], ref[:, :, :S])
+    )
+    local = [q_txt, _shard(q_img, rank, cp)]
+    want = [ref_txt, _shard(ref_img, rank, cp)]
+    if not text_first:
+        local.reverse()
+        want.reverse()
+    out = A.joint_ring_attention(
+        torch.cat(local, dim=2),
+        _shard(k_img, rank, cp),
+        _shard(v_img, rank, cp),
+        k_txt,
+        v_txt,
+        scale=SCALE,
+        text_valid_len=text_valid_len,
+        text_first=text_first,
+    )
+    return out, torch.cat(want, dim=2)
+
+
+def _check_joint_ring(rank, cp):
+    # Image keys ring, the text joins once: a text partial counted on every round, a shard sent
+    # the wrong way or a round missed attends some keys twice and others never. Both row orders
+    # (Qwen-Image and Flux put the text first, HunyuanVideo last) take q as it comes.
+    for text_first in (True, False):
+        out, want = _joint_ring_case(rank, cp, seed=7, text_first=text_first)
+        torch.testing.assert_close(out, want)
+
+
+def _check_joint_ring_padded_text(rank, cp):
+    # A right-padded text stream: row 0 has no valid text key (its softmax is the image keys'
+    # alone, never NaN), row 1 two padded keys. As a host and as a device-side count.
+    for valid in (torch.tensor([0, 3], dtype=torch.int32), torch.tensor([5, 3])):
+        for text_first in (True, False):
+            out, want = _joint_ring_case(
+                rank, cp, seed=9, text_first=text_first, text_valid_len=valid
+            )
+            torch.testing.assert_close(out, want)
+
+
+def _check_joint_ring_large_scores(rank, cp):
+    # Scores up to about 160 on the image and the text keys, with a masked text row: an
+    # overflowing merge returns inf or NaN. FP32 holds a score of 160 to about 1e-5, which the
+    # softmax carries into every output (the oracle's too), hence the looser tolerance.
+    for valid in (None, torch.tensor([0, 3])):
+        out, want = _joint_ring_case(
+            rank, cp, seed=11, text_first=True, text_valid_len=valid, q_scale=40.0
+        )
+        torch.testing.assert_close(out, want, rtol=1e-4, atol=1e-4)
+
+
+def _check_joint_ring_lse(rank, cp):
+    # The ring with the text partial folded in returns each row's log-sum-exp over every image
+    # key and the valid text keys; -inf would mean a row lost its keys, NaN a poisoned merge.
+    s_txt, valid = 5, torch.tensor([0, 3])
+    q, k_img, v_img = _bhsd(S, seed=13)
+    _, k_txt, v_txt = _bhsd(s_txt, seed=14)
+    q_local = _shard(q, rank, cp)
+    _, lse = A._ring_partials(
+        q_local,
+        _shard(k_img, rank, cp),
+        _shard(v_img, rank, cp),
+        scale=SCALE,
+        group=pm.get_cp_group(),
+        local_partial=lambda: A._masked_attention_with_lse(
+            q_local, k_txt, v_txt, scale=SCALE, valid_len=valid
+        ),
+    )
+    keys = torch.cat([k_img, k_txt], dim=2)
+    scores = q_local @ keys.transpose(-1, -2) * SCALE
+    padding = torch.arange(S + s_txt) >= S + valid.view(-1, 1, 1, 1)
+    want = torch.logsumexp(scores.masked_fill(padding, float("-inf")), dim=-1)
+    torch.testing.assert_close(lse, want)
+
+
 def _check_uneven_heads_refused(rank, cp):
     # cp + 1 heads never divide by cp; every rank refuses before any collective.
     x = torch.zeros(1, cp + 1, cp, D)
@@ -205,6 +298,10 @@ CHECKS = {
     "gather_kv": _check_gather_kv,
     "ring": _check_ring,
     "ring_large_scores": _check_ring_large_scores,
+    "joint_ring": _check_joint_ring,
+    "joint_ring_padded_text": _check_joint_ring_padded_text,
+    "joint_ring_large_scores": _check_joint_ring_large_scores,
+    "joint_ring_lse": _check_joint_ring_lse,
     "uneven_heads_refused": _check_uneven_heads_refused,
 }
 

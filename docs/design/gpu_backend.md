@@ -123,12 +123,15 @@ context parallelism come before tensor parallelism, which all-reduces every laye
 
 Context parallelism is a platform mode with `ulysses_attention` (one all-to-all each way over the
 CP group), its joint text + image variant `joint_ulysses_attention` (the image stream exchanged,
-the replicated text narrowed to the same heads on each rank), `ring_attention` and gather-KV (the
-modeling all-gathers K and V) implemented; the joint text + image ring still raises.
+the replicated text narrowed to the same heads on each rank), `ring_attention`, its joint variant
+`joint_ring_attention` and gather-KV (the modeling all-gathers K and V) implemented.
 `ring_attention` keeps each rank's query shard and passes the K/V shards around the CP group, each
-hand-off an all-to-all that sends the whole shard to the next rank and runs while the current
-shard attends; the partials come from SDPA's flash kernel with their log-sum-exp and merge in
-FP32, so ring matches one GPU to rounding, not bit for bit. Two cards without NVLink or PCIe
+hand-off an all-to-all that sends the whole shard to the next rank and runs while the current shard
+attends; the partials come from SDPA's flash kernel with their log-sum-exp and merge in FP32, so
+ring matches one GPU to rounding, not bit for bit. `joint_ring_attention` rings the image K/V with
+the rank's whole joint query block and folds in the replicated text K/V as one more partial,
+computed once per rank (dense FP32 with a key mask for a padded prompt; a row with no valid text
+key gets the image keys' softmax alone). Two cards without NVLink or PCIe
 peer-to-peer exchange through host memory, so `ulysses_attention` sends the heads in blocks
 (`ULYSSES_HEAD_BLOCKS`): one block's exchange runs while the previous block attends, on a
 high-priority NCCL stream for the cp group so the exchange is not queued behind the attention

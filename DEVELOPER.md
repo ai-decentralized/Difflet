@@ -206,8 +206,9 @@ Adding TP for another model means listing its degrees in its `ModelSpec.tp_degre
 transformer, too large to hold whole on the host, and Qwen-Image's DiT read each rank's slices from
 the safetensors with `load_checkpoint_into` instead); adding CP means listing its modes in its
 `ModelSpec.cp_modes` (a joint text + image attention takes `joint_ulysses_attention`, with
-`text_first=True` when one GPU joins the streams as `[text ‖ image]`; ring for it means
-implementing `joint_ring_attention`). The model files already express both through `difflet.ops`.
+`text_first=True` when one GPU joins the streams as `[text ‖ image]`, or `joint_ring_attention`,
+which takes the joint queries in either order). The model files already express both through
+`difflet.ops`.
 
 Design points worth knowing:
 
