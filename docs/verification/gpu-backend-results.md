@@ -35,11 +35,11 @@ Statuses: **PASS** (ran end to end) / **LIMIT** (works with a documented constra
 | `serve --dp-degree 2` | PASS | PASS on 2 × A100 | PASS on 2 × H200, frames bit-identical, 1.97× | PASS on 2 × H200, frames bit-identical, 1.99× |
 | `--cfg-parallel` (2 GPUs) | N/A: one pass per step | N/A: guidance-distilled | PASS, bit-identical | PASS, bit-identical |
 | `--dp` × `--cfg-parallel` | N/A | N/A | NOT MEASURED (needs 4 GPUs) | NOT MEASURED |
-| `--cp-degree 2`, ulysses / gather_kv | PASS, bit-identical, 1.27× (gather_kv) at 1024×1024 | N/A: refused | PASS, bit-identical, 1.83× at 81 frames | PASS, bit-identical, 1.83× at 81 frames |
+| `--cp-degree 2`, ulysses / gather_kv | PASS, bit-identical, 1.27× (gather_kv) at 1024×1024 | PASS, bit-identical, 1.24× (gather_kv) at 1024×1024 | PASS, bit-identical, 1.83× at 81 frames | PASS, bit-identical, 1.83× at 81 frames |
 | `--cp-degree 2 --cp-mode ring` | N/A: refused | N/A: refused | PASS, within the noise floor, 1.89× at 81 frames | LIMIT: 9 frames seed 1 0.2 dB under one GPU's attention-kernel floor; 1.89× at 81 frames |
 | CP × `--cfg-parallel` | N/A: refused | N/A: refused | N/A: refused | N/A: refused |
 | TP, `--sp` | PASS on 2 GPUs (DiT forward gated) | PASS on 2 GPUs (and 4) | PASS on 2 GPUs, TP2 and TP2 with SP bit-identical, 1.38× at 81 frames | PASS on 2 GPUs at 9 frames |
-| TP × `--cfg-parallel` or `--cp-degree` | N/A: refused | N/A | N/A: refused | N/A: refused |
+| TP × `--cfg-parallel` or `--cp-degree` | N/A: refused | N/A: refused | N/A: refused | N/A: refused |
 
 Wan 2.1 (`Wan-AI/Wan2.1-T2V-14B-Diffusers`) runs Wan 2.2's application with its one transformer
 and Wan 2.2's spec defaults (40 steps, guidance 4.0); every Wan 2.1 number here uses its model
@@ -554,6 +554,47 @@ moves 46.5 GB/s each way at once; `NCCL_P2P_USE_CUDA_MEMCPY=1` made the all-gath
 its own but hung the model's run. The forward's speedup grows with the shape: 1.44× (gather-KV) at
 928×1664, 1.56× (gather-KV) and 1.59× (Ulysses) at 2048×2048. For throughput rather than one
 image's latency, two replicas (`--dp 2`) use the two cards better.
+
+## Context parallelism for FLUX.1-dev
+
+`difflet run --cp-degree 2 --cp-mode gather_kv` (or `ulysses`) runs one FLUX.1-dev image on two
+GPUs under `torchrun`. In the 19 double-stream blocks each GPU carries half of the image tokens
+(2048 of 4096 at 1024×1024) with the whole 512-token prompt; the 38 single-stream blocks split the
+joint `[text ‖ image]` sequence evenly (2304 tokens each), so no prompt row is computed twice. Both
+modes attend in one GPU's key order, and the rows are all-gathered before `norm_out`. Each card
+keeps the whole model. Eager, BF16, torch 2.11.0+cu128, checkpoint revision
+`3de623fc3c33e44ffbe2bad470d0f45bccf2eb21`, two RTX PRO 6000 Server Edition cards on PCIe Gen5
+with peer-to-peer access (no NVLink).
+
+Accuracy, against one GPU at the same seed (28 steps, guidance 3.5, seeds 0–3, four prompts, one
+asking for rendered text):
+
+- 1024×1024: every image pixel- and PNG-byte-identical in both modes (8 of 8 requests).
+- One DiT forward (timesteps 0.95 and 0.4): equal at double blocks 0, 1, 9 and 18, single blocks
+  0, 19 and 37 and at the output, in both modes. Running `norm_out` and `proj_out` on half of the
+  rows instead changes the output; FP32 GEMM reductions (Wan's CP setting) do not, in either mode.
+
+The first run was not bit-identical (37.9–41.6 dB against one GPU, the same in both modes). The
+projections from 12288 to 3072 features without a bias (the image stream's feed-forward output and
+the single blocks' `proj_out_mlp`) rounded differently: for that GEMM cuBLAS picks one kernel at
+one GPU's 4096 (or 4608) rows and another at a rank's 2048 (2304), and FP32 reductions do not change
+the choice. Through cuBLASLt's bias epilogue it picks one GPU's kernel at both, so on a CP rank
+those projections run with a zero bias. The text stream's projection, which runs on all 512 rows
+on every rank, keeps the bias-free call.
+
+| Shape, steps | One GPU | `--cp-mode gather_kv` | `--cp-mode ulysses` |
+|---|---|---|---|
+| 1024×1024, 28 | 8.9 s | 7.2 s (1.24×) | 7.4 s (1.20×) |
+| 1024×1024, 28, `--torch-compile` | 7.2 s | 6.1 s (1.18×) | 6.3 s (1.14×) |
+
+Each time is the median of three requests after a warm-up request. Compiled CP images are not
+bit-identical to one GPU's compiled images (each rank compiles its blocks for its share of the
+tokens): 41.0–44.4 dB.
+
+One DiT forward takes 303.1 ms on one GPU, 242.1 ms with gather-KV and 251.0 ms with Ulysses. Half
+of the rows take 64% of one GPU's GEMM time (118.7 of 184.3 ms); the kernel cuBLAS would choose at a
+rank's rows for the 12288-to-3072 projections is faster (107 ms of GEMM time in all, 230.5 ms per
+forward with gather-KV), but it does not give one GPU's result. NCCL moves about 14 GB/s each way between these cards, as for Qwen-Image.
 
 ## Fixed-cadence TeaCache for FLUX.1-dev
 

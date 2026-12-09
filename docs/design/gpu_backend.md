@@ -143,11 +143,17 @@ BF16, so `GpuComponent` runs a CP forward with `allow_bf16_reduced_precision_red
 partial sums) and restores it after; with it, Wan's Ulysses and gather-KV frames are bit-identical
 to one GPU's. A component whose replicated GEMMs (computed whole on every rank) one GPU reduces in
 BF16 sets `cp_fp32_gemm_reductions = False` and keeps one GPU's setting instead: the token refiners
-and text streams of HunyuanVideo and HunyuanVideo 1.5 are such GEMMs; so is Qwen-Image's text
-stream. A model opts in by listing the modes its application runs in `ModelSpec.cp_modes` (Wan:
-`gather_kv`, `ring`, `ulysses`; HunyuanVideo, HunyuanVideo 1.5 and Qwen-Image: `gather_kv`,
-`ulysses`). `difflet run` re-execs itself under `torchrun` for `--cp-degree`; `difflet serve` keeps
-one GPU per replica and refuses it.
+and text streams of HunyuanVideo and HunyuanVideo 1.5 are such GEMMs; so are Qwen-Image's and
+FLUX.1-dev's text streams. FP32 reductions do not cover every kernel change a shorter GEMM brings:
+for FLUX.1-dev's bias-free 12288-to-3072 projections cuBLAS picks another kernel at a rank's 2048
+rows than at one GPU's 4096, and its CUDA module gives those projections a zero bias on a CP rank,
+which routes them through cuBLASLt's bias epilogue and one GPU's kernel. FLUX.1-dev's single-stream
+blocks split the joint `[text ‖ image]` sequence evenly instead of carrying the whole text on every
+rank: contiguous blocks in rank order keep one GPU's key order for both modes. A model opts in by
+listing the modes its application runs in `ModelSpec.cp_modes` (Wan: `gather_kv`, `ring`,
+`ulysses`; HunyuanVideo, HunyuanVideo 1.5, Qwen-Image and FLUX.1-dev: `gather_kv`, `ulysses`).
+`difflet run` re-execs itself under `torchrun` for `--cp-degree`; `difflet serve` keeps one GPU per
+replica and refuses it.
 
 ## Design choices
 

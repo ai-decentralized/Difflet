@@ -409,3 +409,13 @@ def test_teacache_cadence_skips_the_same_steps_on_every_rank(tmp_path, monkeypat
         assert calls == calls_1, name
         assert calls == [t for i, t in enumerate(timesteps) if i not in (6, 8)], name
         assert torch.equal(latents, latents_1), name
+
+
+# ------------------------------------------------------------------- context parallelism
+
+
+def test_the_parallel_configs_cp_mode_reaches_the_dit_config(tmp_path):
+    _write_tiny_checkpoint(tmp_path)
+    app = _build(tmp_path, parallel=DiffletParallelConfig(cp_degree=2, cp_mode="ulysses"))
+    assert (app.config.context_parallel_enabled, app.config.cp_mode) == (True, "ulysses")
+    assert (app.transformer.config.cp, app.transformer.config.tp) == (2, 1)  # the mesh
