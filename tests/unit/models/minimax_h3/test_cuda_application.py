@@ -190,7 +190,7 @@ def test_load_companions_keeps_every_component_on_the_device(tmp_path, monkeypat
         )
     monkeypatch.setattr(
         "difflet.backends.cuda.minimax_h3.text_encoder.load_text_encoder",
-        lambda path, dtype, device: loaded.append(("text", str(path), device)) or "text",
+        lambda path, dtype, device, **tp: loaded.append(("text", str(path), device, tp)) or "text",
     )
     monkeypatch.setattr(
         "transformers.AutoTokenizer.from_pretrained", lambda path, **kw: ("tokenizer", path)
@@ -208,6 +208,8 @@ def test_load_companions_keeps_every_component_on_the_device(tmp_path, monkeypat
     }
     assert app.video_encoder == "load_video_encoder"
     assert all(str(entry[2]) == "cpu" for entry in loaded)
+    # One GPU: the text encoder loads whole.
+    assert loaded[0][3] == {"tp_degree": 1, "tp_rank": 0}
     assert (app.video_scheduler, app.audio_scheduler) == ("v", "a")
     assert app.image_processor == ("processor", tmp_path / "processor")
 
