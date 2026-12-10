@@ -1,8 +1,17 @@
 """Instance-local HunyuanVideo CUDA attention and compact bias preparation.
 
 The shared model and its Trainium/Neuron attention methods remain unchanged.
-CUDA supports one unsharded stream and prepares the additive bias before the
-regionally compiled blocks, keeping mask storage linear in sequence length.
+CUDA prepares the additive bias before the regionally compiled blocks, keeping
+mask storage linear in sequence length.
+
+Context parallelism (``config.cp_degree > 1``): each process carries one contiguous
+block of the video tokens, with its rotary rows, through the dual- and single-stream
+blocks; the text stream and the key mask stay whole on every process. Each joint
+attention attends the whole sequence across the CP group, by Ulysses
+(``joint_ulysses_attention``) or by all-gathering the video keys and values
+(``gather_kv``), with the same keys in the same order as one GPU. The blocks' output is
+all-gathered before the output norm, so ``norm_out`` and ``proj_out`` see every token,
+as on one GPU.
 """
 
 from __future__ import annotations
@@ -12,6 +21,7 @@ import types
 from typing import Any
 
 import torch
+import torch.distributed as dist
 from diffusers.models.modeling_outputs import Transformer2DModelOutput
 
 from difflet.models.hunyuan_video.modeling_hunyuan_video import (
@@ -21,7 +31,11 @@ from difflet.models.hunyuan_video.modeling_hunyuan_video import (
     _check_stream_shapes,
     _flatten_attention_mask,
 )
-from difflet.backends.cuda.ops_impl.attention import attention
+from difflet.backends.cuda.ops_impl.attention import attention, joint_ulysses_attention
+from difflet.backends.cuda.ops_impl.collectives import (
+    gather_from_tensor_model_parallel_region_with_dim,
+)
+from difflet.backends.cuda.ops_impl.parallel_mesh import get_cp_group
 
 
 def _prepare_compact_joint_bias(keep_mask, dtype):
@@ -93,6 +107,56 @@ def dual_stream_attention(
     return (out[:, :q_latent_seq], out[:, q_latent_seq:])
 
 
+@torch.compiler.disable
+def context_parallel_attention(
+    latent_q: torch.Tensor,
+    latent_k: torch.Tensor,
+    latent_v: torch.Tensor,
+    context_q: torch.Tensor,
+    context_k: torch.Tensor,
+    context_v: torch.Tensor,
+    *,
+    attention_mask: torch.Tensor,
+    scale: float,
+    mode: str,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``dual_stream_attention`` on a context-parallel rank, ``(batch, sequence, heads,
+    head_dim)`` in and out.
+
+    The latent streams are this rank's block of the video tokens and the context streams the
+    whole text, the same on every rank. ``attention_mask`` is the model's ``[B, 1, 1, S]`` key
+    mask over the whole ``[video | text]`` sequence (the compact additive bias, 0 where a key
+    is kept): every video key is valid, then the text's valid prefix. ``ulysses`` hands the
+    streams to ``joint_ulysses_attention`` with that count of valid keys; ``gather_kv``
+    all-gathers the video keys and values over the CP group and attends this rank's queries to
+    every key. Either way each query sees the keys one GPU's attention sees, in the same order.
+    Opaque to the compiler, so the collectives run outside the compiled blocks' graphs.
+    """
+    if mode == "ulysses":
+        keep = attention_mask[:, 0, 0] == 0
+        q_img, q_txt, k_img, v_img, k_txt, v_txt = (
+            t.transpose(1, 2)
+            for t in (latent_q, context_q, latent_k, latent_v, context_k, context_v)
+        )
+        video, text = joint_ulysses_attention(
+            q_img, q_txt, k_img, v_img, k_txt, v_txt, scale=scale, key_valid_len=keep.sum(dim=-1)
+        )
+        return video.transpose(1, 2), text.transpose(1, 2)
+    latent_k, latent_v = gather_from_tensor_model_parallel_region_with_dim(
+        torch.stack((latent_k, latent_v)), 2, process_group=get_cp_group()
+    )
+    return dual_stream_attention(
+        latent_q,
+        latent_k,
+        latent_v,
+        context_q,
+        context_k,
+        context_v,
+        attention_mask=attention_mask,
+        scale=scale,
+    )
+
+
 def _attention_forward(
     self,
     *,
@@ -133,16 +197,16 @@ def _attention_forward(
             context_q = self.norm_added_q(context_q)
         if self.norm_added_k is not None:
             context_k = self.norm_added_k(context_k)
-    hidden_states, encoder_hidden_states = dual_stream_attention(
-        latent_q,
-        latent_k,
-        latent_v,
-        context_q,
-        context_k,
-        context_v,
-        attention_mask=attention_mask,
-        scale=1.0 / math.sqrt(self.head_dim),
-    )
+    streams = (latent_q, latent_k, latent_v, context_q, context_k, context_v)
+    scale = 1.0 / math.sqrt(self.head_dim)
+    if self.cuda_cp_mode is None:
+        hidden_states, encoder_hidden_states = dual_stream_attention(
+            *streams, attention_mask=attention_mask, scale=scale
+        )
+    else:
+        hidden_states, encoder_hidden_states = context_parallel_attention(
+            *streams, attention_mask=attention_mask, scale=scale, mode=self.cuda_cp_mode
+        )
     hidden_states = hidden_states.flatten(2, 3).to(latent_q.dtype)
     encoder_hidden_states = encoder_hidden_states.flatten(2, 3).to(latent_q.dtype)
     if self.to_out is not None:
@@ -157,10 +221,32 @@ class CudaHunyuanVideoTransformer3DModel(HunyuanVideoTransformer3DModel):
     def __init__(self, config):
         super().__init__(config)
         self.joint_attention_mask_mode = config.joint_attention_mask_mode
+        # Context parallelism runs through the compact attention below.
+        self.cp_degree = config.cp_degree
         if config.joint_attention_mask_mode == "compact":
             for layer in self.modules():
                 if isinstance(layer, HunyuanVideoAttention):
                     layer.forward = types.MethodType(_attention_forward, layer)
+                    layer.cuda_cp_mode = config.cp_mode if config.cp_degree > 1 else None
+
+    def _shard_video(self, hidden_states, image_rotary_emb):
+        """This context-parallel rank's contiguous block of the video tokens and its rotary
+        rows."""
+        if self.cp_degree == 1:
+            return hidden_states, image_rotary_emb
+        local = hidden_states.shape[1] // self.cp_degree  # the config refuses an uneven split
+        start = dist.get_rank(get_cp_group()) * local
+        return (
+            hidden_states.narrow(1, start, local).contiguous(),
+            tuple(t.narrow(0, start, local) for t in image_rotary_emb),
+        )
+
+    def _gather_video(self, hidden_states):
+        if self.cp_degree == 1:
+            return hidden_states
+        return gather_from_tensor_model_parallel_region_with_dim(
+            hidden_states, 1, process_group=get_cp_group()
+        )
 
     def forward(
         self,
@@ -203,6 +289,9 @@ class CudaHunyuanVideoTransformer3DModel(HunyuanVideoTransformer3DModel):
         attention_mask = attention_mask.unsqueeze(1).unsqueeze(1)
         if self.joint_attention_mask_mode == "compact":
             attention_mask = _prepare_compact_joint_bias(attention_mask, hidden_states.dtype)
+        # Context parallelism: the key mask keeps the whole sequence's length; each attention
+        # attends this rank's queries to every key.
+        hidden_states, image_rotary_emb = self._shard_video(hidden_states, image_rotary_emb)
         for block in self.transformer_blocks:
             hidden_states, encoder_hidden_states = block(
                 hidden_states, encoder_hidden_states, temb, attention_mask, image_rotary_emb
@@ -211,6 +300,7 @@ class CudaHunyuanVideoTransformer3DModel(HunyuanVideoTransformer3DModel):
             hidden_states, encoder_hidden_states = block(
                 hidden_states, encoder_hidden_states, temb, attention_mask, image_rotary_emb
             )
+        hidden_states = self._gather_video(hidden_states)
         hidden_states = self.norm_out(hidden_states, temb)
         hidden_states = self.proj_out(hidden_states)
         hidden_states = hidden_states.reshape(

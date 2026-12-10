@@ -19,6 +19,8 @@ SPEC = ModelSpec(
     default_guidance_scale=6.0,
     accepts_negative_prompt=False,
     accepts_cfg_parallel=False,
+    # Ring attention raises on the GPU backends; gather-KV all-gathers K and V in the modeling.
+    cp_modes=("gather_kv", "ulysses"),
     refused_cli_flags=(
         ("shapes", "--shapes"),
         ("teacache_cadence", "--teacache-cadence"),

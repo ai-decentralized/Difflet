@@ -82,10 +82,14 @@ class CudaHunyuanVideoApplication(GpuApplication):
             CudaHunyuanVideoTransformerApplication,
         )
 
+        # Context parallelism: every process runs the whole pipeline on the same inputs, and
+        # the transformer splits the video tokens over the CP group (``modeling.py``).
         self.config = HunyuanVideoDiTConfig.from_pretrained(
             self.transformer_path,
             **self.shape,
             text_seq_len=self.text_seq_len,
+            cp_degree=int(self.parallel.cp_degree),
+            cp_mode=self.parallel.cp_mode,
             torch_dtype=self.dtype,
         )
         self.transformer = CudaHunyuanVideoTransformerApplication(

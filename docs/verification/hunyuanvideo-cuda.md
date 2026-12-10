@@ -1,8 +1,8 @@
 # Original HunyuanVideo on CUDA
 
-Single-GPU BF16 support for the original
-`hunyuanvideo-community/HunyuanVideo` Diffusers checkpoint, using Difflet's transformer
-and the shared GPU application, Python API, CLI and resident HTTP server.
+BF16 support for the original `hunyuanvideo-community/HunyuanVideo` Diffusers checkpoint
+on one GPU or, with context parallelism, on two, using Difflet's transformer and the shared
+GPU application, Python API, CLI and resident HTTP server.
 
 ## Usage
 
@@ -30,7 +30,7 @@ are 320×512×61, 50 steps, guidance 6 and 24 fps. Llama retains up to 256 token
 the reference template crop; longer prompts are refused. CLIP uses the reference
 77-token truncation. The CLI and server share one MP4 encoder.
 
-HunyuanVideo 1.5, image-to-video, negative prompts, TP/CP/SP, CFG-parallel, TeaCache,
+HunyuanVideo 1.5, image-to-video, negative prompts, TP/SP, CFG-parallel, TeaCache,
 host VAE, TAEF1 and shape buckets are unsupported. The resident video service uses one
 worker, and smaller GPUs have not been qualified. `difflet run --dp 2 --requests` ran four
 requests on two H200 141 GB, each output identical to the same request on one card, with
@@ -44,6 +44,54 @@ The adapter preserves the reference driver's BF16-rounded latents and timesteps;
 a received timestep does not recover lost precision. Regional compilation retains native
 linear and normalization operations at compiler boundaries to preserve reference rounding.
 Other block operations compile through Inductor. Shared Trainium defaults remain unchanged.
+
+## Context parallel on two GPUs
+
+`difflet run --cp-degree 2 --cp-mode ulysses` (or `gather_kv`) runs one request on two GPUs;
+`difflet run` relaunches itself under `torchrun`. From Python, start two processes with
+`torchrun --nproc_per_node=2` and pass
+`DiffletParallelConfig(tp_degree=1, cp_degree=2, cp_mode="ulysses")`. `difflet serve` refuses
+`--cp-degree`, and ring attention (`--cp-mode ring`) is not supported for HunyuanVideo on the CUDA
+backend yet. Each GPU holds the whole model and runs the text encoders, the token refiner and the
+VAE decode itself.
+
+- **Split.** Each GPU carries one contiguous half of the video tokens, with their rotary rows,
+  through the 20 dual-stream and 40 single-stream blocks; the text stream and its padded-text key
+  mask stay whole on both. The video token count (frames × height/16 × width/16 after the VAE)
+  must divide by the CP degree: 320×512×61 has 10,240 tokens. Ulysses also needs the 24 attention
+  heads to divide by it.
+- **Attention.** Ulysses exchanges the video queries, keys and values for a head shard
+  (`joint_ulysses_attention`), and each GPU attends the whole `[video | text]` sequence on its
+  heads, masking the padded text keys by their count; the text needs no exchange, only the same
+  heads. Gather-KV all-gathers the video keys and values and attends each GPU's own queries with
+  the same mask. Both use the same attention kernel as one GPU.
+- **Output.** The blocks' output is all-gathered before the output norm and projection, which
+  run on every token as on one GPU.
+- **GEMM reductions.** The CP forward keeps the process's
+  `allow_bf16_reduced_precision_reduction` setting, as one GPU does: turning it off, as Wan's CP
+  forward does, changes the text stream's GEMMs, which each GPU computes whole.
+
+Checked with `difflet run --requests` on two RTX PRO 6000 Blackwell Server Edition 96 GB on
+PCIe (no NVLink), torch 2.11.0 (CUDA 12.8), Diffusers 0.38.0, in eager mode, checkpoint revision
+`e8c2aaa66fe3742a32c11a6766aecbf07c56e773`: five 320×512×61 requests, 50 steps, guidance 6,
+seeds 0–3 with the prompt above and one with a longer prompt, after a warm-up request.
+
+- **Accuracy.** Every video tensor is bit-identical to one GPU's, five of five in both modes. One
+  transformer forward on fixed inputs (texts keeping 17, 64 and 256 of their 256 tokens) also
+  equals one GPU's at the output and at every block, video and text streams, in both modes. With
+  FP32 GEMM reductions the forward differs from one GPU's from the first block on.
+- **Speed.** The median generation time falls from 69.3 s on one GPU to 41.2 s with Ulysses
+  (1.68×) and 42.4 s with gather-KV (1.63×), prompt encoding and decoding included; one transformer
+  forward from 1352 ms to 791 ms and 815 ms. Each card holds about 55 GiB, as one GPU does: the
+  whole model and the encoders stay on both.
+- **Shorter shapes.** At 320×512×5 (1,280 video tokens, 640 per GPU) CP is not bit-identical:
+  the feed-forward down-projection of the first block (12,288 to 3,072) picks another cuBLAS kernel
+  for 640 rows than for one GPU's 1,280, and a 4-step video comes out at 40.0 dB PSNR from one
+  GPU's (over [-1, 1]), the same in both modes. FP32 GEMM reductions do not restore it.
+- **`--torch-compile`.** Also bit-identical: one GPU's compiled output equals its eager output
+  (the compiled blocks keep the linears and norms eager), and compiled Ulysses and gather-KV each
+  equal one GPU compiled on two requests. The median falls from 64.3 s to 39.5 s with Ulysses
+  (1.63×) and 40.8 s with gather-KV (1.57×).
 
 ## Verified scope
 
