@@ -33,6 +33,7 @@ classifiers = [
 dependencies = [
     "diffusers==0.38.0",                          # pinned: pipeline/transformer forks track this exact API
     "av",                                         # video I/O (Wan/Hunyuan output) — difflet/serving/video_media.py
+    "imageio",                                    # diffusers' export_to_video (CLI video output); without it the CLI saves .pt
     "imageio-ffmpeg",                             # ffmpeg binary for video encoding
     "accelerate",                                 # used by diffusers' from_pretrained weight loading
     "transformers",                               # text encoders (CLIP/T5/UMT5/Qwen2-VL); was only implied via diffusers
@@ -99,7 +100,8 @@ include = ["difflet*"]
 exclude = ["tests*", "examples*", "benchmark*", "scripts*", "docs*"]
 
 [tool.setuptools.package-data]
-difflet = ["py.typed", "bench/*.yaml", "bench/suites/*.yaml", "serving/gateway/*.svg"]
+# **/*.json: the attention const-max tables and planner measurements read at run time.
+difflet = ["py.typed", "bench/*.yaml", "bench/suites/*.yaml", "serving/gateway/*.svg", "**/*.json"]
 
 [tool.black]
 line-length = 100
