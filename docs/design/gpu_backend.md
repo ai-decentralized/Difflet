@@ -137,11 +137,11 @@ then pick a split-K kernel that sums its partials in BF16, so `GpuComponent` run
 with `allow_bf16_reduced_precision_reduction` off (FP32 partial sums) and restores it after; with
 it, Wan's Ulysses and gather-KV frames are bit-identical to one GPU's. A component whose
 replicated GEMMs (computed whole on every rank) one GPU reduces in BF16 sets
-`cp_fp32_gemm_reductions = False` and keeps one GPU's setting instead: HunyuanVideo 1.5's token
-refiner and text stream are such GEMMs. A model opts in by listing the modes its application runs
-in `ModelSpec.cp_modes` (Wan: `gather_kv`, `ring`, `ulysses`; HunyuanVideo 1.5: `gather_kv`,
-`ulysses`). `difflet run` re-execs itself under `torchrun` for `--cp-degree`; `difflet serve`
-keeps one GPU per replica and refuses it.
+`cp_fp32_gemm_reductions = False` and keeps one GPU's setting instead: the token refiners and text
+streams of HunyuanVideo and HunyuanVideo 1.5 are such GEMMs. A model opts in by listing the modes
+its application runs in `ModelSpec.cp_modes` (Wan: `gather_kv`, `ring`, `ulysses`; HunyuanVideo
+and HunyuanVideo 1.5: `gather_kv`, `ulysses`). `difflet run` re-execs itself under `torchrun` for
+`--cp-degree`; `difflet serve` keeps one GPU per replica and refuses it.
 
 ## Design choices
 
