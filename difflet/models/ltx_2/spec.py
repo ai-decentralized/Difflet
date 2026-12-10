@@ -23,6 +23,8 @@ SPEC = ModelSpec(
     default_guidance_scale=4.0,
     default_fps=24,
     accepts_cfg_parallel=True,
+    # The degrees that divide both streams' 32 attention heads and their feed-forward columns.
+    tp_degrees=(2, 4, 8),
     accepts_negative_prompt=True,
     refused_cli_flags=(
         ("guidance_scale_2", "--guidance-scale-2 (LTX-2 has one joint transformer)"),
@@ -36,7 +38,7 @@ SPEC = ModelSpec(
         ("text_encoder_dtype", "--text-encoder-dtype (separate text encoder precision)"),
         ("device_text_encoder", "--device-text-encoder (Neuron text encoder placement)"),
         ("exec_mode", "--exec-mode (use --torch-compile for the GPU DiT)"),
-        ("tp_reduce_dtype", "--tp-reduce-dtype (tensor parallelism)"),
+        ("tp_reduce_dtype", "--tp-reduce-dtype (the GPU's tensor-parallel sums run in BF16)"),
         ("shapes", "--shapes (bucketed request shapes)"),
         ("teacache_cadence", "--teacache-cadence (TeaCache for LTX-2)"),
         ("teacache_speedup", "--teacache-speedup (TeaCache for LTX-2)"),

@@ -3,6 +3,12 @@
 Under CFG-parallel each of two processes holds the whole transformer. A call carrying
 guidance's ``[negative, positive]`` batch of 2 runs this rank's branch at batch 1 and
 all-gathers both outputs over the CFG group, so every rank returns the full batch.
+
+Under tensor parallelism each rank of the TP group holds 1/tp of every block's attention heads
+and feed-forward columns, in both streams (``shard_blocks``); the rest of the transformer (the
+input and output projections, timestep embeddings, modulation tables and the blocks' own norms)
+is small and stays whole on every rank. The two compose: CFG-parallel splits guidance's batch
+over the CFG group before the sharded transformer runs on each TP group.
 """
 
 from __future__ import annotations
@@ -13,8 +19,23 @@ from torch import nn
 from difflet.backends.cuda.ops_impl import parallel_mesh
 from difflet.backends.cuda.ops_impl.collectives import (
     gather_from_tensor_model_parallel_region_with_dim,
+    reduce_tp,
+    scatter_tp_dim,
     scatter_to_process_group_spmd,
 )
+
+#: Each block's attentions: video and audio self-attention, the two text cross-attentions, and
+#: the audio-to-video (queries from video) and video-to-audio (queries from audio) attentions.
+_ATTENTIONS = (
+    "attn1",
+    "audio_attn1",
+    "attn2",
+    "audio_attn2",
+    "audio_to_video_attn",
+    "video_to_audio_attn",
+)
+#: The rotary tables those attentions take: video, audio, and the two cross-modal ones.
+_ROPES = ("rope", "audio_rope", "cross_attn_rope", "cross_attn_audio_rope")
 
 #: The transformer's keyword arguments that carry guidance's batch of 2, in both profiles'
 #: calls: the latent streams, the prompt embeddings and masks, timesteps, sigmas and
@@ -33,6 +54,97 @@ _CFG_BATCHED = (
     "video_coords",
     "audio_coords",
 )
+
+
+class AcrossHeadsRMSNorm(nn.Module):
+    """``norm_q`` / ``norm_k`` of an attention whose heads are split across the TP group.
+
+    LTX-2 normalizes queries and keys over all heads at once (``rms_norm_across_heads``), but a
+    rank holds 1/tp of the features. It sums the squares of its own, all-reduces that sum over
+    the TP group in FP32, and scales by its slice of the learned weight; as in diffusers' norm,
+    the statistics, scaling and affine run in FP32 with one rounding to the input dtype.
+    """
+
+    def __init__(self, norm: nn.RMSNorm, tp: int):
+        super().__init__()
+        (self.full_dim,) = norm.normalized_shape
+        self.eps = norm.eps
+        if norm.weight is None:
+            self.register_parameter("weight", None)
+        else:
+            self.weight = nn.Parameter(
+                torch.empty(self.full_dim // tp, dtype=norm.weight.dtype, device=norm.weight.device)
+            )
+        # The weight is this rank's slice: the loader reads it along dim 0, as for q/k/v rows.
+        self._difflet_shard = {"weight": 0}
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        eps = torch.finfo(x.dtype).eps if self.eps is None else self.eps
+        squares = reduce_tp(x.float().pow(2).sum(dim=-1, keepdim=True))
+        out = x.float() * torch.rsqrt(squares / self.full_dim + eps)
+        if self.weight is not None:
+            out = out * self.weight.float()
+        return out.to(x.dtype)
+
+
+def _this_ranks_heads(_module, _args, freqs):
+    """Forward hook on a rotary module: keep this rank's heads of its ``(cos, sin)``.
+
+    Split tables are ``(B, heads, T, r)``; interleaved ones are ``(B, T, heads * d)``, with each
+    head's features contiguous. Either way the slice matches the column-parallel q/k rows."""
+    dim = 1 if freqs[0].ndim == 4 else -1
+    return tuple(scatter_tp_dim(table, dim=dim) for table in freqs)
+
+
+def shard_blocks(transformer: nn.Module, tp: int) -> None:
+    """Split every block of diffusers' ``LTX2VideoTransformer3DModel`` across ``tp`` ranks.
+
+    In each of the six attentions q, k and v are column-parallel (this rank's heads) and the
+    output projection row-parallel (its partial sum all-reduced, the bias added once); the q/k
+    norms become ``AcrossHeadsRMSNorm``. Each feed-forward's up projection is column-parallel
+    and its down projection row-parallel. The stock attention processor then runs unchanged on
+    this rank's heads, with the rotary tables sliced to them once per forward. Called on the
+    meta-device module before the weights load: the loader reads each rank's slice.
+    """
+    from difflet.backends.cuda.ops_impl.linear import ColumnParallelLinear, RowParallelLinear
+
+    def column(linear: nn.Linear) -> nn.Module:
+        return ColumnParallelLinear(
+            linear.in_features,
+            linear.out_features,
+            bias=linear.bias is not None,
+            gather_output=False,
+        )
+
+    def row(linear: nn.Linear) -> nn.Module:
+        return RowParallelLinear(
+            linear.in_features,
+            linear.out_features,
+            bias=linear.bias is not None,
+            input_is_parallel=True,
+        )
+
+    for block in transformer.transformer_blocks:
+        for name in _ATTENTIONS:
+            attn = getattr(block, name)
+            if attn.heads % tp:
+                raise ValueError(
+                    f"LTX-2 {name} has {attn.heads} heads, which tp={tp} does not divide"
+                )
+            attn.to_q = column(attn.to_q)
+            attn.to_k = column(attn.to_k)
+            attn.to_v = column(attn.to_v)
+            attn.to_out[0] = row(attn.to_out[0])
+            attn.norm_q = AcrossHeadsRMSNorm(attn.norm_q, tp)
+            attn.norm_k = AcrossHeadsRMSNorm(attn.norm_k, tp)
+            attn.heads //= tp
+            attn.inner_dim //= tp
+            attn.inner_kv_dim //= tp
+        for ff in (block.ff, block.audio_ff):
+            ff.net[0].proj = column(ff.net[0].proj)
+            ff.net[2] = row(ff.net[2])
+    for name in _ROPES:
+        getattr(transformer, name).register_forward_hook(_this_ranks_heads)
 
 
 class CudaLtx2TransformerModule(nn.Module):
@@ -90,6 +202,8 @@ class CudaLtx2TransformerModule(nn.Module):
             use_prompt_embeddings=bool(config.use_prompt_embeddings),
             perturbed_attn=bool(config.perturbed_attn),
         )
+        if config.tp_degree > 1:
+            shard_blocks(self.transformer, int(config.tp_degree))
 
     def forward(
         self,
