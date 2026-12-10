@@ -60,7 +60,7 @@ Three entry points share one engine:
 
 | Backend | `DIFFLET_BACKEND` | Status | Models | Parallelism | Details |
 |---|---|---|---|---|---|
-| NVIDIA GPUs | `cuda` | ✅ Supported (subset) | FLUX.1-dev, Qwen-Image, Wan 2.1/2.2, HunyuanVideo 1.0/1.5, LTX-2, MiniMax-H3 | DP, CFG-parallel (Wan, LTX-2, HunyuanVideo 1.5), CP (Wan, HunyuanVideo 1.5), TP and SP (FLUX.1-dev) | [GPU features](#nvidia-gpus) |
+| NVIDIA GPUs | `cuda` | ✅ Supported (subset) | FLUX.1-dev, Qwen-Image, Wan 2.1/2.2, HunyuanVideo 1.0/1.5, LTX-2, MiniMax-H3 | DP, CFG-parallel (Wan, LTX-2, HunyuanVideo 1.5), CP (Wan, HunyuanVideo 1.5), TP and SP (FLUX.1-dev, HunyuanVideo 1.5) | [GPU features](#nvidia-gpus) |
 | AWS Trainium2 (AOT) | `trainium` | ✅ Supported | All [supported models](#supported-models) | TP, CP, SP, CFG-parallel, DP | [Trainium features](#trainium) |
 | AWS Trainium2 / Trainium3 (native PyTorch) | `neuron` | ✅ Supported | FLUX.1-dev, Qwen-Image, Wan 2.1/2.2, HunyuanVideo 1.0/1.5, LTX-2 | TP, CP, SP, CFG-parallel, DP; FP8 (`--quant mxfp8`) on Trainium3 | [Native backend results](docs/verification/neuron-backend-results.md) |
 | Cloud TPU | `tpu` | 🧪 Experimental | FLUX.1-dev, Qwen-Image, Wan, HunyuanVideo, LTX-2 (`difflet serve` and the benchmark runners) | TP | [v5e benchmarks](benchmark/v5e/RESULTS.md) |
@@ -114,9 +114,9 @@ Which features each model supports today. ✅ = supported · ⚠️ = supported 
 
 ### NVIDIA GPUs
 
-`DIFFLET_BACKEND=cuda`. Each model copy runs on one GPU at tp=1 (FLUX.1-dev also across GPUs with
-`--tp-degree`), with no ahead-of-time compile step. Hardware coverage includes RTX PRO 6000
-Blackwell (96 GB), A100 80 GB and B200 180GB; see the per-model limits below.
+`DIFFLET_BACKEND=cuda`. Each model copy runs on one GPU at tp=1 (FLUX.1-dev and HunyuanVideo 1.5
+also across GPUs with `--tp-degree`), with no ahead-of-time compile step. Hardware coverage includes
+RTX PRO 6000 Blackwell (96 GB), A100 80 GB and B200 180GB; see the per-model limits below.
 
 | Model | CLI generation | Serving | `--torch-compile` | TeaCache (fixed cadence) | DP | CFG-parallel | TP / CP / SP | Multi-shape |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
@@ -126,7 +126,7 @@ Blackwell (96 GB), A100 80 GB and B200 180GB; see the per-model limits below.
 | Wan 2.1 ¹¹ | ✅ video | ✅ video | ✅ | ❌ | ✅ ⁵ | ✅ ⁶ | CP ✅ ¹³ | ❌ |
 | HunyuanVideo (original) | ✅ video ⁷ | ✅ video ⁷ | ✅ ⁷ | ❌ | ✅ ⁵ | — ¹ | ❌ | ❌ |
 | LTX-2 | ✅ video ⁸ | ✅ video ⁸ | ✅ ⁸ | ❌ | ✅ ⁵ | ✅ ¹² | ❌ | ❌ |
-| HunyuanVideo 1.5 | ✅ video ⁹ | ✅ video ⁹ | ✅ ⁹ | ❌ | ✅ ⁵ | ✅ ⁶ | CP ✅ ¹³ | ❌ |
+| HunyuanVideo 1.5 | ✅ video ⁹ | ✅ video ⁹ | ✅ ⁹ | ❌ | ✅ ⁵ | ✅ ⁶ | CP ✅ ¹³, TP, SP ✅ ¹⁵ | ❌ |
 | MiniMax-H3 | ✅ video + audio ¹⁰ | ✅ video + audio ¹⁰ | ✅ | ❌ | ✅ ⁵ | — ¹⁰ | ❌ | ❌ |
 
 An option the GPU backend does not support is refused with a message naming it, not ignored.
@@ -190,6 +190,14 @@ TeaCache (adaptive), TAEF1, and `--host-vae` are refused on GPUs for these model
    only. On RTX PRO 6000s over PCIe, output passes the gate relative to diffusers' own bf16 noise
    floor over eight seeds, a 1024² request runs 1.29× faster on two cards than on one (1.44× on four), and
    each card holds 22.8 GiB instead of 33.8 GiB.
+15. Tensor parallelism: `--tp-degree 2` (or 4, 8) shards HunyuanVideo 1.5's DiT across GPUs under
+   `torchrun`, `--sp` adds sequence parallelism inside the TP group (each latent frame's tokens
+   must divide by the degree: 320×512 at 2 or 4, 480×848 at 2), and `--tp-degree 2 --cfg-parallel`
+   runs each guidance branch on its own two GPUs; `difflet run` only. On RTX PRO 6000s over PCIe,
+   output passes the gate relative to one GPU's own bf16 noise floor (eight seeds at 320×512×61, two
+   at 480×848×121), a 480×848×121 video runs 1.44× faster on two cards than on one (2.76× on four
+   with `--cfg-parallel`), and the DiT's weights take 7.9 GiB per card instead of 15.5 GiB; at
+   320×512×61 TP saves little time.
 
 Measured timings against stock diffusers, and the full pass/limit matrix, are in
 [docs/verification/gpu-backend-results.md](docs/verification/gpu-backend-results.md).
