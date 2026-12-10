@@ -6,13 +6,14 @@
 #
 # Dockerfile.neuron publishes ENTRYPOINT ["difflet"] and CMD ["--help"].
 # `difflet --help` prints argparse help and exits 0, so the container stops.
-# AWS Marketplace starts the image with that published command and requires the
-# process to keep running. With no arguments this entrypoint sleeps. Any
-# argument, including `serve` and `run`, is passed to difflet. ECS `command`
-# and Kubernetes `args` are those arguments.
+# With no extra arguments this image runs Qwen-Image serve and stays up.
+# Any arguments replace the command below and are passed to difflet.
 
 ARG NEURON_IMAGE=difflet-neuron
 FROM ${NEURON_IMAGE}
 
-ENTRYPOINT ["/bin/sh", "-c", "if [ \"$#\" -eq 0 ]; then echo \"Difflet container is idle. Pass serve or run as the container command.\"; exec sleep infinity; fi; exec difflet \"$@\"", "difflet"]
-CMD []
+# One Trainium chip is four cores. Qwen-Image's default tp is 4.
+ENV NEURON_RT_VISIBLE_CORES=0-3
+EXPOSE 8091
+ENTRYPOINT ["difflet"]
+CMD ["serve", "--model-id", "Qwen/Qwen-Image", "--tp-degree", "4", "--height", "1024", "--width", "1024", "--host", "0.0.0.0", "--port", "8091", "--worker-restart-timeout", "3600"]
