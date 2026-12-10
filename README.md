@@ -60,7 +60,7 @@ Three entry points share one engine:
 
 | Backend | `DIFFLET_BACKEND` | Status | Models | Parallelism | Details |
 |---|---|---|---|---|---|
-| NVIDIA GPUs | `cuda` | ✅ Supported (subset) | FLUX.1-dev, Qwen-Image, Wan 2.1/2.2, HunyuanVideo 1.0/1.5, LTX-2, MiniMax-H3 | DP, CFG-parallel (Wan, LTX-2, HunyuanVideo 1.5), CP (Wan, HunyuanVideo 1.5), TP and SP (FLUX.1-dev, Wan, HunyuanVideo 1.0/1.5), TP (LTX-2) | [GPU features](#nvidia-gpus) |
+| NVIDIA GPUs | `cuda` | ✅ Supported (subset) | FLUX.1-dev, Qwen-Image, Wan 2.1/2.2, HunyuanVideo 1.0/1.5, LTX-2, MiniMax-H3 | DP, CFG-parallel (Wan, LTX-2, HunyuanVideo 1.5), CP (Wan, HunyuanVideo 1.5), TP and SP (FLUX.1-dev, Qwen-Image, Wan, HunyuanVideo 1.0/1.5), TP (LTX-2) | [GPU features](#nvidia-gpus) |
 | AWS Trainium2 (AOT) | `trainium` | ✅ Supported | All [supported models](#supported-models) | TP, CP, SP, CFG-parallel, DP | [Trainium features](#trainium) |
 | AWS Trainium2 / Trainium3 (native PyTorch) | `neuron` | ✅ Supported | FLUX.1-dev, Qwen-Image, Wan 2.1/2.2, HunyuanVideo 1.0/1.5, LTX-2 | TP, CP, SP, CFG-parallel, DP; FP8 (`--quant mxfp8`) on Trainium3 | [Native backend results](docs/verification/neuron-backend-results.md) |
 | Cloud TPU | `tpu` | 🧪 Experimental | FLUX.1-dev, Qwen-Image, Wan, HunyuanVideo, LTX-2 (`difflet serve` and the benchmark runners) | TP | [v5e benchmarks](benchmark/v5e/RESULTS.md) |
@@ -114,15 +114,15 @@ Which features each model supports today. ✅ = supported · ⚠️ = supported 
 
 ### NVIDIA GPUs
 
-`DIFFLET_BACKEND=cuda`. Each model copy runs on one GPU at tp=1 (FLUX.1-dev, Wan, HunyuanVideo
-1.0/1.5 and LTX-2 also across GPUs with `--tp-degree`), with no ahead-of-time compile step. Hardware
-coverage includes RTX PRO 6000 Blackwell (96 GB), A100 80 GB and B200 180GB; see the per-model limits
-below.
+`DIFFLET_BACKEND=cuda`. Each model copy runs on one GPU at tp=1 (FLUX.1-dev, Qwen-Image, Wan,
+HunyuanVideo 1.0/1.5 and LTX-2 also across GPUs with `--tp-degree`), with no ahead-of-time compile
+step. Hardware coverage includes RTX PRO 6000 Blackwell (96 GB), A100 80 GB and B200 180GB; see the
+per-model limits below.
 
 | Model | CLI generation | Serving | `--torch-compile` | TeaCache (fixed cadence) | DP | CFG-parallel | TP / CP / SP | Multi-shape |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
 | FLUX.1-dev | ✅ image | ✅ image | ✅ | ❌ | ✅ ² | — ¹ | TP, SP ✅ ¹⁴ | ❌ |
-| Qwen-Image | ✅ image | ✅ image ³ | ✅ | ✅ | ✅ | — ⁴ | ❌ | ❌ |
+| Qwen-Image | ✅ image | ✅ image ³ | ✅ | ✅ | ✅ | — ⁴ | TP, SP ✅ ¹⁴ | ❌ |
 | Wan 2.2 | ✅ video | ✅ video | ✅ | ❌ | ✅ ⁵ | ✅ ⁶ | TP, SP ✅ ¹⁴, CP ✅ ¹³ | ❌ |
 | Wan 2.1 ¹¹ | ✅ video | ✅ video | ✅ | ❌ | ✅ ⁵ | ✅ ⁶ | TP, SP ✅ ¹⁴, CP ✅ ¹³ | ❌ |
 | HunyuanVideo (original) | ✅ video ⁷ | ✅ video ⁷ | ✅ ⁷ | ❌ | ✅ ⁵ | — ¹ | TP, SP ✅ ¹⁵ | ❌ |
@@ -196,7 +196,11 @@ TeaCache (adaptive), TAEF1, and `--host-vae` are refused on GPUs for these model
    experts sharded; TP runs alone, and with `--cfg-parallel` or `--cp-degree > 1` it is refused. On two
    RTX PRO 6000s, TP2 and TP2 with `--sp` give the same frames, which pass the same gate against one
    GPU's bf16 noise floor, and a Wan 2.2 480×832×81 request runs 1.38× faster than on one card, with
-   46.5 GiB per card instead of 72.1 GiB.
+   46.5 GiB per card instead of 72.1 GiB. Qwen-Image runs it the same way: on two RTX PRO
+   6000s its DiT forward is as close to diffusers in fp32 as one GPU's, a request runs 1.15× faster
+   at 1024² (1.24× at 928×1664) and each card holds 38.9 GiB instead of 57.9 GiB. With `--sp` a
+   prompt whose token count the TP degree does not divide keeps a masked padding row, which costs
+   the attention its flash kernel (0.95× of one card at 1024², 1.07× without the row).
 15. Tensor parallelism: `--tp-degree 2` (4 and 8 also divide its 24 heads; measured at 2) shards
    HunyuanVideo's DiT across GPUs under `torchrun`, and `--sp` adds sequence parallelism inside the TP
    group; `difflet run` only. On two RTX PRO 6000s over PCIe, output passes the gate relative to
