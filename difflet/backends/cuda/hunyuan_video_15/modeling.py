@@ -102,6 +102,8 @@ def _column(linear: nn.Linear, *, gather_output: bool) -> nn.Module:
 def _row(linear: nn.Linear, *, sequence_sharded: bool) -> nn.Module:
     # A sequence-sharded output returns its partial and the bias: the caller reduce-scatters
     # the partial and adds the bias once, as the all-reduce path adds it after its reduce.
+    # The GPU layers sum the partials in the activation dtype, BF16 (Trainium's HunyuanVideo
+    # 1.5 sums them in FP32).
     return RowParallelLinear(
         linear.in_features,
         linear.out_features,
@@ -109,6 +111,7 @@ def _row(linear: nn.Linear, *, sequence_sharded: bool) -> nn.Module:
         input_is_parallel=True,
         reduce_output=not sequence_sharded,
         skip_bias_add=sequence_sharded,
+        reduce_dtype=torch.bfloat16,
     )
 
 
