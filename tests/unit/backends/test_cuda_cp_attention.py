@@ -96,6 +96,11 @@ def _worker(rank: int, cp: int, check: str, init_file: str) -> None:
     try:
         pm.init_parallel_mesh(MeshSpec(cp=cp))
         assert isinstance(pm.get_cp_group(), dist.ProcessGroup)
+        # Under gloo, new_group connects its ranks pairwise. A check that runs no collective
+        # (the refusal) would let a fast rank tear down and exit while a slower one is still
+        # connecting, which fails that rank with "connectFullMesh ... Connection closed by
+        # peer". Meet once every rank has built every group.
+        dist.barrier()
         CHECKS[check](rank, cp)
     finally:
         pm.destroy_parallel_mesh()
