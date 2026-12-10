@@ -1,0 +1,18 @@
+# Marketplace image. Same layers as the image built by Dockerfile.neuron.
+# This file does not reinstall Python or Neuron. Build the tested image first:
+#
+#   docker build -f Dockerfile.neuron -t difflet-neuron .
+#   docker build -f Dockerfile.neuron-market -t difflet-neuron-market .
+#
+# Dockerfile.neuron publishes ENTRYPOINT ["difflet"] and CMD ["--help"].
+# `difflet --help` prints argparse help and exits 0, so the container stops.
+# AWS Marketplace starts the image with that published command and requires the
+# process to keep running. With no arguments this entrypoint sleeps. Any
+# argument, including `serve` and `run`, is passed to difflet. ECS `command`
+# and Kubernetes `args` are those arguments.
+
+ARG NEURON_IMAGE=difflet-neuron
+FROM ${NEURON_IMAGE}
+
+ENTRYPOINT ["/bin/sh", "-c", "if [ \"$#\" -eq 0 ]; then echo \"Difflet container is idle. Pass serve or run as the container command.\"; exec sleep infinity; fi; exec difflet \"$@\"", "difflet"]
+CMD []
