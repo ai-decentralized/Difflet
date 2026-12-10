@@ -31,6 +31,9 @@ where the reference stores:
 Compiled blocks call the same custom ops, so eager and compiled runs share these kernels;
 Inductor would otherwise fuse the norms' reductions in its own order. A request is one packed
 sequence without padding rows, so attention takes no mask and SDPA can pick its fastest kernel.
+
+Under tensor parallelism (``shard_for_tensor_parallel``) each rank holds the slices Trainium's
+TP split gives it and runs the same per-row kernels on them.
 """
 
 from __future__ import annotations
@@ -342,4 +345,97 @@ class CudaMiniMaxH3Transformer(nn.Module):
         return video, audio
 
 
-__all__ = ["CudaMiniMaxH3Transformer", "MODALITIES", "RMSNorm"]
+# --------------------------------------------------------------- tensor parallelism
+
+
+class SwiGLUProjection(nn.Module):
+    """A SwiGLU feed-forward's column-parallel input projection: this rank's rows of the value
+    half and of the gate half, stacked as the unsharded projection stacks them, so the fused
+    ``swiglu`` kernel (and diffusers' ``SwiGLU``) split its output in two as on one GPU.
+
+    The checkpoint stores the two halves one after the other, so a rank's rows are two ranges
+    of the checkpoint tensor (``checkpoint_rows``), not the one contiguous slice the shared
+    loader reads; the transformer component loads them itself.
+    """
+
+    def __init__(self, in_features: int, ffn_dim: int, tp_degree: int, tp_rank: int):
+        super().__init__()
+        if ffn_dim % tp_degree:
+            raise ValueError(f"cannot shard the {ffn_dim} SwiGLU columns across tp={tp_degree}")
+        self.ffn_dim, self.tp_degree, self.tp_rank = ffn_dim, tp_degree, tp_rank
+        rows = 2 * ffn_dim // tp_degree
+        self.weight = nn.Parameter(torch.empty(rows, in_features, device="meta"))
+
+    def checkpoint_rows(self) -> tuple[slice, slice]:
+        """This rank's rows of the checkpoint's ``[value; gate]`` weight."""
+        width = self.ffn_dim // self.tp_degree
+        start = self.tp_rank * width
+        value = slice(start, start + width)
+        gate = slice(self.ffn_dim + start, self.ffn_dim + start + width)
+        return value, gate
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return F.linear(hidden_states, self.weight)
+
+
+def shard_for_tensor_parallel(model: CudaMiniMaxH3Transformer, tp_degree: int, tp_rank: int):
+    """Replace, in place and on the meta device, the linears Trainium's TP split shards with
+    Megatron layers over the TP group (the CUDA backend's collectives):
+
+    - every attention, the token refiner's and the main blocks', by heads: Q/K/V
+      column-parallel, the output projection row-parallel (its sum over the group restores the
+      replicated sequence);
+    - every SwiGLU feed-forward by hidden columns (``SwiGLUProjection``, then a row-parallel
+      output projection);
+    - the main blocks' AdaLN projections, the text embedder and the output norm's modulation
+      column-parallel, their outputs gathered back to full width.
+
+    The patch projections, the timestep MLP, the output heads and the norms stay whole.
+    """
+    from difflet.backends.cuda.ops_impl.linear import ColumnParallelLinear, RowParallelLinear
+
+    def column(linear: nn.Linear, *, gather_output: bool) -> nn.Module:
+        return ColumnParallelLinear(
+            linear.in_features,
+            linear.out_features,
+            bias=linear.bias is not None,
+            gather_output=gather_output,
+            device="meta",
+        )
+
+    def row(linear: nn.Linear) -> nn.Module:
+        return RowParallelLinear(
+            linear.in_features,
+            linear.out_features,
+            bias=linear.bias is not None,
+            input_is_parallel=True,
+            device="meta",
+        )
+
+    for block in (*model.token_refiner.refiner_blocks, *model.transformer_blocks):
+        attn = block.attn
+        if attn.heads % tp_degree:
+            raise ValueError(f"cannot shard {attn.heads} attention heads across tp={tp_degree}")
+        attn.heads //= tp_degree
+        attn.to_q = column(attn.to_q, gather_output=False)
+        attn.to_k = column(attn.to_k, gather_output=False)
+        attn.to_v = column(attn.to_v, gather_output=False)
+        attn.to_out[0] = row(attn.to_out[0])
+        projection = block.ff.net[0].proj
+        block.ff.net[0].proj = SwiGLUProjection(
+            projection.in_features, projection.out_features // 2, tp_degree, tp_rank
+        )
+        block.ff.net[2] = row(block.ff.net[2])
+    for block in model.transformer_blocks:
+        block.adaln_proj.linear = column(block.adaln_proj.linear, gather_output=True)
+    model.context_embedder = column(model.context_embedder, gather_output=True)
+    model.norm_out.linear = column(model.norm_out.linear, gather_output=True)
+
+
+__all__ = [
+    "CudaMiniMaxH3Transformer",
+    "MODALITIES",
+    "RMSNorm",
+    "SwiGLUProjection",
+    "shard_for_tensor_parallel",
+]
