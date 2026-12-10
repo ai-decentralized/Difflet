@@ -74,13 +74,12 @@ Per-seed numbers, the block-level comparison and the communication cost are in t
 
 ## Context parallel on two GPUs
 
-`difflet run --cp-degree 2 --cp-mode ulysses` (or `gather_kv`) runs one request on two GPUs;
-`difflet run` relaunches itself under `torchrun`. From Python, start two processes with
+`difflet run --cp-degree 2 --cp-mode ulysses` (or `gather_kv`, or `ring`) runs one request on two
+GPUs; `difflet run` relaunches itself under `torchrun`. From Python, start two processes with
 `torchrun --nproc_per_node=2` and pass
 `DiffletParallelConfig(tp_degree=1, cp_degree=2, cp_mode="ulysses")`. `difflet serve` refuses
-`--cp-degree`, `--tp-degree` together with it is refused, and ring attention (`--cp-mode ring`) is
-not supported for HunyuanVideo on the CUDA backend yet. Each GPU holds the whole model and runs the
-text encoders, the token refiner and the VAE decode itself.
+`--cp-degree`, and `--tp-degree` together with it is refused. Each GPU holds the whole model and
+runs the text encoders, the token refiner and the VAE decode itself.
 
 - **Split.** Each GPU carries one contiguous half of the video tokens, with their rotary rows,
   through the 20 dual-stream and 40 single-stream blocks; the text stream and its padded-text key
@@ -91,7 +90,12 @@ text encoders, the token refiner and the VAE decode itself.
   (`joint_ulysses_attention`), and each GPU attends the whole `[video | text]` sequence on its
   heads, masking the padded text keys by their count; the text needs no exchange, only the same
   heads. Gather-KV all-gathers the video keys and values and attends each GPU's own queries with
-  the same mask. Both use the same attention kernel as one GPU.
+  the same mask. Both use the same attention kernel as one GPU. Ring keeps each GPU's queries,
+  attends them to its own video keys and values while handing them to the other GPU, then to the
+  other GPU's, with the text's as one more partial whose padded keys are masked by their count,
+  and merges the partials in FP32 by their log-sum-exp (`joint_ring_attention`). Its video
+  partials come from SDPA's flash kernel and leave it in BF16, where one GPU's masked attention
+  runs the memory-efficient kernel, so ring is not bit-identical to one GPU.
 - **Output.** The blocks' output is all-gathered before the output norm and projection, which
   run on every token as on one GPU.
 - **GEMM reductions.** The CP forward keeps the process's
@@ -119,6 +123,25 @@ seeds 0–3 with the prompt above and one with a longer prompt, after a warm-up 
   (the compiled blocks keep the linears and norms eager), and compiled Ulysses and gather-KV each
   equal one GPU compiled on two requests. The median falls from 64.3 s to 39.5 s with Ulysses
   (1.63×) and 40.8 s with gather-KV (1.57×).
+- **Ring.** On the same two cards and requests (code at the ring change), ring misses the
+  accuracy bar on two of the four seeds. The bar, as for Wan's ring: per seed, PSNR against one
+  GPU's video at or above the lower of the documented bf16 noise floor (stock diffusers against
+  itself with its bf16 GEMM reductions flipped: 36.96, 38.55, 37.94 and 43.82 dB on seeds 0–3)
+  and one GPU's own distance from itself when its DiT attention runs SDPA's flash kernel on the
+  valid keys instead of the memory-efficient one with the mask (30.43, 40.01, 43.70 and 40.45 dB);
+  and one transformer forward no further from one GPU than one GPU with FP32 GEMM reductions. Ring
+  scores 33.43, 35.01, 45.70 and 39.14 dB (over [0, 1]; 51.88 dB on the longer prompt, where the
+  flash control scores 52.24 dB): seeds 0 and 2 pass, and seeds 1 and 3 are below the bar by 3.54
+  and 1.31 dB. One forward differs from one GPU's by a relative L1 of 4.10 × 10⁻³, 4.14 × 10⁻³ and
+  7.33 × 10⁻⁴ on the three fixed inputs, 1.5–11% over the FP32-reduction control (3.93 × 10⁻³,
+  4.08 × 10⁻³ and 6.59 × 10⁻⁴) and close to the flash control (3.97 × 10⁻³, 4.02 × 10⁻³ and
+  6.77 × 10⁻⁴), so the forward misses its bar too. Across the seeds ring spreads 33.4–45.7 dB from
+  one GPU, as the kernel swap alone spreads 30.4–43.7 dB: a forward perturbed at that size moves a
+  50-step video by about that much either way. The generation time falls from 69.3 s on one GPU to
+  30.4 s with ring (2.28×; compiled 29.5 s, seed 0's video bit-identical to eager), faster than
+  Ulysses (41.2 s) because its video partials run flash: one GPU attending the valid keys with flash
+  takes 46.5 s.
+  Each card holds 54.7 GiB with ring, about one GPU's 55 GiB.
 
 ## Verified scope
 

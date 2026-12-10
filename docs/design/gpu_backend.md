@@ -153,11 +153,10 @@ rows than at one GPU's 4096, and its CUDA module gives those projections a zero 
 which routes them through cuBLASLt's bias epilogue and one GPU's kernel. FLUX.1-dev's single-stream
 blocks split the joint `[text ‖ image]` sequence evenly instead of carrying the whole text on every
 rank: contiguous blocks in rank order keep one GPU's key order for both modes. A model opts in by
-listing the modes its application runs in `ModelSpec.cp_modes` (Wan, HunyuanVideo 1.5, Qwen-Image
-and FLUX.1-dev: `gather_kv`, `ring`, `ulysses`; HunyuanVideo: `gather_kv`, `ulysses`);
-FLUX.1-dev's single-stream blocks run ring as a plain ring over the joint sequence. `difflet run`
-re-execs itself under `torchrun` for `--cp-degree`; `difflet serve` keeps one GPU per replica and
-refuses it.
+listing the modes its application runs in `ModelSpec.cp_modes` (Wan, HunyuanVideo, HunyuanVideo
+1.5, Qwen-Image and FLUX.1-dev: `gather_kv`, `ring`, `ulysses`); FLUX.1-dev's single-stream blocks
+run ring as a plain ring over the joint sequence. `difflet run` re-execs itself under `torchrun` for
+`--cp-degree`; `difflet serve` keeps one GPU per replica and refuses it.
 
 ## Design choices
 
