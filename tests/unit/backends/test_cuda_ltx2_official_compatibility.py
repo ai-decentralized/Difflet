@@ -6,6 +6,8 @@ import importlib
 import pytest
 import torch
 
+from difflet.pipeline.parallel_config import DiffletParallelConfig
+
 
 def module():
     return importlib.import_module("difflet.backends.cuda.ltx_2.official_compatibility")
@@ -195,6 +197,7 @@ def test_application_prepares_runtime_only_for_opt_in_cuda(profile, device, expe
     torch.nn.Module.__init__(app)
     app.dtype = torch.bfloat16
     app.device = torch.device(device)
+    app.parallel = DiffletParallelConfig(tp_degree=1)
     app._configure({"generation_profile": profile})
     assert len(seen) == expected
 

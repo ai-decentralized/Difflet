@@ -47,6 +47,12 @@ class CudaLtx2Application(GpuApplication):
             raise ValueError(
                 "LTX-2 runs in bfloat16; float32 is only for CPU diagnostics of the default profile"
             )
+        if official and int(self.parallel.tp_degree) > 1:
+            # The profile reproduces the native engine's BF16 rounding; splitting the GEMMs
+            # across GPUs changes it.
+            raise ValueError(
+                "LTX-2 generation_profile='ltx_official_bf16' runs at tp_degree 1 only"
+            )
         if official and self.device.type == "cuda":
             from .official_compatibility import prepare_official_runtime
 
@@ -73,6 +79,7 @@ class CudaLtx2Application(GpuApplication):
             text_seq_len=self.text_seq_len,
             torch_dtype=self.dtype,
             cfg_parallel_enabled=self.parallel.cfg_parallel_enabled,
+            tp_degree=int(self.parallel.tp_degree),
         )
         self.transformer = CudaLtx2TransformerApplication(
             model_path=self.transformer_path,
