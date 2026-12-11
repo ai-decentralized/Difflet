@@ -681,8 +681,10 @@ def _apply_backend_flags(args: argparse.Namespace) -> None:
             )
             raise SystemExit(2)
     attention = getattr(args, "attention", None)
+    # Normalised as resolve_platform_name does: DIFFLET_BACKEND=NEURON is the neuron backend.
+    named = (backend or os.environ.get("DIFFLET_BACKEND") or "").strip().lower()
     if attention == "const-max":
-        if (backend or os.environ.get("DIFFLET_BACKEND")) != "neuron":
+        if named != "neuron":
             print("Error: --attention const-max runs on the neuron backend only "
                   "(pass --backend neuron).", file=sys.stderr)
             raise SystemExit(2)
@@ -690,7 +692,7 @@ def _apply_backend_flags(args: argparse.Namespace) -> None:
             print(f"Error: --attention const-max has no const-max table for {model_id!r}; "
                   f"models with one: {', '.join(sorted(CONSTMAX_MODELS))}.", file=sys.stderr)
             raise SystemExit(2)
-    if attention == "mx_attention" and (backend or os.environ.get("DIFFLET_BACKEND")) != "neuron":
+    if attention == "mx_attention" and named != "neuron":
         # Its other refusals (trn3 and compile mode, a model with MXFP8 target layers, no ring or
         # Ulysses CP) are validate_quant's, beside --quant's.
         print("Error: --attention mx_attention runs on the neuron backend only "

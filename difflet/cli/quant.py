@@ -119,8 +119,8 @@ def validate_quant(args: argparse.Namespace) -> None:
 
 
 def _validate_mxfp8_launch(args: argparse.Namespace, flag: str) -> None:
-    backend = getattr(args, "backend", None) or os.environ.get("DIFFLET_BACKEND")
-    if backend != "neuron":
+    backend = getattr(args, "backend", None) or os.environ.get("DIFFLET_BACKEND") or ""
+    if backend.strip().lower() != "neuron":  # as resolve_platform_name normalises it
         _fail(f"{flag} runs on the PyTorch-native neuron backend only (pass --backend neuron).")
     model_id = getattr(args, "model_id", None)
     if model_id not in QUANT_MODELS:
