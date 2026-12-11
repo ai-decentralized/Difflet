@@ -141,6 +141,17 @@ def resolve_cp_degree(name: str, config: Any, parallel: Any) -> Any:
     return config
 
 
+def check_against_parallel(name: str, config: Any, parallel: Any) -> Any:
+    """``config`` (``resolve_cp_degree``'s copy) once it and ``parallel`` describe one topology:
+    tp, the CFG and SP flags, the CP group. The mesh carries no SP flag (``MeshSpec`` drops it),
+    so the module is the only place SP takes effect: a config without it would build the dense
+    model under an SP launch, and one with it would shard where the caller asked for none."""
+    check_tp_matches(name, config, parallel)
+    check_flag_matches(name, config, parallel, "cfg_parallel_enabled")
+    check_flag_matches(name, config, parallel, "sp_enabled")
+    return resolve_cp_degree(name, config, parallel)
+
+
 def require_bf16_on_device(model: str, device_type: str, dtype: Any) -> None:
     """Decision D42: the neuron TP linears all-reduce in the activation dtype, which was
     checked against NxD for bf16 only, so no other dtype reaches the device unexamined."""
@@ -195,6 +206,7 @@ def truncated_block_prefixes(config: Any, block_prefix: str) -> tuple[str, ...]:
 
 __all__ = [
     "FP8_PLATFORMS",
+    "check_against_parallel",
     "check_cp_enabled",
     "check_cp_mode",
     "check_cp_split",

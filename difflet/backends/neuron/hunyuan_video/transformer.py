@@ -70,10 +70,8 @@ from difflet.backends.neuron.core.checkpoint import (
     single_block_proj_out_slices,
 )
 from difflet.backends.neuron.core.config_checks import (
-    check_flag_matches,
-    check_tp_matches,
+    check_against_parallel,
     require_bf16_on_device,
-    resolve_cp_degree,
     truncated_block_prefixes,
 )
 from difflet.backends.neuron.hunyuan_video.config import NeuronHunyuanVideoConfig
@@ -176,15 +174,7 @@ class NeuronHunyuanVideoTransformerApplication(TorchNeuronApplicationBase):
                 f"{type(self).__name__} takes either config or config overrides, not both; "
                 f"got config and {sorted(overrides)}"
             )
-        name = "NeuronHunyuanVideoConfig"
-        check_tp_matches(name, config, self.parallel)
-        check_flag_matches(name, config, self.parallel, "cfg_parallel_enabled")
-        # The mesh carries no SP flag (MeshSpec drops it), so the module is the only place SP
-        # takes effect.
-        check_flag_matches(name, config, self.parallel, "sp_enabled")
-        # The port calls init_parallel_mesh(config) again under CP: a no-op only when the
-        # config and the parallel config describe the same mesh.
-        config = resolve_cp_degree(name, config, self.parallel)
+        config = check_against_parallel("NeuronHunyuanVideoConfig", config, self.parallel)
         config.validate()
         require_bf16_on_device("HunyuanVideo", self.device.type, self.dtype)
         self.config = config

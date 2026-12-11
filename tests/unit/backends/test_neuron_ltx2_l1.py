@@ -162,6 +162,12 @@ def test_application_refuses_a_disagreeing_parallel_config(tiny):
             model_path=tiny.transformer, config=tiny_ltx2_config(),
             parallel=DiffletParallelConfig(cfg_parallel_enabled=True), dtype=torch.float32,
             device="cpu")
+    # An SP launch is refused as unsupported, not as a flag the config lacks.
+    with pytest.raises(NotImplementedError, match="no sequence parallelism"):
+        NeuronLtx2TransformerApplication(
+            model_path=tiny.transformer, config=tiny_ltx2_config(),
+            parallel=DiffletParallelConfig(sp_enabled=True), dtype=torch.float32,
+            device="cpu")
 
 
 def test_checkpoint_key_strips_the_wrapper_prefix():

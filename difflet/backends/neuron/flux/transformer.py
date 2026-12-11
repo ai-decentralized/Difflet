@@ -31,6 +31,7 @@ from difflet.backends.neuron.core.checkpoint import (
     single_block_proj_out_key,
     single_block_proj_out_slices,
 )
+from difflet.backends.neuron.core.config_checks import check_against_parallel
 from difflet.backends.neuron.flux.config import NeuronFluxConfig
 
 
@@ -73,10 +74,8 @@ class NeuronFluxTransformerApplication(TorchNeuronApplicationBase):
         super().__init__(model_path=model_path, parallel=parallel, dtype=dtype,
                          exec_mode=exec_mode, device=device, **kwargs)
         config.torch_dtype = self.dtype
+        config = check_against_parallel("NeuronFluxConfig", config, self.parallel)
         config.validate()
-        if int(config.tp_degree) != int(self.parallel.tp_degree):
-            raise ValueError(f"NeuronFluxConfig has tp_degree={config.tp_degree} but the parallel "
-                             f"config has tp_degree={self.parallel.tp_degree}")
         self.config = config
         self._rotary: dict[tuple, torch.Tensor] = {}
 

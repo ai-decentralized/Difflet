@@ -27,6 +27,8 @@ from pathlib import Path
 import torch
 
 from difflet.backends.neuron.core.config_checks import (
+    check_cp_enabled,
+    check_cp_mode,
     check_even_split,
     check_heads_divide_tp,
     check_layer_count,
@@ -216,11 +218,9 @@ class NeuronLtx2Config:
                 f"application; unsupported: dp_degree={self.dp_degree} (data parallelism runs "
                 "as separate replicas)"
             )
-        if self.cp_mode not in ("gather_kv", "ulysses", "ring"):
-            raise ValueError(f"unknown cp_mode {self.cp_mode!r}")
+        check_cp_mode(self.cp_mode)
         cp = None if self.cp_degree is None else int(self.cp_degree)
-        if cp is not None and cp > 1 and not self.context_parallel_enabled:
-            raise ValueError(f"cp_degree={cp} needs context_parallel_enabled=True")
+        check_cp_enabled(cp, self.context_parallel_enabled)
         if self.context_parallel_enabled:
             if self.cp_mode == "ring":
                 raise NotImplementedError(

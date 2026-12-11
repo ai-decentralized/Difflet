@@ -179,6 +179,13 @@ def test_transformer_application_matches_its_config_to_the_mesh(tiny):
     with pytest.raises(ValueError, match="cp_degree=4 but the parallel config has cp_degree=2"):
         make(DiffletParallelConfig(tp_degree=2, cp_degree=2), tp_degree=2,
              context_parallel_enabled=True, cp_degree=4)
+    # The module takes both flags from the config alone (the mesh carries no SP flag), so the
+    # config must say what the launch says.
+    with pytest.raises(ValueError, match="sp_enabled=False but .* sp_enabled=True"):
+        make(DiffletParallelConfig(tp_degree=2, sp_enabled=True), tp_degree=2)
+    with pytest.raises(ValueError,
+                       match="cfg_parallel_enabled=True but .* cfg_parallel_enabled=False"):
+        make(DiffletParallelConfig(tp_degree=2), tp_degree=2, cfg_parallel_enabled=True)
     app = make(cp2, tp_degree=2, context_parallel_enabled=True, cp_mode="ulysses")
     assert app.config.cp_degree == 2  # filled from the parallel config, on a copy
     # The 4 heads at tp1 x cp4 Ulysses: 4 % 4 == 0 fits; tp2 x cp4 would not (8 ranks).
