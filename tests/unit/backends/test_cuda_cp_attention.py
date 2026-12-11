@@ -87,6 +87,60 @@ def _check_joint_ulysses_head_blocks(rank, cp):
     _check_joint_ulysses(rank, cp, heads=8)
 
 
+def _check_joint_ulysses_text_first(rank, cp):
+    # text_first attends one process's [text ‖ image] (Qwen-Image's order): on every rank's
+    # heads the same attention call, so the same bits, with and without a padded text row.
+    s_txt = 5
+    q_img, k_img, v_img = _bhsd(S, seed=1, heads=8)
+    q_txt, k_txt, v_txt = _bhsd(s_txt, seed=2, heads=8)
+    q, k, v = (torch.cat(p, dim=2) for p in ((q_txt, q_img), (k_txt, k_img), (v_txt, v_img)))
+    keys = torch.arange(s_txt + S)
+    for valid in (None, torch.tensor([s_txt - 2, s_txt])):
+        mask = None
+        if valid is not None:
+            # The padding sits between the text and the image in this order.
+            mask = ((keys < valid.view(-1, 1)) | (keys >= s_txt)).view(B, 1, 1, -1)
+        ref = A.attention(q, k, v, scale=SCALE, attention_mask=mask)
+        img, txt = A.joint_ulysses_attention(
+            _shard(q_img, rank, cp),
+            q_txt,
+            _shard(k_img, rank, cp),
+            _shard(v_img, rank, cp),
+            k_txt,
+            v_txt,
+            scale=SCALE,
+            key_valid_len=None if valid is None else S + valid,
+            text_first=True,
+        )
+        assert torch.equal(img, _shard(ref[:, :, s_txt:], rank, cp))
+        assert torch.equal(txt, ref[:, :, :s_txt])
+
+
+def _check_ulysses_blocks_large_enough_for_flash(rank, cp):
+    # Both ops ask _unsplit_heads with the whole sequence (the joint one: image and text) and
+    # pipeline only blocks with at least that many heads on each rank; here every head at once.
+    asked, used = [], []
+    pipelined = A._ulysses_head_blocks
+
+    def unsplit(batch, seq_len, device):
+        asked.append((batch, seq_len))
+        return 8 // cp
+
+    def spy(*args, blocks, **kwargs):
+        used.append(blocks)
+        return pipelined(*args, blocks=blocks, **kwargs)
+
+    real = A._unsplit_heads
+    A._unsplit_heads, A._ulysses_head_blocks = unsplit, spy
+    try:
+        _check_ulysses_head_blocks(rank, cp)
+        _check_joint_ulysses(rank, cp, heads=8)
+    finally:
+        A._unsplit_heads, A._ulysses_head_blocks = real, pipelined
+    assert asked == [(B, S), (B, S + 5)]
+    assert used == [1, 1]
+
+
 def _check_gather_kv(rank, cp):
     # The models' route: stack this rank's K,V, gather the sequence over the CP group, attend.
     q, k, v = _bhsd(S, seed=3)
@@ -120,6 +174,8 @@ CHECKS = {
     "ulysses_head_blocks": _check_ulysses_head_blocks,
     "joint_ulysses_padded_text": _check_joint_ulysses,
     "joint_ulysses_head_blocks": _check_joint_ulysses_head_blocks,
+    "joint_ulysses_text_first": _check_joint_ulysses_text_first,
+    "ulysses_blocks_large_enough_for_flash": _check_ulysses_blocks_large_enough_for_flash,
     "gather_kv": _check_gather_kv,
     "uneven_heads_refused": _check_uneven_heads_refused,
 }

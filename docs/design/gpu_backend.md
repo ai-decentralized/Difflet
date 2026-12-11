@@ -128,15 +128,21 @@ all-gathers K and V) implemented; ring attention still raises. Two cards without
 peer-to-peer exchange through host memory, so `ulysses_attention` sends the heads in blocks
 (`ULYSSES_HEAD_BLOCKS`): one block's exchange runs while the previous block attends, on a
 high-priority NCCL stream for the cp group so the exchange is not queued behind the attention
-kernels it overlaps. A CP rank's GEMMs see 1/cp of the rows, and for a skinny GEMM cuBLAS may
-then pick a split-K kernel that sums its partials in BF16, so `GpuComponent` runs a CP forward
-with `allow_bf16_reduced_precision_reduction` off (FP32 partial sums) and restores it after; with
-it, Wan's CP frames are bit-identical to one GPU's. A component whose replicated GEMMs (computed
-whole on every rank) one GPU reduces in BF16 sets `cp_fp32_gemm_reductions = False` and keeps one
-GPU's setting instead: HunyuanVideo 1.5's token refiner and text stream are such GEMMs. A model
-opts in by listing the modes its application runs in `ModelSpec.cp_modes` (Wan and HunyuanVideo
-1.5: `gather_kv`, `ulysses`). `difflet run` re-execs itself under `torchrun` for `--cp-degree`;
-`difflet serve` keeps one GPU per replica and refuses it.
+kernels it overlaps. A block keeps enough heads that torch's flash kernel does not split its keys
+(it does below `0.8 × 2 × SMs` query tiles per call, and sums the splits in another order than one
+GPU's all-heads call), so a short sequence such as Qwen-Image's 4096 image tokens takes fewer,
+larger blocks. `joint_ulysses_attention` joins the two streams in one GPU's order: `[image ‖ text]`
+by default (HunyuanVideo 1.5), `[text ‖ image]` with `text_first` (Qwen-Image), because the softmax
+over a different key order rounds differently. A CP rank's GEMMs see 1/cp of the rows, and for a
+skinny GEMM cuBLAS may then pick a split-K kernel that sums its partials in BF16, so `GpuComponent`
+runs a CP forward with `allow_bf16_reduced_precision_reduction` off (FP32 partial sums) and
+restores it after; with it, Wan's CP frames are bit-identical to one GPU's. A component whose
+replicated GEMMs (computed whole on every rank) one GPU reduces in BF16 sets
+`cp_fp32_gemm_reductions = False` and keeps one GPU's setting instead: HunyuanVideo 1.5's token
+refiner and text stream are such GEMMs; so is Qwen-Image's text stream. A model opts in by listing
+the modes its application runs in `ModelSpec.cp_modes` (Wan, HunyuanVideo 1.5 and Qwen-Image:
+`gather_kv`, `ulysses`). `difflet run` re-execs itself under `torchrun` for `--cp-degree`; `difflet
+serve` keeps one GPU per replica and refuses it.
 
 ## Design choices
 

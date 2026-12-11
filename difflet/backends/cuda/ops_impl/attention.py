@@ -26,6 +26,8 @@ stream beside a replicated text stream. Gather-KV needs no op here: the gather-K
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
@@ -136,7 +138,8 @@ def joint_ring_attention(*args, **kwargs):
 #: How many head blocks ``ulysses_attention`` pipelines its exchange in: the all-to-alls of one
 #: block run on the communicator's stream while the previous block attends, so on cards without
 #: NVLink most of the exchange hides behind attention. Fewer blocks when the head count does not
-#: split evenly (``_head_blocks``).
+#: split evenly, or when a block's attention would be small enough for flash to split its keys
+#: (``_head_blocks``).
 ULYSSES_HEAD_BLOCKS = 4
 
 
@@ -172,22 +175,43 @@ def _check_ulysses_heads(heads: int, cp: int) -> None:
         )
 
 
-def _head_blocks(heads: int, cp: int) -> int:
+def _unsplit_heads(batch: int, seq_len: int, device: torch.device) -> int:
+    """The fewest heads one attention call over ``seq_len`` queries and keys needs for torch's
+    flash kernel to keep each head's keys in one split.
+
+    Flash splits the keys of a call whose ``batch * heads * ceil(seq_len / 64)`` query tiles
+    fill less than 0.8 of twice the SM count (its ``num_splits`` heuristic), and sums the
+    splits in a different order from one pass. One GPU attends every head in one call, a
+    Ulysses rank a block of a few, so a block below this count rounds differently from one GPU:
+    Qwen-Image at 1024x1024 (4096 image tokens and the prompt) on a 188-SM card splits with 4
+    heads and not with 5. 1 off CUDA."""
+    if device.type != "cuda":
+        return 1
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    return math.ceil(0.8 * 2 * sms / (batch * math.ceil(seq_len / 64)))
+
+
+def _head_blocks(heads: int, cp: int, min_heads: int = 1) -> int:
     """The most head blocks, up to ``ULYSSES_HEAD_BLOCKS``, that each split across ``cp``
-    ranks evenly."""
-    return max(n for n in range(1, ULYSSES_HEAD_BLOCKS + 1) if heads % (n * cp) == 0)
+    ranks evenly and leave each rank at least ``min_heads`` heads per block (one block when
+    none does)."""
+    fits = [
+        n
+        for n in range(1, ULYSSES_HEAD_BLOCKS + 1)
+        if heads % (n * cp) == 0 and heads // (n * cp) >= min_heads
+    ]
+    return max(fits, default=1)
 
 
-def _ulysses_head_blocks(q, k, v, attend, *, group, cp: int):
+def _ulysses_head_blocks(q, k, v, attend, *, group, cp: int, blocks: int):
     """The pipelined Ulysses swap around ``attend``.
 
-    ``q, k, v``: ``[B, H, S/cp, d]``. The heads go through in blocks (``_head_blocks``): every
-    block's q, k and v exchange is started up front and runs in order on the communicator's
-    stream; ``attend(index, q, k, v)`` gets block ``index`` as ``[B, H_block/cp, S, d]`` as
-    soon as its exchange is done, and its ``[B, H_block/cp, S, d]`` result starts back right
-    after. Returns ``[B, H, S/cp, d]``.
+    ``q, k, v``: ``[B, H, S/cp, d]``. The heads go through in ``blocks`` blocks
+    (``_head_blocks``): every block's q, k and v exchange is started up front and runs in order
+    on the communicator's stream; ``attend(index, q, k, v)`` gets block ``index`` as
+    ``[B, H_block/cp, S, d]`` as soon as its exchange is done, and its ``[B, H_block/cp, S, d]``
+    result starts back right after. Returns ``[B, H, S/cp, d]``.
     """
-    blocks = _head_blocks(q.shape[1], cp)
     exchanges = [
         [_AllToAll(t, split_dim=1, concat_dim=2, group=group, parts=cp) for t in block]
         for block in zip(q.chunk(blocks, dim=1), k.chunk(blocks, dim=1), v.chunk(blocks, dim=1))
@@ -218,14 +242,16 @@ def ulysses_attention(q, k, v, *, scale: float, causal: bool = False):
     The heads go through in blocks (``ULYSSES_HEAD_BLOCKS``): every block's q, k and v exchange
     is started up front and runs in order on the communicator's stream, each block attends as
     soon as its own exchange is done, and its output exchange starts right after. Attention is
-    per head, so the blocks give the same result as one exchange of all heads.
+    per head, so the blocks give the same result as one exchange of all heads, as long as each
+    block has enough heads that flash does not split its keys (``_unsplit_heads``).
     """
     if causal:
         raise NotImplementedError("ulysses_attention supports non-causal attention only")
     cp = get_mesh_spec().cp
     if cp == 1:
         return attention(q, k, v, scale=scale)
-    _check_ulysses_heads(q.shape[1], cp)
+    batch, heads, local_len = q.shape[:3]
+    _check_ulysses_heads(heads, cp)
     return _ulysses_head_blocks(
         q,
         k,
@@ -233,24 +259,35 @@ def ulysses_attention(q, k, v, *, scale: float, causal: bool = False):
         lambda _index, q, k, v: attention(q, k, v, scale=scale),
         group=get_cp_group(),
         cp=cp,
+        blocks=_head_blocks(heads, cp, _unsplit_heads(batch, local_len * cp, q.device)),
     )
 
 
-def _joint_attention(q_img, q_txt, image_k, image_v, text_k, text_v, *, scale, key_valid_len):
-    """One attention over ``[image ‖ text]`` on matching heads, split back into the two
-    streams. ``key_valid_len`` masks keys at index ``>= key_valid_len[b]`` for every query."""
-    q = torch.cat([q_img, q_txt], dim=2)
-    k = torch.cat([image_k, text_k], dim=2)
-    v = torch.cat([image_v, text_v], dim=2)
+def _joint_attention(
+    q_img, q_txt, image_k, image_v, text_k, text_v, *, scale, key_valid_len, text_first
+):
+    """One attention over ``[image ‖ text]`` (``[text ‖ image]`` with ``text_first``) on
+    matching heads, split back into the two streams. ``key_valid_len`` counts the valid keys
+    in ``[image ‖ text]`` order: keys past it are masked for every query, which in the
+    text-first order are the text's padding, between the text and the image."""
+    streams = [(q_img, image_k, image_v), (q_txt, text_k, text_v)]
+    if text_first:
+        streams.reverse()
+    q, k, v = (torch.cat(parts, dim=2) for parts in zip(*streams))
     mask = None
     if key_valid_len is not None:
         # The same keys are padding for every head and query, so a [B, 1, 1, S] mask that SDPA
         # broadcasts says it all; the bounds form would build a [B*H, S, S] one.
         keys = torch.arange(k.shape[2], device=k.device)
-        mask = keys < key_valid_len.to(k.device).view(-1, 1, 1, 1)
+        count = key_valid_len.to(k.device).view(-1, 1, 1, 1)
+        if text_first:
+            mask = (keys < count - image_k.shape[2]) | (keys >= text_k.shape[2])
+        else:
+            mask = keys < count
     out = attention(q, k, v, scale=scale, attention_mask=mask)
-    s_img = q_img.shape[2]
-    return out[:, :, :s_img], out[:, :, s_img:]
+    first = streams[0][0].shape[2]
+    lead, rest = out[:, :, :first], out[:, :, first:]
+    return (rest, lead) if text_first else (lead, rest)
 
 
 def joint_ulysses_attention(
@@ -264,6 +301,7 @@ def joint_ulysses_attention(
     scale: float,
     causal: bool = False,
     key_valid_len=None,
+    text_first: bool = False,
 ):
     """Ulysses context-parallel joint (text + image) attention: image sharded, text replicated.
 
@@ -281,9 +319,13 @@ def joint_ulysses_attention(
     sequence shard, and the text rows are all-gathered over heads, restoring the replication
     callers expect.
 
+    ``text_first`` attends ``[text ‖ image]`` instead, for a model whose one-GPU attention
+    joins the streams in that order (Qwen-Image): the softmax then sums every query's keys in
+    one GPU's order, so the result matches one GPU's bit for bit, not only up to rounding.
+
     ``key_valid_len`` (int ``[B]`` or None): valid keys per batch row in the joint
-    ``[image_full ‖ text]`` order, for a right-padded text stream (HunyuanVideo); keys at index
-    ``>= key_valid_len[b]`` are masked for every query. Non-causal only, as
+    ``[image_full ‖ text]`` order (with ``text_first`` too), for a right-padded text stream;
+    the text keys past it are masked for every query. Non-causal only, as
     ``ulysses_attention``.
     """
     if causal:
@@ -291,16 +333,25 @@ def joint_ulysses_attention(
 
     def joint(q_img, q_txt, k_img, v_img, k_txt, v_txt):
         return _joint_attention(
-            q_img, q_txt, k_img, v_img, k_txt, v_txt, scale=scale, key_valid_len=key_valid_len
+            q_img,
+            q_txt,
+            k_img,
+            v_img,
+            k_txt,
+            v_txt,
+            scale=scale,
+            key_valid_len=key_valid_len,
+            text_first=text_first,
         )
 
     cp = get_mesh_spec().cp
     if cp == 1:
         return joint(q_img, q_txt, image_k, image_v, text_k, text_v)
-    heads = q_img.shape[1]
+    batch, heads, local_len = q_img.shape[:3]
     _check_ulysses_heads(heads, cp)
     group = get_cp_group()
-    blocks = _head_blocks(heads, cp)
+    seq_len = local_len * cp + q_txt.shape[2]
+    blocks = _head_blocks(heads, cp, _unsplit_heads(batch, seq_len, q_img.device))
     local = heads // (blocks * cp)  # the heads of each block that attend on this rank
     start = dist.get_rank(group) * local
     text = [
@@ -317,13 +368,15 @@ def joint_ulysses_attention(
         text_out.append(txt_out)
         return img_out
 
-    img_out = _ulysses_head_blocks(q_img, image_k, image_v, attend, group=group, cp=cp)
+    img_out = _ulysses_head_blocks(
+        q_img, image_k, image_v, attend, group=group, cp=cp, blocks=blocks
+    )
     # Every rank's [B, blocks * local, S_txt, d], stacked in group-rank order; block b's heads
     # are rank 0's local ones, then rank 1's, and so on.
     gathered = gather_from_tensor_model_parallel_region_with_dim(
         torch.cat(text_out, dim=1).unsqueeze(0), 0, process_group=group
     )
-    batch, s_txt, dim = q_txt.shape[0], q_txt.shape[2], q_txt.shape[3]
+    s_txt, dim = q_txt.shape[2], q_txt.shape[3]
     txt_out = (
         gathered.view(cp, batch, blocks, local, s_txt, dim)
         .permute(1, 2, 0, 3, 4, 5)

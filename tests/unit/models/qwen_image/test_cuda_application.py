@@ -203,3 +203,32 @@ def test_cuda_pipeline_has_no_teacache_controller_by_default(tmp_path):
     app = _build(tmp_path, load_text_encoder=False, load_vae=False)
     app.load_companions()
     assert app.pipeline.teacache_controller is None
+
+
+def test_the_application_builds_the_transformer_on_the_parallel_configs_cp_mesh(tmp_path):
+    import json
+
+    from difflet.pipeline.parallel_mesh import MeshSpec
+
+    tiny = dict(
+        patch_size=2,
+        in_channels=16,
+        out_channels=4,
+        num_layers=1,
+        attention_head_dim=32,
+        num_attention_heads=2,
+        joint_attention_dim=64,
+        guidance_embeds=False,
+        axes_dims_rope=[8, 12, 12],
+    )
+    (tmp_path / "transformer").mkdir()
+    (tmp_path / "transformer" / "config.json").write_text(json.dumps(tiny))
+    app = create_gpu_application(
+        "qwen_image",
+        model_path=str(tmp_path),
+        parallel=DiffletParallelConfig(tp_degree=1, cp_degree=2, cp_mode="ulysses"),
+        dtype="bf16",
+        shape={"height": 64, "width": 64},
+    )
+    assert (app.config.context_parallel_enabled, app.config.cp_mode) == (True, "ulysses")
+    assert app.transformer.config == MeshSpec(cp=2, tp=1)

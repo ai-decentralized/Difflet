@@ -8,7 +8,8 @@ against diffusers and its speed are from one A100 80 GB (SXM4); its DiT parity, 
 staged-CLI, `--dp 2`, `--cfg-parallel` and HTTP cells, its fused-against-unfused comparison and
 Wan 2.2's checks with the fused eager blocks are from H200s. The video models' `--dp 2` and
 `serve --dp-degree 2` tables are from two H200 141 GB, and from two B200 180 GB for MiniMax-H3.
-Wan's context parallelism is from two RTX PRO 6000 Server Edition cards on PCIe.
+Wan's and Qwen-Image's context parallelism are from two RTX PRO 6000 Server Edition cards on
+PCIe.
 FLUX.1-dev's tensor-parallel numbers are from four RTX PRO 6000 Server Edition cards on
 one host (PCIe through the host bridge, NCCL peer-to-peer, no NVLink), torch 2.11.0+cu128.
 
@@ -30,7 +31,7 @@ Statuses: **PASS** (ran end to end) / **LIMIT** (works with a documented constra
 | `serve --dp-degree 2` | PASS | PASS on 2 × A100 | PASS on 2 × H200, frames bit-identical, 1.97× | PASS on 2 × H200, frames bit-identical, 1.99× |
 | `--cfg-parallel` (2 GPUs) | N/A: one pass per step | N/A: guidance-distilled | PASS, bit-identical | PASS, bit-identical |
 | `--dp` × `--cfg-parallel` | N/A | N/A | NOT MEASURED (needs 4 GPUs) | NOT MEASURED |
-| `--cp-degree 2`, ulysses / gather_kv | N/A: refused | N/A: refused | PASS, bit-identical, 1.83× at 81 frames | PASS, bit-identical, 1.83× at 81 frames |
+| `--cp-degree 2`, ulysses / gather_kv | PASS, bit-identical, 1.27× (gather_kv) at 1024×1024 | N/A: refused | PASS, bit-identical, 1.83× at 81 frames | PASS, bit-identical, 1.83× at 81 frames |
 | `--cp-mode ring`, CP × `--cfg-parallel` | N/A: refused | N/A: refused | N/A: refused | N/A: refused |
 | TP, `--sp` | N/A: refused | PASS on 2 GPUs (and 4) | N/A: refused | N/A: refused |
 
@@ -227,6 +228,50 @@ peer-to-peer access; with `NCCL_P2P_DISABLE=1` (exchanges through host memory) W
 change. Ulysses sends the heads in four blocks, so one block's all-to-all overlaps the previous
 block's attention: 37 ms per 81-frame attention call against 48 ms in one block. Gather-KV
 measured 1.38× at 81 frames on the cards without peer-to-peer, before the same change.
+
+## Context parallelism for Qwen-Image
+
+`difflet run --cp-degree 2 --cp-mode gather_kv` (or `ulysses`) runs one image on two GPUs under
+`torchrun`, each carrying half of the image tokens (2048 of 4096 at 1024×1024) through the 60
+blocks with the whole prompt. Both modes attend in one GPU's `[text ‖ image]` order, and the image
+rows are all-gathered before `norm_out`, so the output norm and projection see every token as on
+one GPU. Each card keeps the whole model. Eager, BF16, torch 2.11.0+cu128, two RTX PRO 6000 Server
+Edition cards on PCIe Gen5 with peer-to-peer access (no NVLink).
+
+Accuracy, against one GPU at the same seed (50 steps, seeds 0–3, four prompts, one asking for
+rendered text):
+
+- 1024×1024 and 928×1664: every image pixel- and PNG-byte-identical in both modes (16 of 16
+  requests).
+- One DiT forward (37 valid prompt tokens, timesteps 0.95 and 0.4): equal at blocks 0, 1, 30 and
+  59 and at the output, in both modes. All-gathering after `proj_out` instead changes the output;
+  FP32 GEMM reductions (Wan's CP setting) do not, in either mode.
+
+Ulysses sends its heads in pipelined blocks. Four blocks left three of Qwen-Image's 24 heads per
+rank in each attention call, few enough at 4133 keys that torch's flash kernel split the keys and
+summed the splits in another order than one GPU's 24-head call: the images were 30.8–54.0 dB
+from one GPU's. A block now keeps enough heads that flash does not split it (two blocks of six
+here); the video models' longer sequences keep four blocks.
+
+| Shape, steps | One GPU | `--cp-mode gather_kv` | `--cp-mode ulysses` |
+|---|---|---|---|
+| 1024×1024, 50 | 16.7 s | 13.2 s (1.27×) | 14.1 s (1.18×) |
+| 928×1664, 50 | 25.5 s | 17.9 s (1.42×) | 18.7 s (1.36×) |
+| 1024×1024, 50, `--torch-compile` | 12.7 s | 11.0 s (1.15×) | 11.9 s (1.07×) |
+
+Each time is the median of three requests after a warm-up request. Compiled CP images are not
+bit-identical to one GPU's compiled images (each rank compiles its blocks for half the tokens):
+31.1–53.9 dB.
+
+CP shortens a Qwen-Image request less than a video request. At 1024×1024 one DiT forward takes
+324.8 ms on one GPU, 257.1 ms with gather-KV and 278.5 ms with Ulysses. Half of the image rows
+still take 68% of one GPU's GEMM time (130.6 of 192.1 ms), so even a free exchange would give
+about 1.66× at most, and the short sequence leaves little attention for the exchange to hide
+behind. NCCL moves about 14 GB/s each way between these two cards, where a copy-engine transfer
+moves 46.5 GB/s each way at once; `NCCL_P2P_USE_CUDA_MEMCPY=1` made the all-gather 2.3× faster on
+its own but hung the model's run. The forward's speedup grows with the shape: 1.44× (gather-KV) at
+928×1664, 1.56× (gather-KV) and 1.59× (Ulysses) at 2048×2048. For throughput rather than one
+image's latency, two replicas (`--dp 2`) use the two cards better.
 
 ## Remaining qualification
 

@@ -184,9 +184,9 @@ scripts/cpu-gate.sh                              # CPU-host gate (no SDK, no GPU
 
 What the GPU flow supports: one request shape per process; data-parallel replicas (`--dp`,
 `serve --dp-degree`, one GPU each); CFG-parallel for Wan and HunyuanVideo 1.5, context
-parallelism (`--cp-mode ulysses` or `gather_kv`) for Wan and HunyuanVideo 1.5, and tensor
-parallelism with Megatron sequence parallelism inside the TP group (`--tp-degree 2`, 4 or 8,
-`--sp`) for FLUX.1-dev (`difflet run` only). Refused with a message naming the option: tensor
+parallelism (`--cp-mode ulysses` or `gather_kv`) for Wan, HunyuanVideo 1.5 and Qwen-Image, and
+tensor parallelism with Megatron sequence parallelism inside the TP group (`--tp-degree 2`, 4 or
+8, `--sp`) for FLUX.1-dev (`difflet run` only). Refused with a message naming the option: tensor
 parallelism for a model whose spec lists no `tp_degrees` or at a degree it does not list, `--sp`
 for a model that does not accept it or at a shape whose image tokens the degree does not divide,
 context parallelism for a model whose spec lists no `cp_modes` and ring attention, CP together
@@ -195,7 +195,8 @@ with `--cfg-parallel`, bucketed `--shapes`, TeaCache except Qwen-Image's probe-f
 in its `ModelSpec.tp_degrees` (and `accepts_sequence_parallel` for SP) and loading its checkpoint
 through `GpuComponent.get_state_dict`, which keeps each rank's shards; adding CP means listing its
 modes in its `ModelSpec.cp_modes` (a joint text + image attention takes
-`joint_ulysses_attention`). The model files already express both through `difflet.ops`.
+`joint_ulysses_attention`, with `text_first=True` when one GPU joins the streams as `[text ‖
+image]`). The model files already express both through `difflet.ops`.
 
 Design points worth knowing:
 
