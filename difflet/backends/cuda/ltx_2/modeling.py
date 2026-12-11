@@ -117,11 +117,14 @@ def shard_blocks(transformer: nn.Module, tp: int) -> None:
         )
 
     def row(linear: nn.Linear) -> nn.Module:
+        # The GPU layers sum the partials in the activation dtype, BF16, as Trainium's LTX-2
+        # does by default.
         return RowParallelLinear(
             linear.in_features,
             linear.out_features,
             bias=linear.bias is not None,
             input_is_parallel=True,
+            reduce_dtype=torch.bfloat16,
         )
 
     for block in transformer.transformer_blocks:
