@@ -1,0 +1,47 @@
+Difflet on Amazon EKS. It serves diffusion image and video models on AWS Trainium2 and Trainium3. You create the cluster and the node group. Marketplace does not. Use a trn2.48xlarge or trn3.48xlarge. Fargate cannot run it.
+
+Image: 709825985650.dkr.ecr.us-east-1.amazonaws.com/yotta-labs/difflet:0.0.3
+
+BEFORE YOU DEPLOY
+- Subscribe in the account that runs the cluster.
+- On-Demand is the default. Spot also works and can be reclaimed. On-Demand quota: Running On-Demand Trn instances, 192 vCPUs. Spot uses the Spot vCPU quota. Root volume 500 GiB.
+- Node AMI type AL2023_x86_64_NEURON. Install the Neuron device plugin. The node must advertise aws.amazon.com/neuron: 16.
+- The first start downloads weights from huggingface.co. Qwen/Qwen-Image and Wan 2.1 need no token. Gated models such as FLUX.1-dev need HF_TOKEN.
+
+ROLES
+aws iam create-role --role-name difflet-eks-cluster --assume-role-policy-document '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"eks.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
+aws iam attach-role-policy --role-name difflet-eks-cluster --policy-arn arn:aws:iam::aws:policy/AmazonEKSClusterPolicy
+aws iam create-role --role-name difflet-eks-node --assume-role-policy-document '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ec2.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
+aws iam attach-role-policy --role-name difflet-eks-node --policy-arn arn:aws:iam::aws:policy/AmazonEKSWorkerNodePolicy
+aws iam attach-role-policy --role-name difflet-eks-node --policy-arn arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly
+aws iam attach-role-policy --role-name difflet-eks-node --policy-arn arn:aws:iam::aws:policy/AmazonEKS_CNI_Policy
+
+CREATE THE CLUSTER
+Use at least two subnets in different Availability Zones. Replace the role ARN and the subnet ids.
+aws eks create-cluster --name difflet --role-arn <cluster-role-arn> --resources-vpc-config subnetIds=<subnet-ids>
+aws eks wait cluster-active --name difflet
+aws eks update-kubeconfig --name difflet
+
+CREATE THE NODE GROUP
+This launches a new instance. It does not adopt an existing ECS instance.
+aws eks create-nodegroup --cluster-name difflet --nodegroup-name trn --node-role <node-role-arn> --subnets <subnet-id> --instance-types trn2.48xlarge --ami-type AL2023_x86_64_NEURON --disk-size 500 --capacity-type ON_DEMAND --scaling-config minSize=1,maxSize=1,desiredSize=1
+For trn3.48xlarge, change --instance-types. For Spot, set --capacity-type SPOT.
+aws eks wait nodegroup-active --cluster-name difflet --nodegroup-name trn
+kubectl get nodes
+
+DEVICE PLUGIN AND DEPLOY
+helm upgrade --install neuron-helm-chart oci://public.ecr.aws/neuron/neuron-helm-chart --namespace kube-system --set npd.enabled=false
+kubectl apply -f eks-difflet.yaml
+kubectl rollout status deploy/difflet-wan21 --timeout=60m
+The manifest puts serve in args. Kubernetes command would replace the entrypoint. It requests aws.amazon.com/neuron: 16 and sets NEURON_RT_VISIBLE_CORES=0-3.
+kubectl logs -f deploy/difflet-wan21
+
+CHECK
+kubectl port-forward svc/difflet-wan21 8091:8091
+Wait for Uvicorn on http://0.0.0.0:8091. The first start can take 20 minutes. Do not use a short health check. A failing startup probe while the weights load is expected.
+curl http://127.0.0.1:8091/ready
+curl -o out.mp4 http://127.0.0.1:8091/v1/videos/sync -F model=Wan-AI/Wan2.1-T2V-14B-Diffusers -F "prompt=a red sailboat on a calm lake" -F num_inference_steps=20 -F height=480 -F width=832 -F num_frames=9
+The response is an MP4. For Qwen/Qwen-Image, POST /v1/chat/completions.
+GET /health: process is up. GET /ready: model is loaded.
+With no arguments the container serves Qwen/Qwen-Image on port 8091 and stays up. The sample manifest serves Wan 2.1 instead.
+Set DIFFLET_API_KEY for /v1. Pass HF_TOKEN and DIFFLET_API_KEY from Secrets Manager. Port 8091 is HTTP inside the VPC. For S3 set DIFFLET_S3_BUCKET and DIFFLET_S3_REGION on the pod role. Do not put AWS keys in the container.

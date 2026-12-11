@@ -1,0 +1,19 @@
+# Marketplace image. Same layers as the image built by Dockerfile.neuron.
+# This file does not reinstall Python or Neuron. Build the tested image first:
+#
+#   docker build -f Dockerfile.neuron -t difflet-neuron .
+#   docker build -f Dockerfile.neuron-market -t difflet-neuron-market .
+#
+# Dockerfile.neuron publishes ENTRYPOINT ["difflet"] and CMD ["--help"].
+# `difflet --help` prints argparse help and exits 0, so the container stops.
+# With no extra arguments this image runs Qwen-Image serve and stays up.
+# Any arguments replace the command below and are passed to difflet.
+
+ARG NEURON_IMAGE=difflet-neuron
+FROM ${NEURON_IMAGE}
+
+# One Trainium chip is four cores. Qwen-Image's default tp is 4.
+ENV NEURON_RT_VISIBLE_CORES=0-3
+EXPOSE 8091
+ENTRYPOINT ["difflet"]
+CMD ["serve", "--model-id", "Qwen/Qwen-Image", "--tp-degree", "4", "--height", "1024", "--width", "1024", "--host", "0.0.0.0", "--port", "8091", "--worker-restart-timeout", "3600"]

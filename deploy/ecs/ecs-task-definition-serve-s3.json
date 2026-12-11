@@ -1,0 +1,204 @@
+{
+  "family": "difflet-qwen-serve-s3",
+  "requiresCompatibilities": [
+    "EC2"
+  ],
+  "networkMode": "bridge",
+  "placementConstraints": [
+    {
+      "type": "memberOf",
+      "expression": "attribute:ecs.instance-type in [trn2.48xlarge, trn3.48xlarge]"
+    }
+  ],
+  "volumes": [
+    {
+      "name": "difflet-cache",
+      "host": {
+        "sourcePath": "/var/lib/difflet-cache"
+      }
+    }
+  ],
+  "containerDefinitions": [
+    {
+      "name": "difflet",
+      "image": "709825985650.dkr.ecr.us-east-1.amazonaws.com/yotta-labs/difflet:0.0.3",
+      "essential": true,
+      "command": [
+        "serve",
+        "--model-id",
+        "Qwen/Qwen-Image",
+        "--tp-degree",
+        "4",
+        "--height",
+        "1024",
+        "--width",
+        "1024",
+        "--port",
+        "8091",
+        "--worker-restart-timeout",
+        "3600"
+      ],
+      "environment": [
+        {
+          "name": "NEURON_RT_VISIBLE_CORES",
+          "value": "0-3"
+        },
+        {
+          "name": "DIFFLET_S3_BUCKET",
+          "value": "YOUR_BUCKET_NAME"
+        },
+        {
+          "name": "DIFFLET_S3_REGION",
+          "value": "us-east-2"
+        }
+      ],
+      "portMappings": [
+        {
+          "containerPort": 8091,
+          "hostPort": 8091,
+          "protocol": "tcp"
+        }
+      ],
+      "memoryReservation": 65536,
+      "mountPoints": [
+        {
+          "sourceVolume": "difflet-cache",
+          "containerPath": "/root/.cache"
+        }
+      ],
+      "linuxParameters": {
+        "devices": [
+          {
+            "hostPath": "/dev/neuron0",
+            "containerPath": "/dev/neuron0",
+            "permissions": [
+              "read",
+              "write"
+            ]
+          },
+          {
+            "hostPath": "/dev/neuron1",
+            "containerPath": "/dev/neuron1",
+            "permissions": [
+              "read",
+              "write"
+            ]
+          },
+          {
+            "hostPath": "/dev/neuron2",
+            "containerPath": "/dev/neuron2",
+            "permissions": [
+              "read",
+              "write"
+            ]
+          },
+          {
+            "hostPath": "/dev/neuron3",
+            "containerPath": "/dev/neuron3",
+            "permissions": [
+              "read",
+              "write"
+            ]
+          },
+          {
+            "hostPath": "/dev/neuron4",
+            "containerPath": "/dev/neuron4",
+            "permissions": [
+              "read",
+              "write"
+            ]
+          },
+          {
+            "hostPath": "/dev/neuron5",
+            "containerPath": "/dev/neuron5",
+            "permissions": [
+              "read",
+              "write"
+            ]
+          },
+          {
+            "hostPath": "/dev/neuron6",
+            "containerPath": "/dev/neuron6",
+            "permissions": [
+              "read",
+              "write"
+            ]
+          },
+          {
+            "hostPath": "/dev/neuron7",
+            "containerPath": "/dev/neuron7",
+            "permissions": [
+              "read",
+              "write"
+            ]
+          },
+          {
+            "hostPath": "/dev/neuron8",
+            "containerPath": "/dev/neuron8",
+            "permissions": [
+              "read",
+              "write"
+            ]
+          },
+          {
+            "hostPath": "/dev/neuron9",
+            "containerPath": "/dev/neuron9",
+            "permissions": [
+              "read",
+              "write"
+            ]
+          },
+          {
+            "hostPath": "/dev/neuron10",
+            "containerPath": "/dev/neuron10",
+            "permissions": [
+              "read",
+              "write"
+            ]
+          },
+          {
+            "hostPath": "/dev/neuron11",
+            "containerPath": "/dev/neuron11",
+            "permissions": [
+              "read",
+              "write"
+            ]
+          },
+          {
+            "hostPath": "/dev/neuron12",
+            "containerPath": "/dev/neuron12",
+            "permissions": [
+              "read",
+              "write"
+            ]
+          },
+          {
+            "hostPath": "/dev/neuron13",
+            "containerPath": "/dev/neuron13",
+            "permissions": [
+              "read",
+              "write"
+            ]
+          },
+          {
+            "hostPath": "/dev/neuron14",
+            "containerPath": "/dev/neuron14",
+            "permissions": [
+              "read",
+              "write"
+            ]
+          },
+          {
+            "hostPath": "/dev/neuron15",
+            "containerPath": "/dev/neuron15",
+            "permissions": [
+              "read",
+              "write"
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "taskRoleArn": "arn:aws:iam::YOUR_ACCOUNT_ID:role/difflet-serve-s3"
+}
