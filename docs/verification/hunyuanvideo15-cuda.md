@@ -37,9 +37,10 @@ must be multiples of 16, and frames `4n+1`. Defaults are 480×848×121, 50 steps
 and 24 fps. Classifier-free guidance runs its two branches one after the other on the same
 GPU, or one branch per GPU with [`--cfg-parallel`](#cfg-parallel-on-two-gpus). Negative
 prompts work through `difflet run --negative-prompt`, `--requests` batches, `--dp` runs, the
-Python API and the server.
+Python API and the server. One request can also run on two GPUs with
+[context parallelism](#context-parallel-on-two-gpus).
 
-Image-to-video, the 720p checkpoints, TP/CP/SP, TeaCache, host VAE, TAEF1 and
+Image-to-video, the 720p checkpoints, TP/SP, ring attention, TeaCache, host VAE, TAEF1 and
 shape buckets are not supported. `difflet run --dp 2 --requests` ran four requests on two
 H200 141 GB, each output identical to the same request on one card, with generation 1.99×
 faster than on one card.
@@ -85,6 +86,51 @@ seeds 0–3, one with a negative prompt. Every video tensor under `--cfg-paralle
 bit-identical to one GPU's. The median generation time of the three requests after the first
 falls from 411.5 s on one GPU to 212.0 s on two (1.94×), prompt encoding and decoding
 included. Not run on a GPU: `--torch-compile` with `--cfg-parallel`.
+
+## Context parallel on two GPUs
+
+`difflet run --cp-degree 2 --cp-mode ulysses` (or `gather_kv`) runs one request on two GPUs;
+`difflet run` relaunches itself under `torchrun`. From Python, start two processes with
+`torchrun --nproc_per_node=2` and pass
+`DiffletParallelConfig(tp_degree=1, cp_degree=2, cp_mode="ulysses")`. `difflet serve` refuses
+`--cp-degree`, and CP together with `--cfg-parallel` is refused. Each GPU holds the whole model
+and runs the text encoders, the token refiner and the VAE decode itself.
+
+- **Split.** Each GPU carries one contiguous half of the video tokens, with their rotary rows,
+  through the 54 blocks; the text context stays whole on both. The video token count
+  (frames × height/16 × width/16 after the VAE) must divide by the CP degree: 480×848×121 has
+  49,290 tokens, so it runs on two GPUs but not on four. Ulysses also needs the 16 attention
+  heads to divide by it.
+- **Attention.** Ulysses exchanges the video queries, keys and values for a head shard with one
+  all-to-all each way, in blocks of heads so the exchange overlaps attention, and each GPU
+  attends the whole `[video | text]` sequence on its heads; the text needs no exchange, only the
+  same heads. Gather-KV all-gathers the video keys and values and attends each GPU's own
+  queries. Both use the same attention kernel as one GPU (cuDNN in eager blocks).
+- **Output.** The blocks' output is all-gathered before the output norm and projection, which
+  run on every token as on one GPU.
+- **GEMM reductions.** The CP forward keeps the process's
+  `allow_bf16_reduced_precision_reduction` setting, as one GPU does. Wan's CP forward turns it
+  off, but here that changes the token refiner's and the text stream's GEMMs, which each GPU
+  computes whole: in a first run the context entering block 0 already differed from one GPU's.
+
+Checked with `difflet run --requests` on two RTX PRO 6000 Blackwell Server Edition 96 GB on
+PCIe (no NVLink), torch 2.11.0 (CUDA 12.8), Diffusers 0.38.0, in eager mode, checkpoint revision
+`286be7ce72277246578a3e3cc2487e95ddae5bcf`: four 480×848×121 requests, 50 steps, guidance 6,
+seeds 0–3, one with a negative prompt.
+
+- **Accuracy.** Every video tensor is bit-identical to one GPU's: the four Ulysses requests and
+  the first two with gather-KV. One transformer forward on fixed inputs, at 33 and 121 frames,
+  also equals one GPU's at the output and at every block checked (0, 1, 27 and 53), video and
+  text streams, in both modes.
+- **Speed.** The median generation time of the three requests after the first falls from
+  405.1 s on one GPU to 245.0 s with Ulysses (1.65×), prompt encoding and decoding included;
+  gather-KV takes 245.6 s. The denoising steps alone go from 7.85 s to 4.66 s each (1.68×).
+- **`--torch-compile`.** Runs, but is not bit-identical to one GPU compiled: each GPU's blocks
+  are compiled for half of the video tokens, and Inductor picks its kernels per shape. One
+  forward differs from one GPU's by rounding at block 0, and the difference grows through the
+  54 blocks, as one GPU's eager and compiled outputs do. On a 480×848×33 request with 4 steps,
+  compiled CP scores PSNR 19.4 dB against one GPU compiled, and one GPU's eager and compiled
+  videos 17.7 dB against each other (over [-1, 1]).
 
 ## Matched comparison with vLLM-Omni
 

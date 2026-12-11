@@ -1,6 +1,8 @@
 """Context-parallel attention on the CUDA backend across real ranks under gloo.
 
-Ulysses and gather-KV at cp=2 and cp=4, in FP32, against attention over the whole sequence. The all-to-all and all-gather are backend-agnostic ``torch.distributed`` calls, so
+Ulysses, joint (image sharded, text replicated) Ulysses and gather-KV at cp=2 and cp=4, in
+FP32, against attention over the whole sequence. The all-to-all and all-gather are
+backend-agnostic ``torch.distributed`` calls, so
 CPU ranks under gloo take the path a ``torchrun`` launch takes on NCCL. Spawned ranks and a
 file rendezvous, as in test_cuda_multirank.py.
 """
@@ -51,6 +53,40 @@ def _check_ulysses_head_blocks(rank, cp):
     torch.testing.assert_close(out, _shard(CPU_A.attention(q, k, v, scale=SCALE), rank, cp))
 
 
+def _check_joint_ulysses(rank, cp, heads=H):
+    s_txt = 5
+    q_img, k_img, v_img = _bhsd(S, seed=1, heads=heads)
+    q_txt, k_txt, v_txt = _bhsd(s_txt, seed=2, heads=heads)
+    # Joint [image ‖ text] count: row 0's text is right-padded by two keys.
+    key_valid_len = S + torch.tensor([s_txt - 2, s_txt], dtype=torch.int32)
+    ref_img, ref_txt = CPU_A.joint_ulysses_attention(
+        q_img, q_txt, k_img, v_img, k_txt, v_txt, scale=SCALE, key_valid_len=key_valid_len
+    )
+    img, txt = A.joint_ulysses_attention(
+        _shard(q_img, rank, cp),
+        q_txt,
+        _shard(k_img, rank, cp),
+        _shard(v_img, rank, cp),
+        k_txt,
+        v_txt,
+        scale=SCALE,
+        key_valid_len=key_valid_len,
+    )
+    torch.testing.assert_close(img, _shard(ref_img, rank, cp))
+    torch.testing.assert_close(txt, ref_txt)
+    # The text stream leaves replicated: every rank holds the same output, bit for bit.
+    every = [torch.empty_like(txt) for _ in range(cp)]
+    dist.all_gather(every, txt.contiguous())
+    assert all(torch.equal(t, every[0]) for t in every)
+
+
+def _check_joint_ulysses_head_blocks(rank, cp):
+    # Eight heads in several pipelined head blocks: the text narrowed on each rank and gathered
+    # back must line up with the image heads of the same block.
+    assert A._head_blocks(8, cp) > 1
+    _check_joint_ulysses(rank, cp, heads=8)
+
+
 def _check_gather_kv(rank, cp):
     # The models' route: stack this rank's K,V, gather the sequence over the CP group, attend.
     q, k, v = _bhsd(S, seed=3)
@@ -74,11 +110,16 @@ def _check_uneven_heads_refused(rank, cp):
     message = rf"head count \({cp + 1}\) divisible by cp_degree \({cp}\)"
     with pytest.raises(ValueError, match=message):
         A.ulysses_attention(x, x, x, scale=SCALE)
+    t = x[:, :, :1]
+    with pytest.raises(ValueError, match=message):
+        A.joint_ulysses_attention(x, t, x, x, t, t, scale=SCALE)
 
 
 CHECKS = {
     "ulysses": _check_ulysses,
     "ulysses_head_blocks": _check_ulysses_head_blocks,
+    "joint_ulysses_padded_text": _check_joint_ulysses,
+    "joint_ulysses_head_blocks": _check_joint_ulysses_head_blocks,
     "gather_kv": _check_gather_kv,
     "uneven_heads_refused": _check_uneven_heads_refused,
 }

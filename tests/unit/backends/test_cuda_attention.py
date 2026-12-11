@@ -106,12 +106,11 @@ def test_cross_attention_forces_tp_flags_off_and_no_causal():
     ("name", "instead"),
     [
         ("ring_attention", "--cp-mode ulysses or gather_kv"),
-        ("joint_ring_attention", "--cp-mode gather_kv"),
-        ("joint_ulysses_attention", "--cp-mode gather_kv"),
+        ("joint_ring_attention", "--cp-mode ulysses or gather_kv"),
     ],
 )
 def test_unimplemented_context_parallel_attention_names_the_mode_to_use(name, instead):
-    # Ring and joint (text + image) Ulysses attention are not implemented on the CUDA backend.
+    # Ring attention is not implemented on the CUDA backend.
     message = f"not implemented on the CUDA backend yet; use {instead}$"
     with pytest.raises(NotImplementedError, match=message):
         getattr(A, name)()
@@ -130,6 +129,23 @@ def cp1_mesh():
 def test_ulysses_at_cp1_is_local_attention(cp1_mesh):
     q, k, v = _qkv()
     assert torch.equal(A.ulysses_attention(q, k, v, scale=0.3), A.attention(q, k, v, scale=0.3))
+
+
+def test_joint_ulysses_at_cp1_masks_padded_text_like_the_cpu_reference(cp1_mesh):
+    q_img, k_img, v_img = _qkv(b=2, s=6, seed=1)
+    q_txt, k_txt, v_txt = _qkv(b=2, s=3, seed=2)
+    key_valid_len = torch.tensor([6 + 1, 6 + 3], dtype=torch.int32)  # row 0: two padded keys
+    args = (q_img, q_txt, k_img, v_img, k_txt, v_txt)
+    out = A.joint_ulysses_attention(*args, scale=0.3, key_valid_len=key_valid_len)
+    ref = CPU_A.joint_ulysses_attention(*args, scale=0.3, key_valid_len=key_valid_len)
+    for got, want in zip(out, ref):
+        torch.testing.assert_close(got, want)
+
+
+def test_joint_ulysses_refuses_causal():
+    q, k, v = _qkv()
+    with pytest.raises(NotImplementedError, match="non-causal attention only"):
+        A.joint_ulysses_attention(q, q, k, v, k, v, scale=1.0, causal=True)
 
 
 @pytest.mark.parametrize(

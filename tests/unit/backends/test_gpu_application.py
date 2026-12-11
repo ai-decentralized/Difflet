@@ -279,6 +279,22 @@ def test_a_context_parallel_forward_keeps_gemm_reductions_in_fp32(tmp_path, cp, 
     assert matmul.allow_bf16_reduced_precision_reduction
 
 
+def test_a_component_can_keep_the_gemm_reductions_of_one_gpu_under_cp(tmp_path):
+    """A component with ``cp_fp32_gemm_reductions`` off runs its CP forward with the process's
+    setting, as one GPU does."""
+    matmul = torch.backends.cuda.matmul
+    seen = []
+    app = _App(mesh=MeshSpec(cp=2))
+    app.cp_fp32_gemm_reductions = False
+    app.compile(str(tmp_path))
+    app.load(str(tmp_path), skip_warmup=True)
+    app.module.register_forward_pre_hook(
+        lambda *_: seen.append(matmul.allow_bf16_reduced_precision_reduction)
+    )
+    app(torch.randn(2, 8, device=DEVICE))
+    assert seen == [True]
+
+
 def test_load_accepts_and_ignores_trainium_rank_range(tmp_path):
     app = _App()
     app.compile(str(tmp_path))
