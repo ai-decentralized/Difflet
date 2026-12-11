@@ -128,8 +128,9 @@ Rules:
   them to their own collectives (`build_parallel_layers(collectives)`).
 
 The repo-wide import guard (`scripts/test_imports.sh`) enforces that modeling files import only
-from `difflet.ops`, `torch`, stdlib, `diffusers`, and `transformers`. It runs in two tiers: the
-backend-neutral modules always, the Trainium modules only when the Neuron SDK is importable.
+from `difflet.ops`, `difflet.layers`, `torch`, stdlib, `diffusers`, and `transformers`. It runs in
+two tiers: the backend-neutral modules always, the Trainium modules only when the Neuron SDK is
+importable.
 
 ### GPU backends (CUDA)
 
@@ -435,8 +436,8 @@ To expose the model through the CLI, also add an orchestrator under
 
 Hard rules for new modeling code (enforced by `scripts/test_imports.sh`):
 
-- model files import **only** from `difflet.ops`, `torch`, stdlib, `diffusers`, and
-  `transformers`;
+- model files import **only** from `difflet.ops`, `difflet.layers`, `torch`, stdlib,
+  `diffusers`, and `transformers`;
 - no direct `neuronx_distributed`, `torch_neuronx`, `nkilib`, `difflet.core`, or old
   `difflet.utils.{compile_env,runtime_env,distributed,snapshot}` imports;
 - if a primitive is missing, add it to `difflet.ops` first (with at least the Trainium
