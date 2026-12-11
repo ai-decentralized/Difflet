@@ -29,10 +29,9 @@ from difflet.serving.engines.stage_pipeline import (
 )
 from difflet.serving.errors import invalid_extra_body, profile_mismatch, prompt_too_long
 from difflet.serving.options import CompilePolicy, DownloadPolicy
-from difflet.serving.orchestrators.base import resolve_hf_model_source
+from difflet.serving.orchestrators.base import prepare_runtime_bundle, resolve_hf_model_source
 from difflet.serving.types import (
     ArtifactPublishTarget,
-    ArtifactSet,
     CompileArtifactIdentity,
     DiffletCompileSpec,
     DiffletGenerateRequest,
@@ -327,45 +326,18 @@ class LTX2ServingArtifactPreparer:
             download_policy=download_policy,
             allow_patterns=entry.download_patterns,
         )
-        if _backend_is_tpu():
-            # No compile phase on TPU (eager stages); see the Wan/Hunyuan adapters.
-            print("[difflet serve] tpu backend: eager stages, no compile artifacts")
-            pipeline_definition = _pipeline_definition()
-            return ResolvedRuntimeBundle(
-                profile=profile,
-                source=source,
-                pipeline_definition=pipeline_definition,
-                runtime_plan=build_runtime_plan(profile, pipeline_definition, ()),
-                compile_specs=(),
-                artifacts=ArtifactSet(()),
-            )
-        specs = build_compile_plan(source, profile)
-        manager = ImmutableArtifactManager(profile.cache_dir or Path.home() / ".cache" / "difflet")
-
-        def _prepare_binding(spec: DiffletCompileSpec):
-            return manager.prepare(
-                model_type=self.model_type,
-                artifact_id=spec.artifact_id,
-                identity=spec.identity,
-                policy=compile_policy,
-                compile_artifact=lambda target: compile_serving_artifact(
-                    source, profile, spec, target
-                ),
-                validate_payload=lambda path: validate_compiled_artifact(
-                    source, profile, spec, path
-                ),
-            )
-
-        bindings = tuple(_prepare_binding(spec) for spec in specs)
-        pipeline_definition = _pipeline_definition()
-        runtime_plan = build_runtime_plan(profile, pipeline_definition, specs)
-        return ResolvedRuntimeBundle(
-            profile=profile,
-            source=source,
-            pipeline_definition=pipeline_definition,
-            runtime_plan=runtime_plan,
-            compile_specs=specs,
-            artifacts=ArtifactSet(bindings),
+        return prepare_runtime_bundle(
+            profile,
+            source,
+            model_type=self.model_type,
+            compile_policy=compile_policy,
+            tpu=_backend_is_tpu(),
+            manager_cls=ImmutableArtifactManager,
+            compile_specs=build_compile_plan,
+            compile_artifact=compile_serving_artifact,
+            validate_artifact=validate_compiled_artifact,
+            pipeline_definition=_pipeline_definition,
+            runtime_plan=build_runtime_plan,
         )
 
 

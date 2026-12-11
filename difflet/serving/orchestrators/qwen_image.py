@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from difflet.common.orchestrators import qwen_image as qwen_common
-from difflet.serving.artifact_manager import ArtifactPublishTarget, ImmutableArtifactManager
+from difflet.serving.artifact_manager import ImmutableArtifactManager
 from difflet.serving.engines.stage_pipeline import (
     ErasedStageRunner,
     ValidatedStageRunner,
@@ -20,13 +20,13 @@ from difflet.serving.engines.stage_pipeline import (
 from difflet.serving.errors import profile_mismatch, prompt_too_long
 from difflet.serving.options import CompilePolicy, DownloadPolicy
 from difflet.serving.orchestrators.base import (
+    prepare_runtime_bundle,
     request_uses_teacache,
     resolve_available_neuron_core_ids,
     resolve_hf_model_source,
     validate_guidance_scale,
 )
 from difflet.serving.types import (
-    ArtifactSet,
     DistributedProcessEnvironment,
     DiffletGenerateOutput,
     DiffletGenerateRequest,
@@ -154,50 +154,20 @@ class QwenImageServingArtifactPreparer:
             revision=self.revision,
             download_policy=download_policy,
         )
-        if _backend_is_tpu():
-            # No compile phase: the TPU stages run eagerly, so there are no
-            # artifacts to build, publish or validate. An empty spec/binding
-            # pair keeps ResolvedRuntimeBundle's "every required spec has a
-            # binding" invariant true rather than special-casing it.
-            print("[difflet serve] tpu backend: eager stages, no compile artifacts")
-            pipeline = _pipeline_definition()
-            return ResolvedRuntimeBundle(
-                profile=profile,
-                source=source,
-                pipeline_definition=pipeline,
-                runtime_plan=_runtime_plan(profile, pipeline, ()),
-                compile_specs=(),
-                artifacts=ArtifactSet(()),
-            )
-        specs = qwen_common.build_compile_plan(source, profile)
-        manager = ImmutableArtifactManager(profile.cache_dir or Path.home() / ".cache" / "difflet")
-
-        def _prepare_binding(spec):
-            def _compile_artifact(target: ArtifactPublishTarget) -> None:
-                qwen_common.compile_serving_artifact(source, profile, spec, target)
-
-            def _validate_payload(path: Path) -> None:
+        return prepare_runtime_bundle(
+            profile,
+            source,
+            model_type=self.model_type,
+            compile_policy=compile_policy,
+            tpu=_backend_is_tpu(),
+            manager_cls=ImmutableArtifactManager,
+            compile_specs=qwen_common.build_compile_plan,
+            compile_artifact=qwen_common.compile_serving_artifact,
+            validate_artifact=lambda source, profile, spec, path: (
                 qwen_common.validate_compiled_artifact(spec, path)
-
-            return manager.prepare(
-                model_type=self.model_type,
-                artifact_id=spec.artifact_id,
-                identity=spec.identity,
-                policy=compile_policy,
-                compile_artifact=_compile_artifact,
-                validate_payload=_validate_payload,
-            )
-
-        bindings = tuple(_prepare_binding(spec) for spec in specs)
-        pipeline = _pipeline_definition()
-        runtime_plan = _runtime_plan(profile, pipeline, specs)
-        return ResolvedRuntimeBundle(
-            profile=profile,
-            source=source,
-            pipeline_definition=pipeline,
-            runtime_plan=runtime_plan,
-            compile_specs=specs,
-            artifacts=ArtifactSet(bindings),
+            ),
+            pipeline_definition=_pipeline_definition,
+            runtime_plan=_runtime_plan,
         )
 
 
