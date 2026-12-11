@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CP-kernel eval 2026-12-05 / 12-06: every cell's results.json + quality.json and doc_ab.json into
+"""CP-kernel eval 2026-12-05 to 12-07: every cell's results.json + quality.json and doc_ab.json into
 <work root>/report/data.json (each number with its source) and report/tables.md. Re-run it as cells
 finish. doc_ab.json (the reference doc's arm A / B numbers) is read from this file's directory.
 
@@ -43,7 +43,15 @@ BEYOND = {
         ("C1t4x2", E12, "TP4xCP2", 8, "main"), ("C2t4x2", E12, "TP4xCP2", 8, "main-ringmax"),
         ("C1t4x2c", E12, "TP4xCP2xCFG2", 16, "main"),
         ("C2t4x2c", E12, "TP4xCP2xCFG2", 16, "main-ringmax"))}
-SPEC = {(m, a): (lay, n, tree) for m, arms in BEYOND.items() for a, _, lay, n, tree in arms}
+# Batch 3 (12-07): arms A and B at 16 cores, the hardware of the 16-core C arms. TP16 runs only on
+# HunyuanVideo 1.5 (16 heads; 24 and 40 are refused), TP8xCFG2 on the models with two CFG passes.
+# FLUX, HunyuanVideo 1.0 (guidance-distilled) and Qwen-Image (run without true CFG) have 24 heads
+# and one forward per step: no 16-core layout without CP.
+_CFG16 = (("A16c", (None,), "TP8xCFG2", 16, "main-vexp"), ("B16c", E12, "TP8xCFG2", 16, "main"))
+BASE16 = {"wan22": _CFG16, "wan21": _CFG16, "hunyuan_video_15": (
+    ("A16", (None,), "TP16", 16, "main-vexp"), ("B16", E12, "TP16", 16, "main"), *_CFG16)}
+SPEC = {(m, a): (lay, n, tree) for arms_of in (BEYOND, BASE16) for m, arms in arms_of.items()
+        for a, _, lay, n, tree in arms}
 RINGMAX = {"hunyuan_video": ("C2",), "hunyuan_video_15": ("C2",)}  # one-device cells of main-ringmax
 CONTEXT = {  # cells that are no arm (rel without _E1): (what it is, layout, cores, arm of that layout)
     "out/main/hunyuan_video_15-C2t4x2": (
@@ -140,7 +148,7 @@ def doc_arm(D, m, arm):
 def artifact(d, r, ranks, want):
     """The known collector artifact, verified here: (skipped steps, note), else (None, why not)."""
     reqs = r["requests"]
-    if r["problems"] != [ARTIFACT] or not all(
+    if r["problems"] not in ([ARTIFACT], []) or not all(
             q.get("skipped_steps_from", "").startswith("derived") for q in reqs):
         return None, "; ".join(r["problems"])
     files = [d / Path(p).name for p in r["outputs"]]
@@ -152,12 +160,13 @@ def artifact(d, r, ranks, want):
                      (len(set(stats)) != 1 or len(stats) != ranks * len(reqs),
                       f"{len(stats)} stats lines ({len(set(stats))} distinct), not {ranks} ranks x "
                       f"{len(reqs)} requests of one line"),
-                     (want not in got or max(got) - min(got) != 1,
-                      f"derived skips {got} are not the doc's {want} and a neighbour")):
+                     (want is None or not set(got) <= {want, want - 1},
+                      f"derived skips {got} are not the doc's {want} or the count below it")):
         if bad:
             return None, f"{ARTIFACT}, and not the known artifact: {why}"
     return want, (f"collect.py derived {got[0]} and {got[1]} skipped steps (n - loop / full step = "
-                  f"{raw[0]:.2f} and {raw[1]:.2f}: a rounding boundary). Verified here: both "
+                  f"{raw[0]:.2f} and {raw[1]:.2f}: the estimate runs low, a skipped step is not "
+                  "free). Verified here: both "
                   f"outputs md5 {md5.pop()}, all {len(stats)} [teacache] stats lines identical "
                   f"({stats[0]}). Used with {want} skipped steps, the doc's B count; its step and "
                   "e2e are request 2's and do not depend on the count.")
@@ -221,16 +230,20 @@ def cell(root, rel, D):
         e["arm"] += " (mxfp8 set restricted)"
     e["alloc"] = V(count(log, "Failed to allocate DEVICE"), str, f"{rel}/timed.log")
     skipped = r.get("skipped_steps")
+    want = D.get(m, {}).get({"E1": "B_E1", "E2": "B"}.get(mode), {}).get("skip")
+    # a count derived from the timings (Wan 2.2) that is not the doc's: the artifact, flagged or not
+    off = want is not None and skipped != want and all(
+        q.get("skipped_steps_from", "").startswith("derived") for q in r["requests"])
     if ctx and len(r["problems"]) == 1 and NO_KERNEL.match(r["problems"][0]):
         e["flag"] = r["problems"][0]  # collect.py's flag: the reason the cell is context, not an arm
-    elif r["problems"]:
-        want = D.get(m, {}).get({"E1": "B_E1", "E2": "B"}.get(mode), {}).get("skip")
-        skipped, note = artifact(d, r, e["cores"], want)
-        if skipped is None:
+    elif r["problems"] or off:
+        got, note = artifact(d, r, e["cores"], want)
+        if got is None and r["problems"]:
             e["status"], e["why"] = "excluded", note
             e.update(dict.fromkeys(FIELDS, "excluded"))
             return e
-        e["artifact"] = note
+        if got is not None:  # else nothing flagged and not the artifact: the derived count as it is
+            skipped, e["artifact"] = got, note
     e["step"] = V(r["effective_step_ms"], ms, src + "effective_step_ms")
     key = "full_step_ms" if "full_step_ms" in r else "step_ms"
     e["full"] = V(r[key], ms, src + key)
@@ -276,7 +289,8 @@ def cell(root, rel, D):
 def build(root):
     D = json.loads(Path(__file__).with_name("doc_ab.json").read_text())
     rels = [path(m, a, md) for m in ONE for a in ONE[m] for md in ("E1", "E2")]
-    rels += [path(m, a, md) for m, arms in BEYOND.items() for a, mds, *_ in arms for md in mds]
+    rels += [path(m, a, md) for arms_of in (BEYOND, BASE16) for m, arms in arms_of.items()
+             for a, mds, *_ in arms for md in mds]
     rels += sorted({str(f.parent.relative_to(root)) for o in ("out", "out-hte")
                     for f in (root / o).glob("*/*/results.json")} - set(rels))
     C = {rel: cell(root, rel, D) for rel in rels}
@@ -289,7 +303,7 @@ def build(root):
                  if e["quality"].startswith("excluded")]
     data = {"generated": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()), "root": str(root),
             "doc_ab.json": D, "cells": C, "pending": pending, "excluded": excluded, "tables": {}}
-    lines = ["# CP kernels on trn3, 2026-12-05 / 12-06: tables", "",
+    lines = ["# CP kernels on trn3, 2026-12-05 to 12-07: tables", "",
              f"Generated {data['generated']} by report.py from {root}. Every number and its source "
              "file: data.json.", "",
              "Arms: A = bf16, attention_cte, Vector-engine exp, no TeaCache. B = mxfp8 + const-max + "
@@ -426,6 +440,41 @@ def build(root):
               "A context cell ran the arm's command on another attention path: collect.py found no "
               "CP kernel in its compile cache (its only flag). cell / arm above 1: the arm is faster.")
 
+    rows = []
+    for m, base in BASE16.items():
+        has = {a for a, *_ in base}
+        c16 = [C[path(m, a, md)] for a, mds, _, n, _ in BEYOND[m] if n == 16 for md in mds]
+        for e in [*(C[path(m, a, md)] for a, mds, *_ in base for md in mds), *c16]:
+            def vs(a, k):  # baseline a over the row: B of the row's TeaCache mode, A's one run
+                if a not in has or (a[0] == "B" and not e["mode"]):
+                    return "—"
+                return ratio(C[path(m, a, e["mode"] if a[0] == "B" else None)][k], e[k])
+            rows.append([NAMES[m], e["arm"], e["layout"], e["step"],
+                         *(vs(a, "step") for a in ("A16c", "B16c", "A16", "B16")), e["e2e"],
+                         *(vs(a, "e2e") for a in ("A16c", "B16c", "A16", "B16")), e["skip"],
+                         e["psnr"], e["ssim"], e["cos"]])
+    table("3c. Equal hardware, 16 cores on 4 devices: A and B without CP vs TP x CP",
+          ["model", "arm", "layout", "DiT step (ms/step)", "A16c / arm", "B16c / arm", "A16 / arm",
+           "B16 / arm", "warm e2e (s)", "A16c / arm", "B16c / arm", "A16 / arm", "B16 / arm",
+           "TeaCache skipped steps", "PSNR (dB)", "SSIM", "latent cosine"], rows,
+          "Batch 3 (12-07). Every row runs on 16 cores. A16c / B16c = arms A / B at TP8xCFG2 (each "
+          "CFG pass on its own TP8 group, both at the same time); A16 / B16 = at TP16, which of "
+          "the six models with C cells runs only on HunyuanVideo 1.5 (16 attention heads; the 24 "
+          "heads of Qwen-Image, FLUX and HunyuanVideo 1.0 and Wan's 40 are not multiples of 16, "
+          "and the config's heads check refuses the layout). B / arm uses the B of the same "
+          "TeaCache mode. Qwen-Image, FLUX and HunyuanVideo 1.0 are not in the table: no TP16 and "
+          "no CFG pass to split (FLUX and HunyuanVideo 1.0 are guidance-distilled, Qwen-Image "
+          "runs without true CFG in this eval), so they have no 16-core single-request layout "
+          "without CP (data parallelism runs replicas) and TP8 (table 3) stays their baseline. "
+          "Wan: TP4xCP4 runs the two CFG passes one after the other, each on all 16 cores; "
+          "TP8xCFG2 runs them at the same time on 8 cores each. Wan B16c (\"mxfp8 set "
+          "restricted\") is mxfp8 without ffn.net.2, as B8, and the C rows quantize it: the Wan "
+          "step, e2e and PSNR differences against B16c contain that layer-set difference. "
+          "HunyuanVideo 1.5: the C rows are CFG-parallel like B16c; warm e2e includes request "
+          "2's host text encode, which ran 5.4 to 11.9 s between cells whatever the layout "
+          "(table 6b has no column for it: timed.log, \"encode request 1\"), so its e2e ratios "
+          "within about 5% are not layout differences. Not run: Wan TP8xCFG2 with --sp.")
+
     table("4. Full step (no skipped step) per cell",
           ["model", "arm", "cell", "layout", "cores", "kernel traced", "full step (ms)",
            "median of the full steps only (ms)"],
@@ -472,7 +521,9 @@ def build(root):
            "PSNR (dB)", "SSIM", "not compared (pending / excluded)"], rows,
           "One device: the fastest of doc B E2, doc B E1 and this eval's C cells. 8 cores, 16 "
           "cores: the fastest B or C cell of table 3 with that many cores, against A8, which has "
-          "8: a 16-core arm's A8 / arm is at twice the hardware. FLUX C2 competes with "
+          "8: a 16-core arm's A8 / arm is at twice the hardware. The 16-core A and B cells of "
+          "table 3c are not candidates here: on HunyuanVideo 1.5 B16c is faster by DiT step "
+          "than the 16-core row below. FLUX C2 competes with "
           "request 2 + decode and save. A one-device C arm that wins by a few % wins against a doc "
           "row that was not re-run (table 1's intro).")
 
@@ -500,7 +551,7 @@ def build(root):
         "data.json: did_not_run). out/main/hunyuan_video_15-C2t4x2c/compile.log is a one-line "
         "marker, not a run.",
         "HunyuanVideo 1.0 C2, C2x4 and HunyuanVideo 1.5 C2, C2t4x2, C2t4x2c ran from main-ringmax "
-        "(main + _RING_KERNEL_MAX_SEQ 16384 -> 33792), the A8 cells from main-vexp (main + "
+        "(main + _RING_KERNEL_MAX_SEQ 16384 -> 33792), the A8, A16 and A16c cells from main-vexp (main + "
         "Vector-engine exp default), everything else from main."]
     notes += [f"Context cell, not an arm: {e['rel']} = {e['context']}. collect.py's flag: {e['flag']}."
               for e in run if "flag" in e]
@@ -579,6 +630,12 @@ def self_test():
     assert SPEC["hunyuan_video_15", "C1t4x2c"][:2] == ("TP4xCP2xCFG2", 16)
     assert SPEC["hunyuan_video_15", "B8c"][:2] == ("TP4xCFG2", 8) and list(BEYOND)[:2] == [
         "wan22", "hunyuan_video"]
+    # batch 3: the 16-core baselines, A from main-vexp
+    assert path("hunyuan_video_15", "A16", None) == "out/main-vexp/hunyuan_video_15-A16"
+    assert path("wan21", "B16c", "E1") == "out/main/wan21-B16c_E1"
+    assert SPEC["wan22", "A16c"][:2] == ("TP8xCFG2", 16) and ("flux", "A16c") not in SPEC
+    assert ("qwen_image", "A16c") not in SPEC  # run without true CFG: nothing for CFG2 to split
+    assert SPEC["hunyuan_video_15", "B16"][:2] == ("TP16", 16) and ("wan22", "B16") not in SPEC
     arms = {path(m, a, md) for m, xs in BEYOND.items() for a, mds, *_ in xs for md in mds}
     assert len(arms) == 4 * 7 + 5 + 13 and not arms & {k + s for k in CONTEXT for s in ("", "_E1")}
     assert not arms & {x[0] for x in FAILED}
@@ -623,6 +680,9 @@ def self_test():
             {**req, "loop_s": 58.04, "step_median_ms": 2278.4, "skipped_steps": 14},
             {**req, "loop_s": 57.78, "step_median_ms": 2261.3, "skipped_steps": 13}]}
         assert artifact(d, r, 4, 14)[0] == 14
+        low = {**r, "problems": [], "requests": [{**q, "skipped_steps": 13} for q in r["requests"]]}
+        assert artifact(d, low, 4, 14)[0] == 14  # both requests one below the doc's count, unflagged
+        assert artifact(d, low, 4, 16)[0] is None
         assert artifact(d, r, 4, 20)[0] is None and artifact(d, r, 16, 14)[0] is None
         assert artifact(d, {**r, "problems": [ARTIFACT, "other"]}, 4, 14) == (None, ARTIFACT + "; other")
         (d / "timed.log").write_text(stat * 7 + stat.replace("10", "11"))

@@ -16,9 +16,11 @@ of 2026-12-05 (main 4b9ba92d, trn3.48xlarge).
 | `C1t4x2`, `C2t4x2` | HunyuanVideo 1.5: C1 and C2 at TP4xCP2, on 2 devices |
 | `C1t4x2c`, `C2t4x2c` | HunyuanVideo 1.5: C1 and C2 at TP4xCP2xCFG2, on 4 devices |
 | `C1t8x2`, `C2t8x2` | HunyuanVideo 1.5: C1 and C2 at TP8xCP2, on 4 devices (did not run, below) |
+| `A16`, `B16` | HunyuanVideo 1.5: A and B at TP16, on 4 devices |
+| `A16c`, `B16c` | A and B at TP8xCFG2, on 4 devices (Wan 2.1, Wan 2.2, HunyuanVideo 1.5) |
 
 A TeaCache variant `<v>` runs `--teacache-cadence 2` and its twin `<v>_E1` runs
-`--teacache-online-delta 0.6` on the same compile cache; `A` and `A8` have no twin.
+`--teacache-online-delta 0.6` on the same compile cache; `A`, `A8`, `A16` and `A16c` have no twin.
 `A8`, `B8`, `C1x4` and `C2x4` are in every suite but LTX-2's (Wan 2.2 and HunyuanVideo 1.0 ran
 them on 2026-12-05 because their `C1` cell at TP2xCP2 did not fit one device as-is; the other
 four models on 2026-12-06). HunyuanVideo 1.5 has no mxfp8 in any arm. The FLUX suite
@@ -102,13 +104,22 @@ Notes of the 2026-12-05 run, needed to repeat its cells:
   fail at compile (gather_kv and ring floor the shard; only ulysses checks divisibility).
   `C1t8x2` and `C2t8x2` compile, then every rank aborts at the first graph execution on a Neuron
   runtime assertion (`encd_mesh_inc_sema`, `tdrv/encd.c:4751`); plain TP8 and TP4xCP2xCFG2 run.
+- The 16-core baselines (2026-12-07): TP16 runs only where 16 divides the attention heads, which
+  among the six models with C cells is HunyuanVideo 1.5 (16 heads; LTX-2 has 32, not run).
+  Qwen-Image, FLUX and HunyuanVideo 1.0 have 24 and Wan has 40: the config's heads check refuses
+  the layout (`check_heads_divide_tp`, FLUX has its own; `difflet plan --total-cores 16` lists it
+  as rejected). The models with two CFG passes run TP8xCFG2 instead (`A16c`, `B16c`), both passes
+  at the same time; Wan's TP4xCP4 cells run them one after the other. FLUX and HunyuanVideo 1.0
+  are guidance-distilled and Qwen-Image runs without true CFG here (with it the CLI refuses
+  TeaCache), so these three have no 16-core single-request layout without CP. Wan `B16c` needs
+  the `QUANT_TARGETS` of `B8` (below). Not run: Wan TP8xCFG2 with `--sp`, which the planner lists.
 - A suite variant with `cp-kernel:` (#232) loads only in a tree that has the flag: the other
   trees' loaders refuse the whole suite. Keep such a variant out of a suite that other trees run.
 - Wan 2.1 and Wan 2.2 `B8` need
   `QUANT_TARGETS='blocks\.\d+\.attn2\.(to_q|to_k|to_v);blocks\.\d+\.ffn\.net\.0\.proj'`:
   `ffn.net.2` cannot be quantized at tp8 (K per rank 1728, not a multiple of 128:
   `difflet/quant/targets.py`).
-- Arm A (`A`, `A8`) needs a tree whose `attention()` defaults to the Vector-engine exp
+- Arm A (`A`, `A8`, `A16`, `A16c`) needs a tree whose `attention()` defaults to the Vector-engine exp
   (`vector_exp: bool = True` in `difflet/backends/neuron/ops_impl/attention.py`): main has no
   switch.
 - The HunyuanVideo ring cells (1.0 `C2`, `C2x4`; 1.5 `C2`, `C2t4x2`, `C2t4x2c`) need

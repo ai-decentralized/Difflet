@@ -18,6 +18,9 @@ variants:
   B8_E1: {args: {revision: "45d95c497444bbaebe766e1528792fc9158c0c3a", quant: mxfp8, attention: const-max, teacache-online-delta: 0.6, tp-degree: 8}}
   C2x4: {args: {revision: "45d95c497444bbaebe766e1528792fc9158c0c3a", quant: mxfp8, attention: const-max, teacache-cadence: 2, tp-degree: 4, cp-degree: 4, cp-mode: ring}}
   C2x4_E1: {args: {revision: "45d95c497444bbaebe766e1528792fc9158c0c3a", quant: mxfp8, attention: const-max, teacache-online-delta: 0.6, tp-degree: 4, cp-degree: 4, cp-mode: ring}}
+  # Third batch (2026-12-07): the baselines at 16 cores (4 devices), the hardware of TP4 x CP4.
+  # TP16 does not run: 24 attention heads, not a multiple of 16 (the config's heads check).
+  # No CFG pass to split either (guidance-distilled): no 16-core layout without CP; TP8 (A8, B8) stays the baseline.
 order: sequential
 repeats: 2
 quality_ref: none   # dump only; scored offline against the CPU fp32 reference and against A/B
