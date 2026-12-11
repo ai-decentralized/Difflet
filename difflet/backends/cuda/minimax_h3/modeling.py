@@ -404,12 +404,15 @@ def shard_for_tensor_parallel(model: CudaMiniMaxH3Transformer, tp_degree: int, t
         )
 
     def row(linear: nn.Linear) -> nn.Module:
+        # The GPU layers sum the partials in the activation dtype, BF16 (Trainium's MiniMax-H3
+        # keeps NxD's default and sums them in FP32).
         return RowParallelLinear(
             linear.in_features,
             linear.out_features,
             bias=linear.bias is not None,
             input_is_parallel=True,
             device="meta",
+            reduce_dtype=torch.bfloat16,
         )
 
     for block in (*model.token_refiner.refiner_blocks, *model.transformer_blocks):
