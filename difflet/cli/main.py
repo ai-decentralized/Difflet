@@ -20,6 +20,7 @@ VALID_MODELS = {
     "Qwen/Qwen-Image",
     "MiniMaxAI/MiniMax-H3",
     "Lightricks/LTX-2",
+    "sand-ai/MAGI-2-preview",
 }
 
 SERVE_VALID_MODELS = {
@@ -42,6 +43,7 @@ _MODEL_TYPE: dict[str, str] = {
     "Qwen/Qwen-Image": "qwen_image",
     "MiniMaxAI/MiniMax-H3": "minimax_h3",
     "Lightricks/LTX-2": "ltx_2",
+    "sand-ai/MAGI-2-preview": "magi2",
 }
 
 
@@ -1512,6 +1514,7 @@ def _get_orchestrator(args: argparse.Namespace):
     from difflet.cli.orchestrators.hunyuan_video import HunyuanVideoOrchestrator
     from difflet.cli.orchestrators.hunyuan_video_15 import HunyuanVideo15Orchestrator
     from difflet.cli.orchestrators.ltx_2 import LTX2Orchestrator
+    from difflet.cli.orchestrators.magi2 import Magi2Orchestrator
     from difflet.cli.orchestrators.minimax_h3 import MiniMaxH3Orchestrator
     from difflet.cli.orchestrators.qwen_image import QwenImageOrchestrator
     from difflet.cli.orchestrators.wan import WanOrchestrator
@@ -1525,6 +1528,7 @@ def _get_orchestrator(args: argparse.Namespace):
         "hunyuanvideo-community/HunyuanVideo": HunyuanVideoOrchestrator,
         "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v": HunyuanVideo15Orchestrator,
         "Qwen/Qwen-Image": QwenImageOrchestrator,
+        "sand-ai/MAGI-2-preview": Magi2Orchestrator,
     }
     return mapping[args.model_id](args)
 
