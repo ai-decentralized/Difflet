@@ -326,7 +326,15 @@ def test_hv15_public_factory_loads_real_transformer(tmp_path, monkeypatch, load_
         )
 
 
-def test_hv15_cli_cfg_parallel_relaunches_two_ranks_under_torchrun(monkeypatch):
+@pytest.mark.parametrize(
+    "over, flags, world",
+    [
+        ({"cfg_parallel": True}, ["--cfg-parallel"], 2),
+        ({"tp_degree": 2, "sp_enabled": True}, ["--tp-degree", "2", "--sp"], 2),
+        ({"tp_degree": 2, "cfg_parallel": True}, ["--tp-degree", "2", "--cfg-parallel"], 4),
+    ],
+)
+def test_hv15_cli_relaunches_cfg_and_tp_ranks_under_torchrun(monkeypatch, over, flags, world):
     from difflet.models.spec import gpu_model_spec
     from tests.unit.cli.test_gpu_cli import _orch
 
@@ -335,20 +343,46 @@ def test_hv15_cli_cfg_parallel_relaunches_two_ranks_under_torchrun(monkeypatch):
         "difflet.cli.runner.run_torchrun", lambda n, argv: launches.append((n, argv)) or 0
     )
     monkeypatch.delenv("WORLD_SIZE", raising=False)
-    orch = _orch(gpu_model_spec("hunyuan_video_15"), cfg_parallel=True)
-    assert orch.pipeline_kwargs(load=True)["parallel"].cfg_parallel_enabled is True
-    # The parent re-execs `generate` as two ranks; each loads and runs the full request.
-    flags = ["--model-id", MODEL, "--cfg-parallel", "--prompt", "a cat"]
+    orch = _orch(gpu_model_spec("hunyuan_video_15"), **over)
+    orch.refuse_unsupported()
+    parallel = orch.pipeline_kwargs(load=True)["parallel"]
+    assert parallel.cfg_parallel_enabled is bool(over.get("cfg_parallel"))
+    assert (parallel.tp_degree, parallel.sp_enabled) == (
+        over.get("tp_degree", 1),
+        bool(over.get("sp_enabled")),
+    )
+    # The parent re-execs `generate` as cfg x tp ranks; each loads its part and runs the
+    # full request.
+    flags = ["--model-id", MODEL, *flags, "--prompt", "a cat"]
     orch.generate(argv=["difflet", "run", *flags])
-    assert launches == [(2, ["-m", "difflet.cli.main", "generate", *flags])]
+    assert launches == [(world, ["-m", "difflet.cli.main", "generate", *flags])]
 
 
-# ------------------------------------------------ CFG-parallel on two gloo ranks
+def test_hv15_parallel_config_reaches_the_dit_config_and_mesh(tmp_path):
+    import json
+
+    from difflet.backends.cuda.hunyuan_video_15.application import CudaHunyuanVideo15Application
+    from difflet.pipeline.parallel_config import DiffletParallelConfig
+
+    (tmp_path / "transformer").mkdir()
+    (tmp_path / "transformer" / "config.json").write_text(json.dumps(TINY))
+    app = CudaHunyuanVideo15Application(
+        model_path=str(tmp_path),
+        parallel=DiffletParallelConfig(tp_degree=2, sp_enabled=True, cfg_parallel_enabled=True),
+        dtype="bf16",
+        shape=dict(height=32, width=32, num_frames=9),
+        device="cpu",
+    )
+    assert (app.config.tp_degree, app.config.sp_enabled) == (2, True)
+    assert (app.transformer.config.cfg, app.transformer.config.tp) == (2, 2)  # the mesh
+
+
+# ------------------------------------- CFG-parallel (with TP) on two or four gloo ranks
 
 CFG_REQUESTS = [("a cat", "", 6.0), ("a cat", "motion", 6.0), ('a sign "你好"', "blur", 1.0)]
 
 
-def _cfg_generate(root, cache, *, cfg_parallel):
+def _cfg_generate(root, cache, *, cfg_parallel, tp=1):
     """Each request's final latents through the real driver, and the text embedding of every
     transformer call this process ran."""
     from difflet.backends.cuda.hunyuan_video_15.application import CudaHunyuanVideo15Application
@@ -356,7 +390,7 @@ def _cfg_generate(root, cache, *, cfg_parallel):
 
     app = CudaHunyuanVideo15Application(
         model_path=str(root),
-        parallel=DiffletParallelConfig(tp_degree=1, cfg_parallel_enabled=cfg_parallel),
+        parallel=DiffletParallelConfig(tp_degree=tp, cfg_parallel_enabled=cfg_parallel),
         dtype="fp32",
         shape=dict(height=32, width=32, num_frames=9),
         device="cpu",
@@ -385,20 +419,21 @@ def _cfg_generate(root, cache, *, cfg_parallel):
     return outputs, calls
 
 
-def _cfg_worker(rank, root):
-    os.environ.update(WORLD_SIZE="2", RANK=str(rank), LOCAL_RANK=str(rank))
+def _cfg_worker(rank, root, tp):
+    world = 2 * tp
+    os.environ.update(WORLD_SIZE=str(world), RANK=str(rank), LOCAL_RANK=str(rank))
     # A file rendezvous, not a port another pytest-xdist worker's ranks could take first.
     dist.init_process_group(
         "gloo",
         init_method=f"file://{root}/rendezvous",
         rank=rank,
-        world_size=2,
+        world_size=world,
         timeout=datetime.timedelta(seconds=60),
     )
     from difflet.backends.cuda.ops_impl import parallel_mesh
 
     try:
-        result = _cfg_generate(Path(root), Path(root) / f"cache-{rank}", cfg_parallel=True)
+        result = _cfg_generate(Path(root), Path(root) / f"cache-{rank}", cfg_parallel=True, tp=tp)
         torch.save(result, Path(root) / f"rank-{rank}.pt")
     finally:
         parallel_mesh.destroy_parallel_mesh()
@@ -406,9 +441,11 @@ def _cfg_worker(rank, root):
 
 
 @pytest.mark.multirank
-def test_hv15_cfg_parallel_equals_one_process(tmp_path, monkeypatch):
-    """Two ranks, one guidance branch each, gathered back: every rank's latents equal one
-    process running both branches. At guidance 1 there is one branch, which each rank runs."""
+@pytest.mark.parametrize("tp", [1, 2])
+def test_hv15_cfg_parallel_equals_one_process(tmp_path, monkeypatch, tp):
+    """Two CFG ranks, one guidance branch each, gathered back: every rank's latents equal one
+    process running both branches. At guidance 1 there is one branch, which each rank runs.
+    At tp=2 each branch runs on its own two-rank TP group (mesh cfg=2 x tp=2, four ranks)."""
     if not dist.is_available() or not dist.is_gloo_available():
         pytest.skip("torch.distributed with gloo is unavailable in this torch build")
     from diffusers import HunyuanVideo15Transformer3DModel
@@ -421,18 +458,26 @@ def test_hv15_cfg_parallel_equals_one_process(tmp_path, monkeypatch):
     assert len(calls) == 6 + 6 + 3 and not torch.equal(expected[0], expected[1])
 
     monkeypatch.delenv("WORLD_SIZE", raising=False)
+    if tp > 1:
+        # The ranks' TP layers reduce over the mesh's TP group: bind difflet.ops to the CUDA
+        # backend's ops (on the CPU device) in the spawned ranks.
+        monkeypatch.setenv("DIFFLET_BACKEND", "cuda")
     # Spawned children unpickle _cfg_worker by this module's importlib name
     # (``unit.models.hunyuan_video_15.test_cuda_application``): put tests/ on their sys.path.
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3]))
-    mp.spawn(_cfg_worker, args=(str(tmp_path),), nprocs=2, join=True)
-    ranks = [torch.load(tmp_path / f"rank-{rank}.pt") for rank in range(2)]
+    mp.spawn(_cfg_worker, args=(str(tmp_path), tp), nprocs=2 * tp, join=True)
+    ranks = [torch.load(tmp_path / f"rank-{rank}.pt") for rank in range(2 * tp)]
+    # TP changes the order of each row-parallel sum: equal to rounding, not bit for bit.
+    tolerance = 1e-6 if tp == 1 else 1e-5
     for outputs, _ in ranks:
         for actual, wanted in zip(outputs, expected, strict=True):
-            torch.testing.assert_close(actual, wanted, rtol=1e-6, atol=1e-6)
-    # One transformer call per step on each rank: on guided steps rank 0 ran the conditional
-    # branch and rank 1 the unconditional one; at guidance 1 both ran the conditional one.
-    assert ranks[0][1] == calls[0:12:2] + calls[12:]
-    assert ranks[1][1] == calls[1:12:2] + calls[12:]
+            torch.testing.assert_close(actual, wanted, rtol=tolerance, atol=tolerance)
+    # One transformer call per step on each rank: on guided steps the ranks of CFG rank 0 (the
+    # first tp ranks) ran the conditional branch and those of CFG rank 1 the unconditional
+    # one; at guidance 1 every rank ran the conditional one.
+    for rank, (_, rank_calls) in enumerate(ranks):
+        branch = rank // tp
+        assert rank_calls == calls[branch:12:2] + calls[12:]
 
 
 def test_hv15_spec_and_cli_import_without_torch():

@@ -22,6 +22,12 @@ SPEC = ModelSpec(
     accepts_cfg_parallel=True,
     # Ring attention raises on the GPU backends; gather-KV all-gathers K and V in the modeling.
     cp_modes=("gather_kv", "ulysses"),
+    # The degrees that divide the DiT's 16 attention heads and its 8192 FFN columns.
+    tp_degrees=(2, 4, 8),
+    accepts_sequence_parallel=True,
+    # The VAE's 16x spatial downscale with 1x1 patches: --sp needs each latent frame's tokens to
+    # divide by the degree.
+    sequence_token_pixels=16,
     refused_cli_flags=(
         ("shapes", "--shapes"),
         ("teacache_cadence", "--teacache-cadence"),
