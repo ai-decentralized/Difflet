@@ -689,7 +689,7 @@ paths, and stage core counts are in [docs/cli-staged-commands.md](docs/cli-stage
 | `--total-cores N` | compile, generate, run | Core budget for validation (default: `NEURON_RT_NUM_CORES`) |
 | `--height/--width/--num-frames` | compile, generate, run, serve | Output shape (default: the model's registry shape) |
 | `--shapes HxWxF[,...]` | compile, generate, run, serve | Compile or serve several shapes from one bucketed artifact |
-| `--teacache-cadence N` | generate, run, serve | Skip every N-th denoise step (serve: TPU and the native neuron backend) |
+| `--teacache-cadence N` | generate, run, serve | Skip every N-th denoise step, N >= 2 (serve: TPU and the native neuron backend) |
 | `--teacache-speedup F`, `--teacache-calibration PATH` | generate, run, serve | Adaptive TeaCache target and calibration file |
 | `--teacache-online-delta ALPHA` | generate, run, serve | Probe-free online-delta TeaCache (serve: as `--teacache-cadence`) |
 | `--torch-compile` | generate, run, serve | CUDA backend only: `torch.compile` the DiT blocks (eager is the default) |

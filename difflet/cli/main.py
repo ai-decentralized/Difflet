@@ -445,7 +445,7 @@ def _add_teacache_flags(p: argparse.ArgumentParser) -> None:
         type=int,
         default=None,
         metavar="N",
-        help="Skip every N-th DiT step (fixed cadence, no calibration)",
+        help="Skip every N-th DiT step, N >= 2 (fixed cadence, no calibration)",
     )
     p.add_argument(
         "--teacache-online-delta",
@@ -1137,6 +1137,16 @@ def _validate_teacache(args: argparse.Namespace) -> None:
             f"Error: {active_names[0]} and {active_names[1]} are mutually exclusive.",
             file=sys.stderr,
         )
+        raise SystemExit(1)
+    if cadence is not None and cadence < 2:
+        # cadence 1 skips every step inside the warmup/cooldown window
+        print(
+            "Error: --teacache-cadence must be an integer >= 2 (skip every N-th DiT step).",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    if online is not None and not (math.isfinite(online) and online > 0):
+        print("Error: --teacache-online-delta must be a finite positive alpha.", file=sys.stderr)
         raise SystemExit(1)
     if speedup is not None and not calib:
         print("Error: --teacache-speedup requires --teacache-calibration PATH.", file=sys.stderr)

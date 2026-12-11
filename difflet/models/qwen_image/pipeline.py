@@ -114,18 +114,13 @@ class QwenImageOrchestrator:
                     "teacache_cadence/teacache_online_delta_alpha are mutually "
                     "exclusive with teacache_speedup."
                 )
-            from difflet.pipeline.teacache import TeaCacheCalibration, TeaCacheController
+            from difflet.pipeline.teacache import build_probe_free_controller
 
-            self.teacache_controller = TeaCacheController(
-                TeaCacheCalibration(
-                    model="qwen_image",
-                    shape_label=_teacache_shape_label(height=self.height, width=self.width),
-                    num_steps=0,  # synced to the request in __call__
-                    poly_coef=(0.0,),
-                    threshold=0.0,
-                    cadence=int(teacache_cadence or 0),
-                    online_delta_alpha=float(teacache_online_delta_alpha or 0.0),
-                )
+            self.teacache_controller = build_probe_free_controller(
+                model="qwen_image",
+                shape_label=_teacache_shape_label(height=self.height, width=self.width),
+                cadence=teacache_cadence,
+                online_delta_alpha=teacache_online_delta_alpha,
             )
 
     def has_runtime_components(self) -> bool:
@@ -246,14 +241,9 @@ class QwenImageOrchestrator:
                     timesteps = timesteps[None]
             controller = self.teacache_controller
             if controller is not None:
-                cal = controller.calibration
-                probe_free = int(cal.cadence) > 0 or float(cal.online_delta_alpha) > 0.0
-                if probe_free and int(cal.num_steps) != len(timesteps):
-                    import dataclasses
+                from difflet.pipeline.teacache import sync_probe_free_num_steps
 
-                    controller.calibration = dataclasses.replace(
-                        cal, num_steps=len(timesteps)
-                    )
+                sync_probe_free_num_steps(controller, len(timesteps))
                 controller.reset()
                 if teacache_enabled is False or len(timesteps) != int(
                     controller.calibration.num_steps
