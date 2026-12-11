@@ -73,6 +73,9 @@ class ModelSpec:
     tp_degrees: tuple[int, ...] = ()
     #: The application runs ``--sp``, Megatron sequence parallelism inside the TP group.
     accepts_sequence_parallel: bool = False
+    #: The application runs ``--tp-degree`` beside ``--cfg-parallel``, one TP group per guidance
+    #: branch; for any other model the pair is refused before any download or load.
+    tp_beside_cfg_parallel: bool = False
     #: The side, in pixels, of the image patch one DiT token covers (VAE downscale x patch size).
     #: With ``--sp`` an image's token count must divide by the TP degree; an image model that
     #: accepts SP sets it so that the shape is refused before any download or load.

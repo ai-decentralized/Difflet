@@ -79,8 +79,8 @@ def _orch(spec, **over):
 
 
 def _refused_degrees(spec) -> dict[str, int]:
-    """Parallel degrees ``spec`` refuses on GPUs: TP for a model that runs none, CP for Flux
-    (TP, no CP), and the two together for Wan (each alone, never together)."""
+    """Parallel degrees ``spec`` refuses on GPUs: TP for a model that runs none, CP for one that
+    runs TP and no CP, and the two together for one that runs both."""
     if not spec.tp_degrees:
         return {"tp_degree": 2}
     return {"tp_degree": 2, "cp_degree": 2} if spec.cp_modes else {"cp_degree": 2}
@@ -240,9 +240,9 @@ def _refusals():
                 tp, px = spec.tp_degrees[0], spec.sequence_token_pixels
                 over = {"tp_degree": tp, "sp_enabled": True, "height": px * (tp + 1), "width": px}
                 cases.append((over, f"{tp + 1} image tokens"))
-            # TP runs alone on GPUs: next to another axis a model runs, it is refused.
+            # Next to CP, or to CFG-parallel unless the spec runs the pair, TP is refused.
             tp = spec.tp_degrees[0]
-            if spec.accepts_cfg_parallel:
+            if spec.accepts_cfg_parallel and not spec.tp_beside_cfg_parallel:
                 over = {"tp_degree": tp, "cfg_parallel": True}
                 cases.append((over, f"--tp-degree {tp} with --cfg-parallel is not supported"))
             if spec.cp_modes:

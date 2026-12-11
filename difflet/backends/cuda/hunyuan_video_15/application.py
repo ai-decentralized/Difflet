@@ -82,6 +82,8 @@ class CudaHunyuanVideo15Application(GpuApplication):
             self.transformer_path,
             **self.shape,
             torch_dtype=self.dtype,
+            tp_degree=int(self.parallel.tp_degree),
+            sp_enabled=bool(self.parallel.sp_enabled),
             cp_degree=int(self.parallel.cp_degree),
             cp_mode=self.parallel.cp_mode,
         )

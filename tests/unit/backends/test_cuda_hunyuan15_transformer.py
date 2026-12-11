@@ -243,8 +243,15 @@ def test_hv15_strict_component_matches_real_checkpoint(tmp_path, sharded):
     assert all(p.device.type == "cpu" and not p.is_meta for p in component.module.parameters())
 
 
-@pytest.mark.parametrize("error", ["missing", "unexpected"])
-def test_hv15_checkpoint_key_errors_are_fatal(tmp_path, error):
+@pytest.mark.parametrize(
+    "error, raised",
+    [
+        ("missing", (RuntimeError, "Missing key")),
+        # The sharded load refuses a key with no parameter before load_state_dict.
+        ("unexpected", (ValueError, "no matching parameter")),
+    ],
+)
+def test_hv15_checkpoint_key_errors_are_fatal(tmp_path, error, raised):
     from difflet.backends.cuda.hunyuan_video_15.transformer import (
         CudaHunyuanVideo15TransformerApplication,
     )
@@ -261,27 +268,37 @@ def test_hv15_checkpoint_key_errors_are_fatal(tmp_path, error):
     fresh = CudaHunyuanVideo15TransformerApplication(
         model_path=component.model_path, config=_config(), device="cpu"
     )
-    with pytest.raises(RuntimeError, match="Missing|Unexpected"):
+    with pytest.raises(raised[0], match=raised[1]):
         fresh.load(str(tmp_path / "compiled"), skip_warmup=True)
 
 
-def test_hv15_cfg_parallel_component_is_refused_without_its_world_two_group(tmp_path, monkeypatch):
-    # The CLI parent compiles before torchrun starts the ranks: the manifest records the cfg=2
-    # mesh the ranks load. Without the world-2 group, load refuses before reading weights.
+@pytest.mark.parametrize("cfg_parallel, tp", [(True, 1), (False, 2), (True, 2)])
+def test_hv15_split_component_is_refused_without_its_world_group(
+    tmp_path, monkeypatch, cfg_parallel, tp
+):
+    # The CLI parent compiles before torchrun starts the ranks: the manifest records the
+    # cfg x tp mesh the ranks load. Without that world's group, load refuses before reading
+    # weights.
     from difflet.backends.cuda.hunyuan_video_15 import transformer
     from difflet.backends.cuda.ops_impl import parallel_mesh
 
     monkeypatch.delenv("WORLD_SIZE", raising=False)
     monkeypatch.setattr(transformer, "build_weight_map", lambda *a: pytest.fail("weights read"))
     component = transformer.CudaHunyuanVideo15TransformerApplication(
-        model_path=str(tmp_path), config=_config(), device="cpu", cfg_parallel=True
+        model_path=str(tmp_path),
+        config=_config(tp_degree=tp),
+        device="cpu",
+        cfg_parallel=cfg_parallel,
     )
+    cfg = 2 if cfg_parallel else 1
     parallel_mesh.destroy_parallel_mesh()  # process-global: start from nothing, end at nothing
     try:
         component.compile(tmp_path / "cache")
         manifest = json.loads((tmp_path / "cache" / "cuda_manifest.json").read_text())
-        assert manifest["mesh"] == {"dp": 1, "cfg": 2, "cp": 1, "tp": 1}
-        with pytest.raises(RuntimeError, match=r"torchrun --nproc_per_node=2"):
+        assert manifest["mesh"] == {"dp": 1, "cfg": cfg, "cp": 1, "tp": tp}
+        with pytest.raises(
+            RuntimeError, match=rf"cfg={cfg}, cp=1, tp={tp}\).*torchrun --nproc_per_node={cfg * tp}"
+        ):
             component.load(tmp_path / "cache")
     finally:
         parallel_mesh.destroy_parallel_mesh()
