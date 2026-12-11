@@ -442,15 +442,16 @@ def create_gateway_app(
         states = await polled_backends()
         return max(1, sum(states.get(b.slug) == "ready" for b in config.backends(entry.model_id)))
 
-    async def model_wait(entry: FleetEntry) -> float | None:
-        """Seconds before a new request on the model starts, as the page estimates it: the
-        requests running or waiting on its backends, at its default steps, spread over its ready
-        backends. None without an estimate."""
+    async def model_wait(entry: FleetEntry, ahead: int | None = None) -> float | None:
+        """Seconds before a new request on the model starts, as the page shows it: the ``ahead``
+        requests running or waiting on its backends (counted here when not given), at its default
+        steps, spread over its ready backends. None without an estimate."""
         seconds = each(entry)
         if seconds is None:
             return None
-        counts = await asyncio.gather(*map(active, config.backends(entry.model_id)))
-        return sum(counts) * seconds / await ready_backends(entry)
+        if ahead is None:
+            ahead = sum(await asyncio.gather(*map(active, config.backends(entry.model_id))))
+        return ahead * seconds / await ready_backends(entry)
 
     async def pick(entry: FleetEntry) -> list[FleetEntry]:
         """The model's backends in the order a request tries them: ready ones first, then the
@@ -602,13 +603,15 @@ def create_gateway_app(
     async def video_content(request: Request, video_id: str):
         return await find_video(request, f"/v1/videos/{quote(video_id, safe='')}/content")
 
-    async def queue_counts() -> dict[str, int]:
-        """Per model, the requests running or waiting on all its backends."""
+    async def queue_counts() -> dict[str, dict]:
+        """What ``GET /queue`` answers: per model, the requests running or waiting on all its
+        backends, and the wait ``check_wait`` would judge them by (None without an estimate)."""
         counts = await asyncio.gather(*(active(b) for b in config.models))
         out = {e.model_id: 0 for e in config.model_entries()}
         for backend, n in zip(config.models, counts):
             out[backend.model_id] += n
-        return out
+        return {"models": out, "wait_s": {e.model_id: await model_wait(e, out[e.model_id])
+                                          for e in config.model_entries()}}
 
     # What every open page polls (/queue every 5 s, statuses every 15 s) is shared for a moment,
     # so a full venue of tabs costs the backends one probe round per interval, not one per tab.
@@ -646,7 +649,7 @@ def create_gateway_app(
 
     @app.get("/queue")
     async def queue():
-        return {"models": await polled_queue()}
+        return await polled_queue()
 
     @app.get("/ui/models")
     async def ui():

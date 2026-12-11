@@ -432,7 +432,9 @@ def test_queue_counts_active_video_jobs_from_the_backend(tmp_path, backends):
         200, json={"object": "list", "data": jobs, "has_more": False})
     backends.down.add(8104)  # a backend that does not answer shows an empty queue
     with _client(tmp_path, backends) as client:
-        assert client.get("/queue").json() == {"models": {FLUX: 0, HV: 3, LTX: 0}}
+        assert client.get("/queue").json() == {
+            "models": {FLUX: 0, HV: 3, LTX: 0},
+            "wait_s": {FLUX: None, HV: None, LTX: None}}  # no estimate, no wait
     listed = [r for r in backends.seen if r.url.port == 8103]
     assert listed[0].url.params["limit"] == "100"
 
@@ -1054,6 +1056,30 @@ def test_the_wait_spreads_over_the_models_ready_replicas(tmp_path, backends, que
     else:  # 4 ahead over 2 replicas: 2 requests' time; one replica alone would refuse 3
         assert resp.status_code == 200
         assert [r.url.port for r in backends.seen if r.method == "POST"] == [8113]
+
+
+@pytest.mark.parametrize("under,refused", [(0, False), (1, True)])
+def test_queue_reports_the_wait_the_gateway_refuses_on(tmp_path, backends, monkeypatch, under,
+                                                       refused):
+    async def states(config, client):
+        return {"hunyuanvideo-community-hunyuanvideo": "ready",
+                "hunyuanvideo-community-hunyuanvideo-r2": "loading"}
+
+    monkeypatch.setattr(gateway_app, "backend_statuses", states)
+    # 4 ahead on the one ready replica of 2: 4 requests' time, not the 2 both would leave
+    wait = 4 * (10 + 1.0 * model_defaults(HV)[0])
+    config = _replicated_config(tmp_path, wait=Wait(1, 1, int(wait) - under))
+    backends.routes[(8103, "GET", "/v1/videos")] = _listing(*["queued"] * 4)
+    backends.routes[(8103, "POST", "/v1/videos")] = httpx.Response(200, json={"id": "video_gen_x"})
+    client = TestClient(create_gateway_app(
+        config, client=httpx.AsyncClient(transport=httpx.MockTransport(backends))))
+    assert client.get("/queue").json() == {"models": {FLUX: 0, HV: 4},
+                                           "wait_s": {FLUX: None, HV: wait}}
+    assert backends.ports() == [8103, 8113]  # the wait costs no second job listing
+    body, ctype = _multipart([("model", HV), ("prompt", "x")])
+    resp = client.post("/v1/videos", content=body, headers={"Content-Type": ctype})
+    # refused only over reject_s: a wait equal to it is accepted
+    assert (_code(resp) == "model_busy") if refused else (resp.status_code == 200)
 
 
 def test_a_video_list_merges_the_replicas_newest_first(tmp_path, backends):
