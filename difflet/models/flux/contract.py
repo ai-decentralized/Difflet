@@ -1,7 +1,7 @@
 """Backend-neutral host-side contract for one Flux DiT call.
 
 The Trainium application keeps its own NxD-bound input handling; this module is pure — a
-tensor dataclass and a dtype mapping — so the CUDA application (and anything else off
+tensor dataclass — so the CUDA application (and anything else off
 Trainium) can describe a DiT call without importing the Neuron toolchain. Modelled on
 ``difflet.models.qwen_image.contract``.
 """
@@ -9,7 +9,6 @@ Trainium) can describe a DiT call without importing the Neuron toolchain. Modell
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
 
 import torch
 
@@ -36,14 +35,4 @@ class FluxDiTInputBundle:
         )
 
 
-def normalize_dtype(dtype: Any) -> torch.dtype:
-    if isinstance(dtype, torch.dtype):
-        return dtype
-    if dtype in {"bf16", "bfloat16", "torch.bfloat16"}:
-        return torch.bfloat16
-    if dtype in {"fp32", "float32", "torch.float32"}:
-        return torch.float32
-    raise ValueError(f"Unsupported Flux dtype: {dtype!r}")
-
-
-__all__ = ["FluxDiTInputBundle", "normalize_dtype"]
+__all__ = ["FluxDiTInputBundle"]

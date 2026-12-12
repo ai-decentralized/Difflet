@@ -16,6 +16,7 @@ import torch
 from difflet.backends.trainium.core.multi_component_application import MultiComponentApplication
 from difflet.common.orchestrators import minimax_h3 as h3_common
 from difflet.models.minimax_h3.contracts import build_padded_t2va_layout
+from difflet.pipeline.compile_cache import torch_dtype
 
 
 def create_minimax_h3_transformer_config(
@@ -100,14 +101,6 @@ def create_minimax_h3_audio_vae_config(*, model_path: str, num_frames: int):
     )
 
 
-def _normalize_dtype(dtype: Any) -> torch.dtype:
-    if isinstance(dtype, torch.dtype):
-        return dtype
-    if dtype in {"bf16", "bfloat16", "torch.bfloat16"}:
-        return torch.bfloat16
-    raise ValueError(f"MiniMax-H3 currently supports BF16 only, got {dtype!r}")
-
-
 class NeuronMiniMaxH3Application(MultiComponentApplication):
     """Static H3 T2VA contract; stages own component lifecycle independently."""
 
@@ -123,7 +116,9 @@ class NeuronMiniMaxH3Application(MultiComponentApplication):
         super().__init__()
         self.model_path = model_path
         self.parallel = parallel
-        self.dtype = _normalize_dtype(dtype)
+        self.dtype = torch_dtype(dtype)
+        if self.dtype != torch.bfloat16:
+            raise ValueError(f"MiniMax-H3 currently supports BF16 only, got {dtype!r}")
         self.shape = {
             "height": int(shape.get("height") or h3_common.DEFAULT_HEIGHT),
             "width": int(shape.get("width") or h3_common.DEFAULT_WIDTH),

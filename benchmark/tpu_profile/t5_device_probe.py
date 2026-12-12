@@ -48,8 +48,8 @@ def _worker(rank, world, dtypes, reply_q):
             FLUX_TEXT_SEQ_LEN,
             TpuBroadcastT5Encoder,
             TpuPipelinedT5Encoder,
-            _normalize_dtype,
         )
+        from difflet.pipeline.compile_cache import torch_dtype
 
         path = _model_path()
         results: dict = {"rank": rank}
@@ -64,7 +64,7 @@ def _worker(rank, world, dtypes, reply_q):
             del ref
         for name in dtypes:
             enc = TpuPipelinedT5Encoder(path, seq_len=FLUX_TEXT_SEQ_LEN, dtype=torch.float32,
-                                        encoder_dtype=_normalize_dtype(name))
+                                        encoder_dtype=torch_dtype(name))
             mem_gb = device_runtime.memory_info()["bytes_used"] / 2**30
             first = []
             for prompt in PROMPTS:

@@ -14,9 +14,10 @@ Phase 4 of docs/plans/2026-08-16-tpu-backend-support.md.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
 
 import torch
+
+from difflet.pipeline.compile_cache import torch_dtype as normalize_dtype
 
 
 @dataclass(frozen=True)
@@ -37,16 +38,6 @@ class QwenImageDiTInputBundle:
             self.encoder_hidden_states_mask,
             self.guidance,
         )
-
-
-def normalize_dtype(dtype: Any) -> torch.dtype:
-    if isinstance(dtype, torch.dtype):
-        return dtype
-    if dtype in {"bf16", "bfloat16", "torch.bfloat16"}:
-        return torch.bfloat16
-    if dtype in {"fp32", "float32", "torch.float32"}:
-        return torch.float32
-    raise ValueError(f"Unsupported Qwen-Image dtype: {dtype!r}")
 
 
 __all__ = ["QwenImageDiTInputBundle", "normalize_dtype"]

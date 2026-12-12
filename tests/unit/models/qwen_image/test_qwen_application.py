@@ -17,7 +17,6 @@ import torch
 from difflet.models.qwen_image.application import (
     NeuronQwenImageApplication,
     QwenImageDiTInputBundle,
-    _normalize_dtype,
     create_qwen_image_transformer_config,
     validate_qwen_image_dit_inputs,
 )
@@ -72,14 +71,6 @@ def _bundle(config):
 # --------------------------------------------------------------------------- #
 # pure helpers
 # --------------------------------------------------------------------------- #
-def test_normalize_dtype_accepts_aliases_and_rejects_unknown():
-    assert _normalize_dtype(torch.float16) == torch.float16
-    assert _normalize_dtype("bf16") == torch.bfloat16
-    assert _normalize_dtype("torch.float32") == torch.float32
-    with pytest.raises(ValueError, match="Unsupported Qwen-Image dtype"):
-        _normalize_dtype("int8")
-
-
 def test_as_model_inputs_order():
     config = SimpleNamespace(
         neuron_config=SimpleNamespace(batch_size=1),

@@ -77,6 +77,7 @@ from difflet.backends.neuron.hbm import budget_enforced, check_fits
 from difflet.backends.neuron.ops_impl import attention, mx_attention, parallel_mesh
 from difflet.backends.neuron.ops_impl.fp8_linear import prepare_fp8_kernels_, quantize_module_
 from difflet.backends.neuron.runtime import check_parallel_supported
+from difflet.pipeline.compile_cache import torch_dtype as _normalize_dtype
 from difflet.pipeline.parallel_config import DiffletParallelConfig
 from difflet.quant.spec import QuantSpec
 
@@ -85,16 +86,6 @@ logger = logging.getLogger(__name__)
 __all__ = ["TorchNeuronApplicationBase", "rank_weight_bytes"]
 
 _ShapeKey = tuple[tuple[int, ...], ...]
-
-
-def _normalize_dtype(dtype: Any) -> torch.dtype:
-    if isinstance(dtype, torch.dtype):
-        return dtype
-    if isinstance(dtype, str):
-        resolved = getattr(torch, dtype.removeprefix("torch."), None)
-        if isinstance(resolved, torch.dtype):
-            return resolved
-    raise ValueError(f"unsupported dtype {dtype!r}; pass a torch.dtype such as torch.bfloat16")
 
 
 def rank_weight_bytes(module: torch.nn.Module, dtype: torch.dtype) -> int:

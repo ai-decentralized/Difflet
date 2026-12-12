@@ -398,6 +398,7 @@ def test_load_is_idempotent(toy):
 def test_dtype_normalization():
     assert ToyApplication(device="cpu", dtype="torch.float16").dtype == torch.float16
     assert ToyApplication(device="cpu", dtype=torch.float32).dtype == torch.float32
+    assert ToyApplication(device="cpu", dtype="bf16").dtype == torch.bfloat16
     with pytest.raises(ValueError, match="unsupported dtype"):
         ToyApplication(device="cpu", dtype="float128")
 
