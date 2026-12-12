@@ -10,7 +10,8 @@ Wan 2.2's checks with the fused eager blocks are from H200s. The video models' `
 `serve --dp-degree 2` tables are from two H200 141 GB, and from two B200 180 GB for MiniMax-H3.
 Wan's context parallelism is from two RTX PRO 6000 Server Edition cards on PCIe.
 FLUX.1-dev's tensor-parallel numbers are from four RTX PRO 6000 Server Edition cards on
-one host (PCIe through the host bridge, NCCL peer-to-peer, no NVLink), torch 2.11.0+cu128.
+one host (PCIe through the host bridge, NCCL peer-to-peer, no NVLink), torch 2.11.0+cu128;
+MiniMax-H3's from four such cards on another host of the same kind.
 
 Statuses: **PASS** (ran end to end) / **LIMIT** (works with a documented constraint) / **N/A**
 (refused by design) / **NOT MEASURED** (not refused, not run).
@@ -138,6 +139,22 @@ cards connected by NVLink the all-reduces would take under 10 ms and TP2 would c
 halving the DiT forward; on hosts where NCCL goes through host memory (about 12 GB/s on the earlier
 two-card PRO 6000 hosts) they would take ~180 ms, and TP2 would likely be slower than one card.
 Both are estimates from the measured bytes, not runs.
+
+## Tensor parallelism: MiniMax-H3
+
+`difflet run --tp-degree 4` on four RTX PRO 6000s, I2VA at 1344x768 with 192 frames and 50 steps,
+seeds 0-2, against one card of the same kind running the request with H3's components loaded one
+at a time (H3 does not fit one 96 GB card whole). The transformer is split as on Trainium; the text
+encoder is split by layers, and its output equals one GPU's bit for bit.
+
+| Against one GPU, seeds 0-2 | Floor (BF16 timestep), mean | `--tp-degree 4`, mean | Gates A / B |
+|---|---|---|---|
+| Video PSNR | 31.23 dB | 31.04 dB | pass / pass |
+| Audio PSNR | 58.76 dB | 55.37 dB | miss by 2.2 dB / pass |
+
+A request takes 437.7 s against 1093 s (2.50x), the transformer forward 8.1 s against 20.8 s, and
+each card holds 60.9 GiB. Per-seed numbers, the transformer-forward check and the setup are in the
+[MiniMax-H3 CUDA guide](minimax-h3-cuda.md#tensor-parallelism).
 
 ## Original HunyuanVideo
 

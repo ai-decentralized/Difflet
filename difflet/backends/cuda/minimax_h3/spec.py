@@ -28,6 +28,10 @@ SPEC = ModelSpec(
     # One pass per step: a served request may only carry CFG's no-op scale.
     serving_noop_guidance_scale=1.0,
     no_guidance_reason=_DISTILLED,
+    # The degrees that divide the DiT's 56 attention heads and the text encoder's 64 query
+    # and 8 key/value heads (and every width split with them). --sp, --cp-degree and
+    # --cfg-parallel are refused: H3 runs tensor parallelism alone, as on Trainium.
+    tp_degrees=(2, 4, 8),
     # First-frame conditioning (I2VA) only.
     keyframe_anchors=("first",),
     default_fps=24,
@@ -57,7 +61,7 @@ SPEC = ModelSpec(
     ),
     refused_application_kwargs=("shapes",),
     refused_application_kwarg_prefixes=("teacache_",),
-    refused_application_kwargs_reason="one request shape on one GPU; no TeaCache",
+    refused_application_kwargs_reason="one request shape; no TeaCache",
     prompt_budgets=(
         PromptBudget(
             tokenizer_subdir="tokenizer",
