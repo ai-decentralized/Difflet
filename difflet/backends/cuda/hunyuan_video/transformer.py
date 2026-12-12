@@ -1,4 +1,11 @@
-"""Difflet HunyuanVideo transformer through the shared GPU component lifecycle."""
+"""Difflet HunyuanVideo transformer through the shared GPU component lifecycle.
+
+Each rank keeps its tensor-parallel shards of the diffusers checkpoint (at tp=1 the full
+tensors load as they are). Under ``torchrun`` with ``--tp-degree N`` the modeling's Megatron
+layers run their collectives over the TP group, the AdaLN modulation linears are made
+column-parallel as on Trainium, and ``--sp`` shards the video stream of the dual-stream blocks
+across the group. The reference-rounding swaps in ``numerics.py`` apply at tp=1 only.
+"""
 
 from __future__ import annotations
 
@@ -21,7 +28,7 @@ class CudaHunyuanVideoTransformerApplication(GpuComponent):
         torch_compile=False,
     ):
         super().__init__(
-            config=MeshSpec(tp=1),
+            config=MeshSpec(tp=int(config.tp_degree)),
             device=device,
             dtype=config.torch_dtype,
             torch_compile=torch_compile,
@@ -38,19 +45,29 @@ class CudaHunyuanVideoTransformerApplication(GpuComponent):
 
         self._init_runtime()
         with init_empty_weights(include_buffers=False):
-            return CudaHunyuanVideoTransformer3DModel(self.dit_config).to(dtype=self.dtype)
+            module = CudaHunyuanVideoTransformer3DModel(self.dit_config).to(dtype=self.dtype)
+            if self._mesh().tp > 1:
+                from difflet.models.hunyuan_video.modeling_hunyuan_video import (
+                    shard_modulation_linears,
+                )
 
-    def load_weights(self, module):
+                # The blocks' AdaLN linears are 6.8 GB of plain nn.Linear in bf16; each rank
+                # loads its rows of the unchanged checkpoint keys instead.
+                shard_modulation_linears(module)
+        return module
+
+    def get_state_dict(self):
+        """The full checkpoint under the modeling's names; the base class keeps this rank's
+        shards of it (norms and row-parallel biases load whole)."""
         from safetensors.torch import load_file
 
         state = {}
         for file in sorted(set(build_weight_map(self.model_path).values())):
             state.update(load_file(file))
         cfg = self.dit_config
-        converted = split_single_block_projections(
+        return split_single_block_projections(
             state, num_single_layers=cfg.num_single_layers, inner_dim=cfg.inner_dim, clone=False
         )
-        module.load_state_dict(converted, strict=True)
 
     def repeated_blocks(self, module):
         return [module.transformer_blocks, module.single_transformer_blocks]
@@ -92,20 +109,24 @@ class CudaHunyuanVideoTransformerApplication(GpuComponent):
             restore_reference_row_bias,
         )
 
-        self.numerics_swaps = {
-            "projections": sum(
-                fuse_single_projection(block, tp_degree=self.config.tp)
-                for block in module.single_transformer_blocks
-            ),
-            "biased_rows": restore_reference_row_bias(module, tp_degree=self.config.tp),
-        }
+        self.numerics_swaps = {"projections": 0, "biased_rows": 0}
+        # At tp > 1 the split projections and the row-parallel layers each reduce a partial
+        # over the TP group, which the fused and biased reference layers would drop.
+        if self.config.tp == 1:
+            self.numerics_swaps = {
+                "projections": sum(
+                    fuse_single_projection(block, tp_degree=self.config.tp)
+                    for block in module.single_transformer_blocks
+                ),
+                "biased_rows": restore_reference_row_bias(module, tp_degree=self.config.tp),
+            }
         if self.torch_compile:
             from difflet.backends.cuda.hunyuan_video.numerics import (
                 preserve_reference_compiled_ops,
             )
 
             self.reference_compile_ops = preserve_reference_compiled_ops(
-                self.repeated_blocks(module), tp_degree=self.config.tp
+                self.repeated_blocks(module)
             )
 
     def get_example_inputs(self):

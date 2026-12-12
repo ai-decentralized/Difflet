@@ -1,8 +1,8 @@
 # Original HunyuanVideo on CUDA
 
-Single-GPU BF16 support for the original
-`hunyuanvideo-community/HunyuanVideo` Diffusers checkpoint, using Difflet's transformer
-and the shared GPU application, Python API, CLI and resident HTTP server.
+BF16 support for the original `hunyuanvideo-community/HunyuanVideo` Diffusers checkpoint
+on one GPU or, with tensor parallelism, across several, using Difflet's transformer and the
+shared GPU application, Python API, CLI and resident HTTP server.
 
 ## Usage
 
@@ -18,6 +18,16 @@ DIFFLET_BACKEND=cuda difflet serve \
   --height 320 --width 512 --num-frames 61
 ```
 
+Add `--tp-degree 2` to shard the transformer across two GPUs under `torchrun`, and `--sp` for
+sequence parallelism inside the tensor-parallel group; `difflet run` only (4 and 8 also divide the
+24 heads, but only 2 is measured):
+
+```bash
+DIFFLET_BACKEND=cuda difflet run \
+  --model-id hunyuanvideo-community/HunyuanVideo --tp-degree 2 --sp \
+  --seed 0 --prompt "a cat walking across a sunlit garden" --output video.mp4
+```
+
 Add `--torch-compile` for opt-in regional compilation of the 60 dual-stream and
 single-stream blocks; the token refiner remains eager. In the Python factory, set
 `application_kwargs={"torch_compile": True}` for the same option.
@@ -30,20 +40,37 @@ are 320×512×61, 50 steps, guidance 6 and 24 fps. Llama retains up to 256 token
 the reference template crop; longer prompts are refused. CLIP uses the reference
 77-token truncation. The CLI and server share one MP4 encoder.
 
-HunyuanVideo 1.5, image-to-video, negative prompts, TP/CP/SP, CFG-parallel, TeaCache,
-host VAE, TAEF1 and shape buckets are unsupported. The resident video service uses one
-worker, and smaller GPUs have not been qualified. `difflet run --dp 2 --requests` ran four
-requests on two H200 141 GB, each output identical to the same request on one card, with
-generation 1.98× faster than on one card.
+HunyuanVideo 1.5, image-to-video, negative prompts, CP, CFG-parallel, TeaCache, host VAE,
+TAEF1 and shape buckets are unsupported. `difflet serve` keeps one GPU per replica and refuses
+`--tp-degree` above 1 and `--sp`. The resident video service uses one worker, and smaller GPUs
+have not been qualified. `difflet run --dp 2 --requests` ran four requests on two H200 141 GB,
+each output identical to the same request on one card, with generation 1.98× faster than on one
+card.
 
 ## Numerical implementation
 
 Strict checkpoint loading restores the reference's concatenated single-stream projection
-and biased linear rounding at TP=1. Compact joint attention preserves padded text masks.
+and biased linear rounding at TP=1. At `--tp-degree` above 1 each GPU loads its shards of the
+same checkpoint, the AdaLN modulation linears included; the split single-stream projections and
+the row-parallel linears then sum their partial outputs across the GPUs, so those two TP=1
+layers are not used. Compact joint attention preserves padded text masks.
 The adapter preserves the reference driver's BF16-rounded latents and timesteps; upcasting
 a received timestep does not recover lost precision. Regional compilation retains native
 linear and normalization operations at compiler boundaries to preserve reference rounding.
 Other block operations compile through Inductor. Shared Trainium defaults remain unchanged.
+
+## Tensor and sequence parallelism
+
+`--tp-degree 2` and `--tp-degree 2 --sp` were gated on two RTX PRO 6000 Blackwell Server Edition
+cards (PCIe through the host bridge, no NVLink) at 320×512×61, 50 steps, seeds 0–7, through
+`difflet run --requests`, against stock diffusers with the gate used for FLUX.1-dev's TP: per seed,
+relative to diffusers against itself with its bf16 gemm reductions flipped. Both pass (mean PSNR
+39.30 dB and 38.25 dB against the floor's 37.91 dB), and one forward of the DiT measures 0.99–1.01×
+diffusers' bf16 error against an fp32 reference (bar 1.15×). A request takes 44.0 s on two cards
+against 69.2 s on one (1.57×; compiled 41.5 s against 64.2 s), and each card holds 43 GiB instead
+of 55 GiB. Compiled output was bit-identical to eager at one GPU, TP2 and TP2 with SP (seeds 0–2).
+Per-seed numbers, the block-level comparison and the communication cost are in the
+[GPU backend results](gpu-backend-results.md#tensor-parallelism-hunyuanvideo-original).
 
 ## Verified scope
 
