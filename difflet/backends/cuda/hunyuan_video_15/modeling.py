@@ -24,6 +24,15 @@ every process. The joint attention attends the whole sequence across the CP grou
 (``joint_ulysses_attention``) or by all-gathering the video keys and values (``gather_kv``),
 with the same kernel choice as one GPU. The blocks' output is all-gathered before the output
 norm, so ``norm_out`` and ``proj_out`` see every token, as on one GPU.
+
+At ``tp_degree`` > 1 the 54 dual-stream blocks are sharded over the tensor-parallel group as
+Trainium's HunyuanVideo 1.5 shards them: Q/K/V column-parallel (each rank keeps whole heads),
+the output projections and the FFNs' second linears row-parallel, and the AdaLN modulation
+linears column-parallel with gathered output. The token refiner, embedders and output layer
+stay whole on every rank. With ``sp_enabled`` (Megatron sequence parallelism) the video stream
+is sharded along the sequence through the blocks: its attention and FFN gather it first and
+reduce-scatter their row-parallel partials, adding the bias once after the reduce-scatter as
+the all-reduce path does. Tensor and context parallelism do not run together.
 """
 
 from __future__ import annotations
@@ -53,10 +62,14 @@ from difflet.backends.cuda.hunyuan_video_15.qk_norm_rope import (
 )
 from difflet.ops import (
     ColumnParallelLinear,
+    RowParallelLinear,
     attention,
+    gather_from_sequence_parallel_region,
     gather_from_tensor_model_parallel_region_with_dim,
     get_cp_group,
     joint_ulysses_attention,
+    reduce_scatter_to_sequence_parallel_region,
+    scatter_to_sequence_parallel_region,
 )
 
 
@@ -75,6 +88,73 @@ def _bind_projections(module):
             setattr(module, name, replacement)
         else:
             _bind_projections(child)
+
+
+def _column(linear: nn.Linear, *, gather_output: bool) -> nn.Module:
+    return ColumnParallelLinear(
+        linear.in_features,
+        linear.out_features,
+        bias=linear.bias is not None,
+        gather_output=gather_output,
+    )
+
+
+def _row(linear: nn.Linear, *, sequence_sharded: bool) -> nn.Module:
+    # A sequence-sharded output returns its partial and the bias: the caller reduce-scatters
+    # the partial and adds the bias once, as the all-reduce path adds it after its reduce.
+    # The GPU layers sum the partials in the activation dtype, BF16 (Trainium's HunyuanVideo
+    # 1.5 sums them in FP32).
+    return RowParallelLinear(
+        linear.in_features,
+        linear.out_features,
+        bias=linear.bias is not None,
+        input_is_parallel=True,
+        reduce_output=not sequence_sharded,
+        skip_bias_add=sequence_sharded,
+        reduce_dtype=torch.bfloat16,
+    )
+
+
+def _reduce_scatter_out(layer: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
+    """A sequence-sharded row-parallel output: the partials summed into this rank's sequence
+    shard, then the bias once."""
+    partial, bias = layer(hidden_states)
+    return reduce_scatter_to_sequence_parallel_region(partial, dim=1) + bias
+
+
+class _SequenceParallelFeedForward(nn.Module):
+    """The video stream's FFN under sequence parallelism: gather the sequence shards, run
+    Diffusers' ``net`` (column-parallel GELU projection, then row-parallel output), and
+    reduce-scatter the partials. Holds ``net`` itself, so state keys stay ``ff.net.*``."""
+
+    def __init__(self, net: nn.ModuleList) -> None:
+        super().__init__()
+        self.net = net
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        hidden_states = gather_from_sequence_parallel_region(hidden_states, dim=1)
+        hidden_states = self.net[1](self.net[0](hidden_states))
+        return _reduce_scatter_out(self.net[2], hidden_states)
+
+
+def _install_tensor_parallel(model: nn.Module, *, tp: int, sp: bool) -> None:
+    """Shard every dual-stream block's linears over the TP group, in place (built on the meta
+    device; each rank loads its shards). State keys are unchanged."""
+    for block in model.transformer_blocks:
+        attn = block.attn
+        for name in ("to_q", "to_k", "to_v", "add_q_proj", "add_k_proj", "add_v_proj"):
+            setattr(attn, name, _column(getattr(attn, name), gather_output=False))
+        attn.to_out[0] = _row(attn.to_out[0], sequence_sharded=sp)
+        attn.to_add_out = _row(attn.to_add_out, sequence_sharded=False)
+        attn.heads //= tp
+        for ff, sequence_sharded in ((block.ff, sp), (block.ff_context, False)):
+            ff.net[0].proj = _column(ff.net[0].proj, gather_output=False)
+            ff.net[2] = _row(ff.net[2], sequence_sharded=sequence_sharded)
+        if sp:
+            block.ff = _SequenceParallelFeedForward(block.ff.net)
+        # 2 x 25.2M parameters per block: about a third of the DiT.
+        block.norm1.linear = _column(block.norm1.linear, gather_output=True)
+        block.norm1_context.linear = _column(block.norm1_context.linear, gather_output=True)
 
 
 def _prepare_compact_attention_bias(valid: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
@@ -167,6 +247,17 @@ def _(query, key, value, lengths, video, scale, mode):
 
 
 class _AttentionProcessor:
+    """``sequence_parallel``: the video stream arrives sharded along the sequence over the TP
+    group; it is gathered before the projections and its output reduce-scattered back."""
+
+    def __init__(self, sequence_parallel: bool = False):
+        self.sequence_parallel = sequence_parallel
+
+    def _video_out(self, attn, result):
+        if self.sequence_parallel:
+            return _reduce_scatter_out(attn.to_out[0], result)
+        return attn.to_out[0](result)
+
     def __call__(
         self,
         attn,
@@ -175,6 +266,8 @@ class _AttentionProcessor:
         attention_mask=None,
         image_rotary_emb=None,
     ):
+        if self.sequence_parallel:
+            hidden_states = gather_from_sequence_parallel_region(hidden_states, dim=1)
         query = attn.to_q(hidden_states).unflatten(2, (attn.heads, -1))
         key = attn.to_k(hidden_states).unflatten(2, (attn.heads, -1))
         value = attn.to_v(hidden_states).unflatten(2, (attn.heads, -1))
@@ -201,7 +294,7 @@ class _AttentionProcessor:
         result, context = result.split(
             (hidden_states.shape[1], encoder_hidden_states.shape[1]), dim=1
         )
-        return attn.to_out[1](attn.to_out[0](result)), attn.to_add_out(context)
+        return attn.to_out[1](self._video_out(attn, result)), attn.to_add_out(context)
 
     @staticmethod
     def _attend(query, key, value, scale, attention_mask, video):
@@ -227,7 +320,8 @@ class _PrefixAttentionProcessor(_AttentionProcessor):
     With a ``cp_mode`` the blocks run context-parallel: ``video`` is this rank's block of the
     video tokens and ``lengths`` count this rank's rows."""
 
-    def __init__(self, cp_mode: str | None = None):
+    def __init__(self, cp_mode: str | None = None, sequence_parallel: bool = False):
+        super().__init__(sequence_parallel)
         self.cp_mode = cp_mode
 
     def _attend(self, query, key, value, scale, lengths, video):
@@ -289,6 +383,8 @@ class _JointAttentionProcessor(_PrefixAttentionProcessor):
             return super().__call__(
                 attn, hidden_states, encoder_hidden_states, attention_mask, image_rotary_emb
             )
+        if self.sequence_parallel:
+            hidden_states = gather_from_sequence_parallel_region(hidden_states, dim=1)
         heads, head_dim = attn.heads, attn.norm_q.weight.shape[0]
         inner = heads * head_dim
         qkv = F.linear(hidden_states, attn._packed_qkv_weight, attn._packed_qkv_bias)
@@ -333,7 +429,7 @@ class _JointAttentionProcessor(_PrefixAttentionProcessor):
         result, context = result.split_with_sizes(
             [result.shape[1] - context_len, context_len], dim=1
         )
-        return attn.to_out[0](result), attn.to_add_out(context)
+        return self._video_out(attn, result), attn.to_add_out(context)
 
 
 class _CompactRefiner(nn.Module):
@@ -386,11 +482,19 @@ class HunyuanVideo15Transformer3DModel(nn.Module):
             ]
         )
         cp_mode = config.cp_mode if config.cp_degree > 1 else None
+        tp = int(config.tp_degree)
+        # Sequence parallelism shards the video stream over the TP group: nothing to shard
+        # at tp=1.
+        self.sequence_parallel = bool(config.sp_enabled) and tp > 1
         for block in self.transformer_blocks:
-            block.attn.set_processor(_JointAttentionProcessor(cp_mode))
+            block.attn.set_processor(_JointAttentionProcessor(cp_mode, self.sequence_parallel))
         self.norm_out = AdaLayerNormContinuous(inner, inner, elementwise_affine=False, eps=1e-6)
         self.proj_out = nn.Linear(inner, config.out_channels)
-        _bind_projections(self)
+        if tp > 1:
+            # The layers outside the blocks stay nn.Linear, whole on every rank.
+            _install_tensor_parallel(self, tp=tp, sp=self.sequence_parallel)
+        else:
+            _bind_projections(self)
 
     @torch.no_grad()
     def pack_attention_projections(self):
@@ -504,12 +608,15 @@ class HunyuanVideo15Transformer3DModel(nn.Module):
             # pack one RoPE table per forward.
             context = context[:, : int(lengths[0]) - hidden_states.shape[1]]
             table = pack_rope_table(rope[0], rope[1], context.shape[1], hidden_states.dtype)
-            joint = (rope[0], rope[1], table)
-            for block in self.transformer_blocks:
-                hidden_states, context = block(hidden_states, context, temb, None, joint)
-        else:
-            for block in self.transformer_blocks:
-                hidden_states, context = block(hidden_states, context, temb, lengths, rope)
+            rope, lengths = (rope[0], rope[1], table), None
+        # Sequence parallelism: the blocks hold this rank's shard of the video stream; the
+        # context, lengths and rope stay whole, since each attention gathers the stream first.
+        if self.sequence_parallel:
+            hidden_states = scatter_to_sequence_parallel_region(hidden_states, dim=1)
+        for block in self.transformer_blocks:
+            hidden_states, context = block(hidden_states, context, temb, lengths, rope)
+        if self.sequence_parallel:
+            hidden_states = gather_from_sequence_parallel_region(hidden_states, dim=1)
         hidden_states = self._gather_video(hidden_states)
         output = self.proj_out(self.norm_out(hidden_states, temb))
         output = output.reshape(batch, frames, height, width, -1).permute(0, 4, 1, 2, 3)

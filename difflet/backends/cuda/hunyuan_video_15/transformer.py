@@ -1,4 +1,10 @@
-"""HunyuanVideo 1.5 transformer loading through the shared GPU lifecycle."""
+"""HunyuanVideo 1.5 transformer loading through the shared GPU lifecycle.
+
+Each rank keeps its tensor-parallel shards of the diffusers checkpoint (at tp=1 every tensor
+loads whole). Under ``torchrun`` with ``--tp-degree N`` the dual-stream blocks' Megatron layers
+run their collectives over the TP group and ``--sp`` shards the video stream across it
+(``modeling.py``); with ``--cfg-parallel`` as well, each CFG branch runs on its own TP group.
+"""
 
 from __future__ import annotations
 
@@ -10,11 +16,11 @@ from difflet.pipeline.parallel_mesh import MeshSpec
 
 
 class CudaHunyuanVideo15TransformerApplication(GpuComponent):
-    """The transformer on one device.
+    """The transformer on one device: whole, or this rank's tensor-parallel shards.
 
-    Under CFG-parallel each of two processes holds the whole transformer on a cfg=2 mesh and
-    the guider (``guidance.py``) hands it one branch per step, so every call, the warm-up
-    included, stays batch 1.
+    Under CFG-parallel the mesh is cfg=2 (by tp): each CFG branch's processes hold the
+    transformer and the guider (``guidance.py``) hands it one branch per step, so every call,
+    the warm-up included, stays batch 1.
 
     Under context parallelism ``config.cp_degree`` processes each hold the whole transformer on
     a cp mesh; each carries one block of the video tokens through the blocks and every one
@@ -32,7 +38,9 @@ class CudaHunyuanVideo15TransformerApplication(GpuComponent):
 
     def __init__(self, *, model_path, config, device=None, torch_compile=False, cfg_parallel=False):
         super().__init__(
-            config=MeshSpec(cfg=2 if cfg_parallel else 1, cp=config.cp_degree, tp=1),
+            config=MeshSpec(
+                cfg=2 if cfg_parallel else 1, cp=config.cp_degree, tp=int(config.tp_degree)
+            ),
             device=device,
             dtype=config.torch_dtype,
             torch_compile=torch_compile,
@@ -41,11 +49,11 @@ class CudaHunyuanVideo15TransformerApplication(GpuComponent):
         self.dit_config = config
 
     def _refuse_load_without_its_world(self):
-        """A cfg=2 or cp>1 transformer holds one CFG branch or one block of the video tokens per
-        process: loading it needs a process group of the mesh's world size (the CLI re-execs
-        itself under torchrun for this). Refuse before the weights are read rather than fail in
-        the warm-up's or the first step's first collective. Compile needs no group: the CLI
-        parent writes the manifest before torchrun starts the ranks."""
+        """A cfg=2, cp>1 or tp>1 transformer holds one CFG branch, one block of the video tokens
+        or one shard of the blocks per process: loading it needs a process group of the mesh's
+        world size (the CLI re-execs itself under torchrun for this). Refuse before the weights
+        are read rather than fail in the warm-up's or the first step's first collective. Compile
+        needs no group: the CLI parent writes the manifest before torchrun starts the ranks."""
         need = self.config.world_size
         if need == 1:
             return
@@ -57,7 +65,7 @@ class CudaHunyuanVideo15TransformerApplication(GpuComponent):
                 f"GPUs, but this process has {'no' if have is None else f'a world-{have}'} "
                 "torch.distributed process group: run under "
                 f"`torchrun --nproc_per_node={need}` (the difflet CLI does this for "
-                "--cfg-parallel and --cp-degree)"
+                "--cfg-parallel, --cp-degree and --tp-degree)"
             )
 
     def load(
@@ -81,13 +89,15 @@ class CudaHunyuanVideo15TransformerApplication(GpuComponent):
         with init_empty_weights(include_buffers=False):
             return HunyuanVideo15Transformer3DModel(self.dit_config).to(dtype=self.dtype)
 
-    def load_weights(self, module):
+    def get_state_dict(self):
+        """The full checkpoint; the base class keeps this rank's shards of it and loads them
+        strictly."""
         from safetensors.torch import load_file
 
         state = {}
         for file in sorted(set(build_weight_map(self.model_path).values())):
             state.update(load_file(file))
-        module.load_state_dict(state, strict=True)
+        return state
 
     def apply_load_time_swaps(self, module):
         # On the device and before compile: one QKV GEMM per stream for the joint attention

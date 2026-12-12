@@ -90,9 +90,10 @@ def tensor_parallel_refusal(
 
     A degree outside ``ModelSpec.tp_degrees`` does not divide the DiT's heads or sharded widths,
     and ``--sp`` shards the image tokens, ``(height / p) x (width / p)`` for the spec's
-    ``sequence_token_pixels`` ``p``, across the TP group. Checked here, before any download or
-    load, rather than when the sharded module is built. A model that runs no TP is refused by
-    ``unsupported_parallel`` instead."""
+    ``sequence_token_pixels`` ``p``, across the TP group. TP next to ``--cp-degree > 1`` is
+    refused for a model that runs both: no model has been measured with the two together on
+    GPUs. Checked here, before any download or load, rather than when the sharded module is
+    built. A model that runs no TP is refused by ``unsupported_parallel`` instead."""
     tp = int(parallel.tp_degree)
     if tp <= 1 or not spec.tp_degrees:
         return None
@@ -101,6 +102,11 @@ def tensor_parallel_refusal(
         return (
             f"--tp-degree {tp} does not split {spec.display_name}'s layers evenly; it runs "
             f"--tp-degree {degrees}"
+        )
+    if parallel.cp_degree > 1:
+        return (
+            f"--tp-degree {tp} with --cp-degree > 1 is not supported for {spec.display_name} on "
+            "GPUs yet; run one of them alone"
         )
     pixels = spec.sequence_token_pixels
     if parallel.sp_enabled and pixels:

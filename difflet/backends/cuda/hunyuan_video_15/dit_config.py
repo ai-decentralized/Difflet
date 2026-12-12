@@ -36,6 +36,11 @@ class HunyuanVideo15DiTConfig:
     text_2_seq_len: int = 256
     image_tokens: int = 729
     torch_dtype: torch.dtype = torch.bfloat16
+    # The degree ``modeling.py`` shards the dual-stream blocks over, and Megatron sequence
+    # parallelism of the video stream inside that group (the GPU policy refuses a degree or
+    # a shape that does not divide before any load).
+    tp_degree: int = 1
+    sp_enabled: bool = False
     #: Context parallelism: the video tokens split over ``cp_degree`` processes, attending in
     #: ``cp_mode`` (``ulysses`` or ``gather_kv``; the spec's ``cp_modes``).
     cp_degree: int = 1

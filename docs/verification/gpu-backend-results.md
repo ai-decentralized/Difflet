@@ -10,7 +10,8 @@ Wan 2.2's checks with the fused eager blocks are from H200s. The video models' `
 `serve --dp-degree 2` tables are from two H200 141 GB, and from two B200 180 GB for MiniMax-H3.
 Wan's context parallelism is from two RTX PRO 6000 Server Edition cards on PCIe.
 FLUX.1-dev's tensor-parallel numbers are from four RTX PRO 6000 Server Edition cards on
-one host (PCIe through the host bridge, NCCL peer-to-peer, no NVLink), torch 2.11.0+cu128.
+one host (PCIe through the host bridge, NCCL peer-to-peer, no NVLink), torch 2.11.0+cu128;
+HunyuanVideo 1.5's from four cards of the same kind and topology.
 
 Statuses: **PASS** (ran end to end) / **LIMIT** (works with a documented constraint) / **N/A**
 (refused by design) / **NOT MEASURED** (not refused, not run).
@@ -138,6 +139,66 @@ cards connected by NVLink the all-reduces would take under 10 ms and TP2 would c
 halving the DiT forward; on hosts where NCCL goes through host memory (about 12 GB/s on the earlier
 two-card PRO 6000 hosts) they would take ~180 ms, and TP2 would likely be slower than one card.
 Both are estimates from the measured bytes, not runs.
+
+## Tensor parallelism: HunyuanVideo 1.5
+
+`difflet run --requests` with `--tp-degree 2` or 4 (and `--sp`), and with `--tp-degree 2
+--cfg-parallel`, on four RTX PRO 6000s against one card of the same kind: 50 steps, guidance 6, one
+prompt, eager unless noted. HunyuanVideo 1.5 has no documented diffusers noise floor on GPUs, so
+the gate is relative to one GPU's own: per seed, one GPU against one GPU with torch's bf16 gemm
+reduction setting flipped is the floor, and each layout is compared with one GPU. Gate A takes the
+means over seeds (PSNR at least the floor's mean − 1.21 dB, cosine deviation at most 1.3225× the
+floor's), gate B every seed against the floor's worst seed, as for FLUX.1-dev above.
+
+| PSNR against one GPU | seeds | min | mean | max | gates A / B |
+|---|---|---|---|---|---|
+| 320×512×61: one GPU, reduction setting flipped (the floor) | 0–7 | 15.77 | 21.94 | 27.32 | — |
+| `--tp-degree 2` (also with `--sp`, and with `--cfg-parallel`) | 0–7 | 16.39 | 21.61 | 27.03 | pass / pass |
+| `--tp-degree 4` | 0–7 | 16.47 | 21.62 | 25.55 | pass / pass |
+| `--tp-degree 4 --sp` | 0–7 | 16.26 | 22.59 | 27.80 | pass / pass |
+| 480×848×121: the floor | 0–1 | 15.91 | 16.56 | 17.20 | — |
+| `--tp-degree 2` (also with `--cfg-parallel`) | 0–1 | 16.03 | 17.88 | 19.73 | pass / pass |
+
+`--tp-degree 2 --sp` and `--tp-degree 2 --cfg-parallel` give output bit-identical to `--tp-degree 2`
+on every seed (SP adds each row-parallel bias once after its reduce-scatter, as TP adds it after
+its all-reduce; CFG-parallel alone is bit-identical to one GPU). At four ranks SP's reduce-scatters
+sum in another order than TP's all-reduces, so `--tp-degree 4 --sp` differs from `--tp-degree 4`.
+The 50-step sampling magnifies rounding-level differences unevenly: the floor spans 15.8 to 27.3 dB
+over the eight seeds, and TP2 lands between 4.0 dB below it and 7.6 dB above it per seed. On the
+first four seeds alone, TP2's and TP4's means were 0.44 dB and 0.17 dB short of gate A (TP2's cosine
+deviation 1.09× the bar) while gate B passed; over all eight, as the FLUX.1-dev and HunyuanVideo
+gates are sized, both gates pass.
+
+At the DiT level (one forward at 320×512×61 on fixed inputs, seeds 0–2, rel_l1 against diffusers'
+fp32 transformer as a multiple of diffusers' bf16 error, gate 1.15×): one GPU 0.91–0.98×, TP2 and TP2
+with SP 0.84–0.92×, TP4 0.85–0.91×, TP4 with SP 0.83–1.12×. Block by block, TP2's output differs from
+one GPU's by 0.069 rel_l1 after the last of the 54 blocks (seed 0) and TP4's by 0.065, against 0.073
+for one card with its reduction setting flipped: each row-parallel sum becomes bf16 partials and a
+bf16 add, the same kind of change.
+
+| Warm request | 320×512×61 | 480×848×121 | DiT forward, 320×512×61 | Memory per card, 320 / 480 |
+|---|---|---|---|---|
+| One GPU | 38.3 s | 411.4 s | 354 ms | 46.7 / 62.7 GiB |
+| `--tp-degree 2` | 37.6 s, 1.02× | 286.5 s, 1.44× | 355 ms | 38.9 / 55.8 GiB |
+| `--tp-degree 2 --sp` | 36.8 s, 1.04× | 280.2 s, 1.47× (seed 0) | 346 ms | 38.9 / 55.5 GiB |
+| `--tp-degree 4` | 37.7 s, 1.02× | not run | 364 ms | 34.7 GiB / — |
+| `--tp-degree 4 --sp` | 34.4 s, 1.11× | refused | 326 ms | 34.7 GiB / — |
+| `--cfg-parallel` | 20.3 s, 1.89× | 212.0 s, 1.94× (two cards) | — | 46.9 GiB / — |
+| `--tp-degree 2 --cfg-parallel` | 20.0 s, 1.92× | 149.2 s, 2.76× | — | 38.9 / 55.8 GiB |
+
+Requests are medians over the seeds after a warm-up request; the 480×848×121 `--cfg-parallel` time
+is the [HunyuanVideo 1.5 guide](hunyuanvideo15-cuda.md#cfg-parallel-on-two-gpus)'s, on the same kind
+of cards, so TP2 × CFG-parallel is 1.42× faster than CFG-parallel alone there. Memory is the most
+`nvidia-smi` reported in use; the text encoders and the VAE stay whole on every card, and the DiT's
+weights drop from 15.5 GiB to 7.9 GiB at TP2 and 4.1 GiB at TP4. At 320×512×61 the 2048-wide blocks
+give TP little to save: one TP2 forward moves 4.2 GiB in 216 all-reduces (108 of them 42 MB, 1.2 ms
+each between these cards), about 134 ms not overlapped with compute, close to what halving the
+GEMMs (156 → 84 ms) and attention (122 → 70 ms) saves, while the elementwise work (about 60 ms) is
+not split. At 480×848×121 attention, split by heads, grows with the square of the sequence and
+dominates. Compiled (seeds 0–1 at 320×512×61): one GPU 39.5 s, TP2 37.5 s, TP2 with SP 41.3 s;
+compiled TP2 lands 23.5 and 23.9 dB from compiled one GPU, where one GPU's compiled and eager outputs
+are themselves 24.9 and 15.1 dB apart, and under compile TP2 with SP is not bit-identical to TP2
+(Inductor generates kernels per shape).
 
 ## Original HunyuanVideo
 

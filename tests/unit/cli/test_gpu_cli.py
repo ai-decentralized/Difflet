@@ -77,9 +77,12 @@ def _orch(spec, **over):
     return GpuOrchestrator(_args(spec, **over), spec)
 
 
-def _refused_degree(spec) -> str:
-    """A parallel degree ``spec`` refuses on GPUs: Flux runs TP, the others no TP."""
-    return "cp_degree" if spec.tp_degrees else "tp_degree"
+def _refused_degrees(spec) -> dict[str, int]:
+    """Parallel degrees ``spec`` refuses on GPUs: TP for a model that runs none, CP for one that
+    runs TP and no CP, and the two together for one that runs both."""
+    if not spec.tp_degrees:
+        return {"tp_degree": 2}
+    return {"tp_degree": 2, "cp_degree": 2} if spec.cp_modes else {"cp_degree": 2}
 
 
 class _App:
@@ -236,6 +239,11 @@ def _refusals():
                 tp, px = spec.tp_degrees[0], spec.sequence_token_pixels
                 over = {"tp_degree": tp, "sp_enabled": True, "height": px * (tp + 1), "width": px}
                 cases.append((over, f"{tp + 1} image tokens"))
+            if spec.cp_modes:
+                # TP and CP do not run together on GPUs.
+                tp = spec.tp_degrees[0]
+                over = {"tp_degree": tp, "cp_degree": 2}
+                cases.append((over, f"--tp-degree {tp} with --cp-degree > 1 is not supported"))
         else:
             cases.append(({"tp_degree": 2}, PARALLEL_MODE_FLAGS["tp"]))
         if not spec.accepts_sequence_parallel:
@@ -362,9 +370,11 @@ def test_batch_dispatch_refuses_before_request_or_model_io(spec, command, monkey
         "difflet.pipeline.path_resolver.resolve_model_path",
         lambda *a, **kw: pytest.fail("refuse before resolving the snapshot"),
     )
-    flag = "--" + _refused_degree(spec).replace("_", "-")
-    with pytest.raises(SystemExit, match=flag):
-        cli.main([command, "--model-id", spec.cli_model_ids[0], "--requests", "r.jsonl", flag, "2"])
+    degrees = _refused_degrees(spec)
+    flags = [("--" + name.replace("_", "-"), str(value)) for name, value in degrees.items()]
+    argv = [command, "--model-id", spec.cli_model_ids[0], "--requests", "r.jsonl"]
+    with pytest.raises(SystemExit, match=flags[0][0]):
+        cli.main(argv + [part for flag in flags for part in flag])
 
 
 def test_run_refuses_unsupported_flags_before_any_download(spec, recorder, monkeypatch):
@@ -375,7 +385,7 @@ def test_run_refuses_unsupported_flags_before_any_download(spec, recorder, monke
         lambda *a, **kw: pytest.fail("must refuse before resolving the snapshot"),
     )
     with pytest.raises(SystemExit) as exc:
-        _orch(spec, **{_refused_degree(spec): 2}).run()
+        _orch(spec, **_refused_degrees(spec)).run()
     assert "not supported" in str(exc.value) and recorder == []
 
 

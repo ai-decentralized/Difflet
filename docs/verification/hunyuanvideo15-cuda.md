@@ -26,8 +26,9 @@ A 121-frame request takes about seven minutes on an RTX PRO 6000, longer than th
 default 300 s request timeout, hence `--request-timeout`.
 
 Add `--torch-compile` to compile the 54 transformer blocks; the token refiner, text encoders
-and VAE stay eager. In Python, pass `parallel=DiffletParallelConfig(tp_degree=1)`: without it
-the registry's Trainium layout (TP2 × CFG2) is used and refused. Set
+and VAE stay eager. In Python, pass `parallel=DiffletParallelConfig(tp_degree=1)` for one GPU:
+without it the registry's Trainium layout (TP2 × CFG2) is used, which runs on four GPUs under
+`torchrun` ([tensor parallelism](#tensor-and-sequence-parallelism)). Set
 `application_kwargs={"torch_compile": True}` to compile.
 `pipe(prompt=..., num_inference_steps=50, guidance_scale=6, seed=0)` returns CPU FP32 video in
 `(B, C, F, H, W)` layout, scaled to `[-1, 1]`.
@@ -35,12 +36,13 @@ the registry's Trainium layout (TP2 × CFG2) is used and refused. Set
 Each loaded application has one shape and generates one prompt at a time. Height and width
 must be multiples of 16, and frames `4n+1`. Defaults are 480×848×121, 50 steps, guidance 6
 and 24 fps. Classifier-free guidance runs its two branches one after the other on the same
-GPU, or one branch per GPU with [`--cfg-parallel`](#cfg-parallel-on-two-gpus). Negative
+GPU, or one branch per GPU with [`--cfg-parallel`](#cfg-parallel-on-two-gpus); the transformer
+can also be split across GPUs with [`--tp-degree`](#tensor-and-sequence-parallelism). Negative
 prompts work through `difflet run --negative-prompt`, `--requests` batches, `--dp` runs, the
 Python API and the server. One request can also run on two GPUs with
 [context parallelism](#context-parallel-on-two-gpus).
 
-Image-to-video, the 720p checkpoints, TP/SP, ring attention, TeaCache, host VAE, TAEF1 and
+Image-to-video, the 720p checkpoints, ring attention, TeaCache, host VAE, TAEF1 and
 shape buckets are not supported. `difflet run --dp 2 --requests` ran four requests on two
 H200 141 GB, each output identical to the same request on one card, with generation 1.99×
 faster than on one card.
@@ -131,6 +133,41 @@ seeds 0–3, one with a negative prompt.
   54 blocks, as one GPU's eager and compiled outputs do. On a 480×848×33 request with 4 steps,
   compiled CP scores PSNR 19.4 dB against one GPU compiled, and one GPU's eager and compiled
   videos 17.7 dB against each other (over [-1, 1]).
+
+## Tensor and sequence parallelism
+
+`difflet run --tp-degree 2` (or 4, 8) shards the transformer across GPUs, and `difflet run`
+relaunches itself under `torchrun`. The 54 dual-stream blocks are split as on Trainium: each GPU
+keeps its share of the attention heads and of the feed-forward and AdaLN modulation layers, and
+loads only those shards of the checkpoint. The token refiner, the embedders, the text encoders and
+the VAE stay whole on every GPU. `--sp` adds sequence parallelism inside the tensor-parallel group:
+the video tokens are split across the GPUs between the blocks. Each latent frame's tokens must
+divide by the degree, so 320×512 runs `--sp` at 2 or 4 and 480×848 at 2; other shapes are refused
+before anything loads. `--tp-degree 2 --cfg-parallel` runs each guidance branch on its own two
+GPUs, four in all. From Python, start `cfg × tp` processes with `torchrun` and pass the same
+`DiffletParallelConfig`. `difflet serve` refuses `--tp-degree` above 1 and `--sp`, and
+`--tp-degree` together with `--cp-degree` is refused.
+
+```bash
+DIFFLET_BACKEND=cuda difflet run \
+  --model-id hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v \
+  --tp-degree 2 --cfg-parallel \
+  --seed 0 --prompt "a cat walking across a sunlit garden" --output video.mp4
+```
+
+Checked with `difflet run --requests` on four RTX PRO 6000 Blackwell Server Edition 96 GB (PCIe
+through the host bridge, no NVLink), in eager mode, against one GPU of the same kind. Each card
+rounds a split projection's partial sums to BF16 before they are added, so the output is not
+bit-identical to one GPU's; the gate is relative to one GPU's own BF16 noise floor, one GPU with
+torch's BF16 GEMM reduction setting flipped. Over eight seeds at 320×512×61, and two at
+480×848×121, every layout passes it. On two GPUs `--sp` does not change the output, and adding
+`--cfg-parallel` to `--tp-degree 2` does not either: both are bit-identical to `--tp-degree 2`
+alone. A 480×848×121 video takes 286 s on
+two GPUs and 149 s on four with `--cfg-parallel`, against 411 s on one (1.44× and 2.76×). At
+320×512×61 tensor parallelism saves little time, since moving activations between the cards costs
+about what splitting the compute saves. The transformer's weights take 7.9 GiB per card at
+`--tp-degree 2` instead of 15.5 GiB. Per-seed numbers, the speed table and the memory are in the
+[GPU backend results](gpu-backend-results.md#tensor-parallelism-hunyuanvideo-15).
 
 ## Matched comparison with vLLM-Omni
 
