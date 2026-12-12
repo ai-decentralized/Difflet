@@ -409,6 +409,28 @@ def test_a_tp_degree_the_spec_does_not_list_is_refused_before_any_load(tmp_path,
 
 
 @pytest.mark.parametrize(
+    "model",
+    [
+        s.model_type
+        for s in gpu_model_specs()
+        if s.tp_degrees and (s.accepts_cfg_parallel or s.cp_modes)
+    ],
+)
+def test_tp_beside_cfg_parallel_or_cp_is_refused_before_any_load(tmp_path, model):
+    # TP runs alone on GPUs: next to another axis the model runs, it is refused.
+    spec = gpu_model_spec(model)
+    tp = spec.tp_degrees[0]
+    beside = (
+        [({"cfg_parallel_enabled": True}, "--cfg-parallel")] if spec.accepts_cfg_parallel else []
+    )
+    if spec.cp_modes:
+        beside.append(({"cp_degree": 2, "cp_mode": spec.cp_modes[0]}, "--cp-degree > 1"))
+    for extra, flag in beside:
+        with pytest.raises(ValueError, match=f"--tp-degree {tp} with {flag} is not supported"):
+            _build(tmp_path, model, parallel=DiffletParallelConfig(tp_degree=tp, **extra))
+
+
+@pytest.mark.parametrize(
     "model", [s.model_type for s in gpu_model_specs() if s.sequence_token_pixels]
 )
 def test_sp_at_a_shape_whose_image_tokens_the_degree_does_not_divide_is_refused(tmp_path, model):
