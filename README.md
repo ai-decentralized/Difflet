@@ -60,7 +60,7 @@ Three entry points share one engine:
 
 | Backend | `DIFFLET_BACKEND` | Status | Models | Parallelism | Details |
 |---|---|---|---|---|---|
-| NVIDIA GPUs | `cuda` | ✅ Supported (subset) | FLUX.1-dev, Qwen-Image, Wan 2.1/2.2, HunyuanVideo 1.0/1.5, LTX-2, MiniMax-H3 | DP, CFG-parallel (Wan, LTX-2, HunyuanVideo 1.5), CP (Wan, HunyuanVideo 1.5), TP and SP (FLUX.1-dev) | [GPU features](#nvidia-gpus) |
+| NVIDIA GPUs | `cuda` | ✅ Supported (subset) | FLUX.1-dev, Qwen-Image, Wan 2.1/2.2, HunyuanVideo 1.0/1.5, LTX-2, MiniMax-H3 | DP, CFG-parallel (Wan, LTX-2, HunyuanVideo 1.5), CP (Wan, HunyuanVideo 1.5), TP and SP (FLUX.1-dev), TP (LTX-2) | [GPU features](#nvidia-gpus) |
 | AWS Trainium2 (AOT) | `trainium` | ✅ Supported | All [supported models](#supported-models) | TP, CP, SP, CFG-parallel, DP | [Trainium features](#trainium) |
 | AWS Trainium2 / Trainium3 (native PyTorch) | `neuron` | ✅ Supported | FLUX.1-dev, Qwen-Image, Wan 2.1/2.2, HunyuanVideo 1.0/1.5, LTX-2 | TP, CP, SP, CFG-parallel, DP; FP8 (`--quant mxfp8`) on Trainium3 | [Native backend results](docs/verification/neuron-backend-results.md) |
 | Cloud TPU | `tpu` | 🧪 Experimental | FLUX.1-dev, Qwen-Image, Wan, HunyuanVideo, LTX-2 (`difflet serve` and the benchmark runners) | TP | [v5e benchmarks](benchmark/v5e/RESULTS.md) |
@@ -114,8 +114,8 @@ Which features each model supports today. ✅ = supported · ⚠️ = supported 
 
 ### NVIDIA GPUs
 
-`DIFFLET_BACKEND=cuda`. Each model copy runs on one GPU at tp=1 (FLUX.1-dev also across GPUs with
-`--tp-degree`), with no ahead-of-time compile step. Hardware coverage includes RTX PRO 6000
+`DIFFLET_BACKEND=cuda`. Each model copy runs on one GPU at tp=1 (FLUX.1-dev and LTX-2 also across
+GPUs with `--tp-degree`), with no ahead-of-time compile step. Hardware coverage includes RTX PRO 6000
 Blackwell (96 GB), A100 80 GB and B200 180GB; see the per-model limits below.
 
 | Model | CLI generation | Serving | `--torch-compile` | TeaCache (fixed cadence) | DP | CFG-parallel | TP / CP / SP | Multi-shape |
@@ -125,7 +125,7 @@ Blackwell (96 GB), A100 80 GB and B200 180GB; see the per-model limits below.
 | Wan 2.2 | ✅ video | ✅ video | ✅ | ❌ | ✅ ⁵ | ✅ ⁶ | CP ✅ ¹³ | ❌ |
 | Wan 2.1 ¹¹ | ✅ video | ✅ video | ✅ | ❌ | ✅ ⁵ | ✅ ⁶ | CP ✅ ¹³ | ❌ |
 | HunyuanVideo (original) | ✅ video ⁷ | ✅ video ⁷ | ✅ ⁷ | ❌ | ✅ ⁵ | — ¹ | ❌ | ❌ |
-| LTX-2 | ✅ video ⁸ | ✅ video ⁸ | ✅ ⁸ | ❌ | ✅ ⁵ | ✅ ¹² | ❌ | ❌ |
+| LTX-2 | ✅ video ⁸ | ✅ video ⁸ | ✅ ⁸ | ❌ | ✅ ⁵ | ✅ ¹² | TP ✅ ¹⁵ | ❌ |
 | HunyuanVideo 1.5 | ✅ video ⁹ | ✅ video ⁹ | ✅ ⁹ | ❌ | ✅ ⁵ | ✅ ⁶ | CP ✅ ¹³ | ❌ |
 | MiniMax-H3 | ✅ video + audio ¹⁰ | ✅ video + audio ¹⁰ | ✅ | ❌ | ✅ ⁵ | — ¹⁰ | ❌ | ❌ |
 
@@ -190,6 +190,14 @@ TeaCache (adaptive), TAEF1, and `--host-vae` are refused on GPUs for these model
    only. On RTX PRO 6000s over PCIe, output passes the gate relative to diffusers' own bf16 noise
    floor over eight seeds, a 1024² request runs 1.29× faster on two cards than on one (1.44× on four), and
    each card holds 22.8 GiB instead of 33.8 GiB.
+15. Tensor parallelism: `--tp-degree 2` (or 4, 8) shards both of LTX-2's streams across GPUs under
+   `torchrun`, and `--tp-degree 2 --cfg-parallel` runs each guidance branch on its own two GPUs;
+   `difflet run` only, default profile. As on Trainium, the gate is one transformer forward: its
+   error against an FP32 reference stays within 1.02× of one GPU's BF16 error (1.08× for the audio
+   with `--cfg-parallel`). After 40 guided steps a 512×768×121 video lands 22.5 to 45.3 dB from one
+   GPU's (note 12's scale), on some seeds up to 4.3 dB further than note 12's. On RTX PRO 6000s over PCIe
+   it is not faster at that shape (71.6 s on two cards, 69.3 s on one); each card holds 56.6 GiB
+   instead of 73.9 GiB (48.0 GiB on four). See the [LTX-2 CUDA guide](docs/verification/ltx2-cuda.md).
 
 Measured timings against stock diffusers, and the full pass/limit matrix, are in
 [docs/verification/gpu-backend-results.md](docs/verification/gpu-backend-results.md).

@@ -8,6 +8,7 @@ import torch
 
 from difflet.backends._torch_megatron.checkpoint import load_checkpoint_into
 from difflet.backends.cuda.ltx_2.dit_config import Ltx2DiTConfig
+from difflet.backends.cuda.ops_impl import parallel_mesh
 from difflet.backends.gpu.application import GpuComponent
 from difflet.pipeline.parallel_mesh import MeshSpec
 
@@ -18,6 +19,10 @@ class CudaLtx2TransformerApplication(GpuComponent):
     Under CFG-parallel two processes each hold the whole transformer on a cfg=2 mesh: the
     module splits guidance's batch of 2 by cfg rank and all-gathers both outputs, so every
     rank returns the full batch. The warm-up's example inputs are then batch 2.
+
+    Under tensor parallelism ``tp_degree`` processes each hold their shard of every block on a
+    tp mesh and read only that slice of the checkpoint; every rank returns the full prediction.
+    With CFG-parallel as well the mesh is cfg=2 x tp, one TP group per CFG branch.
     """
 
     # Fused bf16 modulation and gated residuals must retain eager intermediate
@@ -41,7 +46,7 @@ class CudaLtx2TransformerApplication(GpuComponent):
     ):
         # The application validated the profile and dtype; the config validated itself.
         self.generation_profile = generation_profile
-        mesh = MeshSpec(cfg=2 if config.cfg_parallel_enabled else 1, tp=1)
+        mesh = MeshSpec(cfg=2 if config.cfg_parallel_enabled else 1, tp=int(config.tp_degree))
         super().__init__(
             config=mesh, device=device, dtype=config.torch_dtype, torch_compile=torch_compile
         )
@@ -49,11 +54,12 @@ class CudaLtx2TransformerApplication(GpuComponent):
         self.dit_config = config
         self.load_report = None
 
-    def _refuse_cfg_without_its_world(self) -> None:
-        """A cfg=2 transformer holds one CFG branch per process: loading it needs the world-2
-        process group (the CLI re-execs itself under torchrun for this). Refuse before the
-        weights are read rather than fail in the warm-up gather. Compile needs no group:
-        the CLI parent writes the manifest before torchrun starts the ranks."""
+    def _refuse_load_without_its_world(self) -> None:
+        """A cfg=2 or tp>1 transformer holds one CFG branch or one weight shard per process:
+        loading it needs a process group of the mesh's world size (the CLI re-execs itself under
+        torchrun for this). Refuse before the weights are read rather than fail in the warm-up's
+        first collective. Compile needs no group: the CLI parent writes the manifest before
+        torchrun starts the ranks."""
         need = self.config.world_size
         if need == 1:
             return
@@ -61,12 +67,18 @@ class CudaLtx2TransformerApplication(GpuComponent):
         have = dist.get_world_size() if dist.is_available() and dist.is_initialized() else None
         if have != need:
             raise RuntimeError(
-                f"LTX-2 CFG-parallel runs one CFG branch per process on {need} GPUs, "
+                f"LTX-2 {self._parallel_label()} runs one process per GPU on {need} GPUs, "
                 f"but this process has {'no' if have is None else f'a world-{have}'} "
                 "torch.distributed process group: run under "
                 f"`torchrun --nproc_per_node={need}` (the difflet CLI does this for "
-                "--cfg-parallel)"
+                "--cfg-parallel and --tp-degree)"
             )
+
+    def _parallel_label(self) -> str:
+        modes = ["CFG-parallel"] if self.config.cfg > 1 else []
+        if self.config.tp > 1:
+            modes.append(f"tensor parallelism at tp={self.config.tp}")
+        return " with ".join(modes)
 
     def load(
         self,
@@ -75,7 +87,7 @@ class CudaLtx2TransformerApplication(GpuComponent):
         local_ranks_size=None,
         skip_warmup: bool = False,
     ) -> None:
-        self._refuse_cfg_without_its_world()
+        self._refuse_load_without_its_world()
         super().load(
             compiled_model_path,
             start_rank_id=start_rank_id,
@@ -93,11 +105,13 @@ class CudaLtx2TransformerApplication(GpuComponent):
             return CudaLtx2TransformerModule(self.dit_config)
 
     def load_weights(self, module: torch.nn.Module) -> None:
+        # Each rank reads only its slice of a sharded tensor (the dim its layer declares);
+        # unsharded tensors load whole.
         self.load_report = load_checkpoint_into(
             module,
             self.model_path,
-            tp_size=1,
-            tp_rank=0,
+            tp_size=self._mesh().tp,
+            tp_rank=parallel_mesh.get_tp_rank(),
             prefix="transformer.",
             dtype=self.dtype,
             strict=True,

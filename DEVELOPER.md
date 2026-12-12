@@ -186,7 +186,8 @@ What the GPU flow supports: one request shape per process; data-parallel replica
 `serve --dp-degree`, one GPU each); CFG-parallel for Wan and HunyuanVideo 1.5, context
 parallelism (`--cp-mode ulysses` or `gather_kv`) for Wan and HunyuanVideo 1.5, and tensor
 parallelism with Megatron sequence parallelism inside the TP group (`--tp-degree 2`, 4 or 8,
-`--sp`) for FLUX.1-dev (`difflet run` only). Refused with a message naming the option: tensor
+`--sp`) for FLUX.1-dev, and tensor parallelism without `--sp` for LTX-2, also beside
+`--cfg-parallel` (`difflet run` only). Refused with a message naming the option: tensor
 parallelism for a model whose spec lists no `tp_degrees` or at a degree it does not list, `--sp`
 for a model that does not accept it or at a shape whose image tokens the degree does not divide,
 context parallelism for a model whose spec lists no `cp_modes` and ring attention, CP together

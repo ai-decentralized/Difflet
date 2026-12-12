@@ -140,7 +140,8 @@ def test_batch_dispatch_refuses_flags_before_request_or_model_io(monkeypatch, co
 @pytest.mark.parametrize(
     "flags,message",
     [
-        (("--tp-degree", "2"), "--tp-degree"),
+        (("--tp-degree", "3"), "--tp-degree 3 does not split LTX-2"),
+        (("--tp-degree", "2", "--sp"), "--sp"),
         (("--cp-degree", "2"), "--cp-degree"),
     ],
 )
@@ -152,6 +153,32 @@ def test_parallel_modes_refuse_before_download(monkeypatch, flags, message):
     orch = _orchestrator(*flags, command="run")
     with pytest.raises(SystemExit, match=message):
         orch.download()
+
+
+@pytest.mark.parametrize(
+    "flags,world",
+    [(["--tp-degree", "2"], 2), (["--tp-degree", "2", "--cfg-parallel"], 4)],
+)
+def test_tensor_parallel_runs_one_shard_per_rank_under_torchrun(
+    monkeypatch, tmp_path, flags, world
+):
+    downloads, launches = [], []
+    monkeypatch.setattr(
+        "difflet.pipeline.path_resolver.resolve_model_path",
+        lambda *args, **kwargs: downloads.append(args) or str(tmp_path),
+    )
+    monkeypatch.setattr(
+        "difflet.cli.runner.run_torchrun", lambda n, argv: launches.append((n, argv)) or 0
+    )
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    argv = ["--model-id", "Lightricks/LTX-2", *flags, "--prompt", "a cat"]
+    orch = _orchestrator(*argv[2:], command="run")
+    orch.download()
+    assert downloads
+    parallel = orch.pipeline_kwargs(load=True)["parallel"]
+    assert parallel.tp_degree == 2 and parallel.cfg_parallel_enabled is ("--cfg-parallel" in flags)
+    orch.generate(argv=["difflet", "run", *argv])
+    assert launches == [(world, ["-m", "difflet.cli.main", "generate", *argv])]
 
 
 def test_cfg_parallel_runs_one_branch_per_rank_under_torchrun(monkeypatch, tmp_path):

@@ -279,16 +279,66 @@ def test_registry_routes_cuda_to_the_gpu_application(tmp_path):
     assert type(app).__name__ == "CudaLtx2Application"
 
 
-def test_tensor_parallel_is_refused_by_the_shared_gpu_policy(tmp_path):
+@pytest.mark.parametrize(
+    "parallel, mesh",
+    [
+        (dict(tp_degree=2), dict(tp=2)),
+        (dict(tp_degree=2, cfg_parallel_enabled=True), dict(cfg=2, tp=2)),
+    ],
+)
+def test_tensor_parallel_builds_a_tp_transformer(tmp_path, monkeypatch, parallel, mesh):
+    from diffusers import LTX2VideoTransformer3DModel
+
+    from difflet.backends.cuda.ltx_2.application import CudaLtx2Application
+    from difflet.pipeline.parallel_mesh import MeshSpec
+
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    LTX2VideoTransformer3DModel(**TINY).save_pretrained(tmp_path / "transformer")
+    app = CudaLtx2Application(
+        model_path=str(tmp_path),
+        parallel=DiffletParallelConfig(**parallel),
+        dtype="bf16",
+        shape=SHAPE,
+        device="cpu",
+    )
+    assert app.transformer.config == MeshSpec(**mesh)
+    assert app.transformer.dit_config.tp_degree == 2
+
+
+@pytest.mark.parametrize(
+    "parallel, error, match",
+    [
+        (dict(tp_degree=3), ValueError, "--tp-degree 3 does not split LTX-2"),
+        (dict(tp_degree=2, sp_enabled=True), NotImplementedError, "--sp"),
+        (dict(tp_degree=1, cp_degree=2), NotImplementedError, "--cp-degree"),
+    ],
+)
+def test_unsupported_parallel_layouts_are_refused_without_snapshot_io(
+    tmp_path, parallel, error, match
+):
     from difflet.backends.cuda.ltx_2.application import CudaLtx2Application
 
-    with pytest.raises(NotImplementedError, match="tp-degree"):
+    with pytest.raises(error, match=match):
         CudaLtx2Application(
-            model_path=str(tmp_path),
+            model_path=str(tmp_path / "missing"),
+            parallel=DiffletParallelConfig(**parallel),
+            dtype="bf16",
+            shape=SHAPE,
+            device="cpu",
+        )
+
+
+def test_official_profile_is_refused_under_tensor_parallelism_without_snapshot_io(tmp_path):
+    from difflet.backends.cuda.ltx_2.application import CudaLtx2Application
+
+    with pytest.raises(ValueError, match="ltx_official_bf16' runs at tp_degree 1 only"):
+        CudaLtx2Application(
+            model_path=str(tmp_path / "missing"),
             parallel=DiffletParallelConfig(tp_degree=2),
             dtype="bf16",
             shape=SHAPE,
             device="cpu",
+            generation_profile="ltx_official_bf16",
         )
 
 
