@@ -105,12 +105,11 @@ def test_cross_attention_forces_tp_flags_off_and_no_causal():
 @pytest.mark.parametrize(
     ("name", "instead"),
     [
-        ("ring_attention", "--cp-mode ulysses or gather_kv"),
         ("joint_ring_attention", "--cp-mode ulysses or gather_kv"),
     ],
 )
 def test_unimplemented_context_parallel_attention_names_the_mode_to_use(name, instead):
-    # Ring attention is not implemented on the CUDA backend.
+    # The joint (text + image) ring attention is not implemented on the CUDA backend.
     message = f"not implemented on the CUDA backend yet; use {instead}$"
     with pytest.raises(NotImplementedError, match=message):
         getattr(A, name)()
@@ -146,6 +145,20 @@ def test_joint_ulysses_refuses_causal():
     q, k, v = _qkv()
     with pytest.raises(NotImplementedError, match="non-causal attention only"):
         A.joint_ulysses_attention(q, q, k, v, k, v, scale=1.0, causal=True)
+
+
+def test_ring_at_cp1_is_local_attention(cp1_mesh):
+    q, k, v = _qkv()
+    local = A.attention(q, k, v, scale=0.3)
+    assert torch.equal(A.ring_attention(q, k, v, scale=0.3), local)
+    token_major = (t.transpose(1, 2) for t in (q, k, v))
+    assert torch.equal(A.ring_attention(*token_major, scale=0.3, token_major=True), local)
+
+
+def test_ring_refuses_causal():
+    q, k, v = _qkv()
+    with pytest.raises(NotImplementedError, match="non-causal attention only"):
+        A.ring_attention(q, k, v, scale=1.0, causal=True)
 
 
 @pytest.mark.parametrize(

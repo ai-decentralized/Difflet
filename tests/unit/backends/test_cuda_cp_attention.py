@@ -1,10 +1,10 @@
 """Context-parallel attention on the CUDA backend across real ranks under gloo.
 
-Ulysses, joint (image sharded, text replicated) Ulysses and gather-KV at cp=2 and cp=4, in
-FP32, against attention over the whole sequence. The all-to-all and all-gather are
-backend-agnostic ``torch.distributed`` calls, so
-CPU ranks under gloo take the path a ``torchrun`` launch takes on NCCL. Spawned ranks and a
-file rendezvous, as in test_cuda_multirank.py.
+Ulysses, joint (image sharded, text replicated) Ulysses, gather-KV and ring at cp=2 and cp=4, in
+FP32, against attention over the whole sequence. The all-to-all, all-gather and point-to-point
+calls are backend-agnostic ``torch.distributed`` calls, so CPU ranks under gloo take the path a
+``torchrun`` launch takes on NCCL. Spawned ranks and a file rendezvous, as in
+test_cuda_multirank.py.
 """
 
 import datetime
@@ -104,6 +104,32 @@ def _check_gather_kv(rank, cp):
         torch.testing.assert_close(out, _shard(ref, rank, cp))
 
 
+def _check_ring(rank, cp):
+    # Every rank's K/V shard visits every rank once: a shard sent the wrong way, or one round
+    # too few or too many, attends some keys twice and others never.
+    q, k, v = _bhsd(S, seed=5)
+    shards = [_shard(t, rank, cp) for t in (q, k, v)]
+    out = A.ring_attention(*shards, scale=SCALE)
+    torch.testing.assert_close(out, _shard(CPU_A.attention(q, k, v, scale=SCALE), rank, cp))
+    # Token-major shards, as Wan's modeling passes them: the same output, head-major.
+    token_major = A.ring_attention(*(t.transpose(1, 2) for t in shards), scale=SCALE,
+                                   token_major=True)
+    torch.testing.assert_close(token_major, out, rtol=0, atol=0)
+    # The merged log-sum-exp is the whole row's: what a caller folding in other keys needs.
+    _, lse = A._ring_partials(*shards, scale=SCALE, group=pm.get_cp_group())
+    scores = _shard(q, rank, cp) @ k.transpose(-1, -2) * SCALE
+    torch.testing.assert_close(lse, torch.logsumexp(scores, dim=-1))
+
+
+def _check_ring_large_scores(rank, cp):
+    # Scores up to about 160: their exponentials overflow FP32 (past ~88), so a merge that
+    # exponentiated a log-sum-exp itself would return inf or NaN.
+    q, k, v = _bhsd(S, seed=6)
+    q = q * 40
+    out = A.ring_attention(*(_shard(t, rank, cp) for t in (q, k, v)), scale=SCALE)
+    torch.testing.assert_close(out, _shard(CPU_A.attention(q, k, v, scale=SCALE), rank, cp))
+
+
 def _check_uneven_heads_refused(rank, cp):
     # cp + 1 heads never divide by cp; every rank refuses before any collective.
     x = torch.zeros(1, cp + 1, cp, D)
@@ -121,6 +147,8 @@ CHECKS = {
     "joint_ulysses_padded_text": _check_joint_ulysses,
     "joint_ulysses_head_blocks": _check_joint_ulysses_head_blocks,
     "gather_kv": _check_gather_kv,
+    "ring": _check_ring,
+    "ring_large_scores": _check_ring_large_scores,
     "uneven_heads_refused": _check_uneven_heads_refused,
 }
 
