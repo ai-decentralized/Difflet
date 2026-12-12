@@ -26,8 +26,8 @@ class HunyuanVideoDiTConfig(HunyuanVideoTransformerConfig):
             raise ValueError("joint_attention_mask_mode must be bounds or compact")
         if self.image_condition_type is not None or not self.guidance_embeds:
             raise NotImplementedError("CUDA HunyuanVideo supports guidance-distilled text-to-video")
-        if self.context_parallel_enabled or self.sp_enabled or self.tp_degree != 1:
-            raise NotImplementedError("CUDA HunyuanVideo requires tp=1, cp=1 and no SP")
+        if self.context_parallel_enabled:
+            raise NotImplementedError("CUDA HunyuanVideo does not run context parallelism")
         if self.height <= 0 or self.width <= 0 or self.height % 16 or self.width % 16:
             raise ValueError("HunyuanVideo height and width must be positive multiples of 16")
         if self.num_frames <= 0 or (self.num_frames - 1) % 4:

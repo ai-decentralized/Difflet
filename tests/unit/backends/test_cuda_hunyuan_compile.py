@@ -54,7 +54,7 @@ def test_compiled_hunyuan_retains_bfloat16_residual_affine_rounding(tmp_path):
     inputs = [torch.randn(256, 64, generator=generator, dtype=torch.bfloat16) for _ in range(5)]
     app = _TinyHunyuan(
         model_path="unused",
-        config=SimpleNamespace(torch_dtype=torch.bfloat16),
+        config=SimpleNamespace(torch_dtype=torch.bfloat16, tp_degree=1),
         device="cpu",
         torch_compile=True,
     )
@@ -74,7 +74,7 @@ def test_native_compile_boundaries_preserve_state_and_share_wrappers():
     ).eval()
     state = {name: tensor.clone() for name, tensor in blocks.state_dict().items()}
     parameters = dict(blocks.named_parameters())
-    count = numerics.preserve_reference_compiled_ops([blocks], tp_degree=1)
+    count = numerics.preserve_reference_compiled_ops([blocks])
     assert count == {"linear": 2, "norm": 1}
     assert blocks[0][0].forward.__func__ is blocks[1][0].forward.__func__
     for layer in (blocks[0][0], blocks[0][1], blocks[1][0]):
@@ -83,7 +83,7 @@ def test_native_compile_boundaries_preserve_state_and_share_wrappers():
     assert dict(blocks.named_parameters()).keys() == parameters.keys()
     assert all(dict(blocks.named_parameters())[name] is value for name, value in parameters.items())
     assert all(torch.equal(blocks.state_dict()[name], value) for name, value in state.items())
-    assert numerics.preserve_reference_compiled_ops([blocks], tp_degree=1) == {
+    assert numerics.preserve_reference_compiled_ops([blocks]) == {
         "linear": 0,
         "norm": 0,
     }
@@ -108,7 +108,7 @@ def test_native_boundaries_keep_real_compiled_pointwise_work():
     block = Block().to(dtype=torch.bfloat16).eval().requires_grad_(False)
     inputs = [torch.randn(1, 3, 8, dtype=torch.bfloat16) for _ in range(3)]
     reference, _ = block(*inputs)
-    numerics.preserve_reference_compiled_ops([nn.ModuleList([block])], tp_degree=1)
+    numerics.preserve_reference_compiled_ops([nn.ModuleList([block])])
     compiled = torch.compile(
         block,
         options={"emulate_precision_casts": True, "max_autotune_gemm_backends": "ATEN"},

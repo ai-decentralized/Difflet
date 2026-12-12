@@ -10,7 +10,8 @@ Wan 2.2's checks with the fused eager blocks are from H200s. The video models' `
 `serve --dp-degree 2` tables are from two H200 141 GB, and from two B200 180 GB for MiniMax-H3.
 Wan's context parallelism is from two RTX PRO 6000 Server Edition cards on PCIe.
 FLUX.1-dev's tensor-parallel numbers are from four RTX PRO 6000 Server Edition cards on
-one host (PCIe through the host bridge, NCCL peer-to-peer, no NVLink), torch 2.11.0+cu128.
+one host (PCIe through the host bridge, NCCL peer-to-peer, no NVLink), torch 2.11.0+cu128; the
+original HunyuanVideo's from two cards of the same kind and topology.
 
 Statuses: **PASS** (ran end to end) / **LIMIT** (works with a documented constraint) / **N/A**
 (refused by design) / **NOT MEASURED** (not refused, not run).
@@ -138,6 +139,49 @@ cards connected by NVLink the all-reduces would take under 10 ms and TP2 would c
 halving the DiT forward; on hosts where NCCL goes through host memory (about 12 GB/s on the earlier
 two-card PRO 6000 hosts) they would take ~180 ms, and TP2 would likely be slower than one card.
 Both are estimates from the measured bytes, not runs.
+
+## Tensor parallelism: HunyuanVideo (original)
+
+`difflet run --requests` with `--tp-degree 2` (and `--sp`) on two RTX PRO 6000s against one card of
+the same kind, 320×512×61, 50 steps, guidance 6, one prompt, eager unless noted, with the gate used
+for FLUX.1-dev above: output against stock diffusers from the same on-device noise, per seed
+relative to diffusers against itself with its bf16 gemm reductions flipped.
+
+| PSNR against diffusers, seeds 0–7 | min | mean | max | gates A / B |
+|---|---|---|---|---|
+| diffusers vs itself (the floor) | 25.31 | 37.91 | 45.96 | — |
+| One GPU | identical | identical | identical | — |
+| `--tp-degree 2` | 32.37 | 39.30 | 45.99 | pass / pass |
+| `--tp-degree 2 --sp` | 30.32 | 38.25 | 46.95 | pass / pass |
+
+One GPU's output is bit-identical to diffusers' on every seed, so the TP rows' difference from
+diffusers is their difference from one card. The 50-step sampling magnifies rounding-level
+differences unevenly: the floor itself spans 25.3 dB (seed 5) to 46.0 dB, and the TP rows land above
+it on some seeds and below on others. The furthest below is TP2 with SP on seed 0, at 30.3 dB against
+the floor's 37.0 dB there. Gate B compares every seed with the floor's worst seed, which makes it a
+loose bar for this model; on the means, TP2 and TP2 with SP sit above the floor (gate A), and their
+cosine deviation is 0.48× and 0.82× the floor's.
+
+At the DiT level (one forward at the default shape, seeds 0–2, rel_l1 against the fp32 reference
+as a multiple of diffusers' bf16 error, gate 1.15×): one GPU equals diffusers bit for bit, TP2
+0.99–1.01×, TP2 with SP 1.00–1.01×. Block by block, TP2 differs from one GPU by 1.6e-3 to 2.9e-3
+rel_l1 after the first of the 60 blocks and by 3.5e-3 to 7.9e-3 after the last, against 1.4e-3 to
+6.3e-3 after the last for one card with its bf16 reduction flag flipped.
+
+| Warm request (DiT forward) | Eager | Compiled | Memory per card |
+|---|---|---|---|
+| diffusers | 71.4 s | — | — |
+| One GPU | 69.2 s (1350 ms) | 64.2 s | 55.2 GiB |
+| `--tp-degree 2` | 44.0 s (846 ms), 1.57× | 41.5 s, 1.55× | 43.2 GiB |
+| `--tp-degree 2 --sp` | 43.8 s (841 ms), 1.58× | 41.7 s, 1.54× | 43.4 GiB |
+
+Memory is the most `nvidia-smi` reported in use during the run; the text encoders and the VAE stay
+whole on every card, and the DiT's weights drop from 23.9 GiB to 12.0 GiB per card at TP2 (its
+AdaLN modulation linears are sharded as on Trainium). Compiled output is bit-identical to eager at
+one GPU, TP2 and TP2 with SP, because the compiled blocks keep their linears and norms eager. One
+TP2 forward moves 5.2 GB in 124 all-reduces; a 64.5 MB all-reduce took 1.88 ms between these cards,
+so about 150 ms of the 846 ms forward is all-reduce time not overlapped with compute. With SP the
+same activations move as reduce-scatters and all-gathers at about the same cost.
 
 ## Original HunyuanVideo
 
