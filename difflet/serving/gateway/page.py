@@ -208,6 +208,7 @@ const ACTIVE = new Map();
 let jobSeq = 0;
 const activeLimit = () => (LIMITS && LIMITS.client_active) || 1;
 let QUEUE = {};  // model id -> requests running or waiting (GET /queue)
+let WAITS = {};  // model id -> its estimated wait in seconds, null without one (GET /queue)
 // This browser's id for the gateway's per-client limits; in memory when storage is blocked.
 const CLIENT = (() => {
   const fresh = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),
@@ -273,13 +274,12 @@ function renderModelInfo() {
   if (m) {
     // The requests ahead are assumed to run at their model's default steps.
     const waiting = QUEUE[m.id] || 0;
-    const each = estimate(m, null);
+    const wait = waitFor(m);
     const queue = document.createElement('span');
     queue.className = 'estimate';
     queue.textContent = waiting === 0 ? 'Queue: empty, starts right away'
       : 'Queue: ' + waiting + ' running or waiting'
-        + (each !== null && seconds !== null
-          ? ' · total wait ~' + duration(waiting * each / (m.replicas || 1) + seconds) : '');
+        + (wait !== null && seconds !== null ? ' · total wait ~' + duration(wait + seconds) : '');
     info.append(document.createElement('br'), queue);
   }
   const tooBusy = renderWait(m);
@@ -293,13 +293,9 @@ function renderModelInfo() {
       + (full ? ': wait for one to finish, or cancel one' : '; you can start another');
 }
 
-// Seconds before a new request on m starts, as the gateway estimates it: the requests ahead at
-// the model's default steps. null without an estimate.
-function waitFor(m) {
-  const each = estimate(m, null);
-  // a model on several backends (replicas) works through its queue that many at a time
-  return each === null ? null : (QUEUE[m.id] || 0) * each / (m.replicas || 1);
-}
+// Seconds before a new request on m starts, the gateway's own estimate (the one it refuses on):
+// the requests ahead at the model's default steps over its ready replicas. null without one.
+function waitFor(m) { return m.id in WAITS ? WAITS[m.id] : null; }
 
 // The long-wait warning under the queue line; true when the gateway would refuse the request.
 function renderWait(m) {
@@ -307,7 +303,7 @@ function renderWait(m) {
   box.textContent = '';
   const wait = m && WAIT ? waitFor(m) : null;
   if (wait === null || wait < WAIT.notice_s) return false;
-  const tooBusy = wait >= WAIT.reject_s;
+  const tooBusy = wait > WAIT.reject_s;
   box.append(tooBusy ? 'This model is too busy right now (over ' + duration(WAIT.reject_s)
     + '); please choose another model.' : 'Long wait: about ' + duration(wait) + ' before it starts.');
   if (wait >= WAIT.suggest_s) {
@@ -670,7 +666,9 @@ function run() {
 
 async function refreshQueue() {
   try {
-    QUEUE = (await fetch(API + '/queue').then((r) => r.json())).models || {};
+    const queue = await fetch(API + '/queue').then((r) => r.json());
+    QUEUE = queue.models || {};
+    WAITS = queue.wait_s || {};
     renderModels();
   } catch (e) { /* keep the last known queue */ }
 }

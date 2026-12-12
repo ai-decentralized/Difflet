@@ -2,9 +2,9 @@
 
 Mirrors tests/unit/backends/test_tpu_collectives.py. At world size 1 every collective
 is the identity and no ``torch.distributed`` group exists. At world size > 1 the mesh
-builds ``torch.distributed`` groups for the cfg/cp/dp axes (exercised here with a
-fake ``torch.distributed`` and for real under gloo in test_cuda_multirank.py), and
-tensor parallel still raises.
+builds ``torch.distributed`` groups for the cfg/cp/dp/tp axes; they run for real under
+gloo in test_cuda_multirank.py and test_cuda_tp_collectives.py. Without a process group
+the mesh holds replica lists only, and a collective across ranks says so.
 """
 
 import pytest
@@ -112,8 +112,35 @@ def test_reduce_from_tensor_model_parallel_region_takes_a_process_group():
     t = torch.arange(8.0).reshape(2, 4)
     assert C.reduce_from_tensor_model_parallel_region(t, process_group=None) is t
     assert C.reduce_from_tensor_model_parallel_region(t, process_group=[[0]]) is t
-    with pytest.raises(NotImplementedError, match="not supported"):
+    # Replica lists of another mesh name no group this process can run on.
+    with pytest.raises(RuntimeError, match="no torch.distributed group"):
         C.reduce_from_tensor_model_parallel_region(t, process_group=[[0, 1]])
+
+
+def test_tp_collectives_without_a_process_group_name_the_fix():
+    # A mesh initialised before torch.distributed knows the TP size but has no group.
+    pm.init_parallel_mesh(MeshSpec(tp=2))
+    t = torch.arange(8.0).reshape(2, 4)
+    for fn in (
+        lambda x: C.gather_tp_dim(x, dim=-1),
+        C.reduce_tp,
+        lambda x: C.gather_from_sequence_parallel_region(x, dim=0),
+        lambda x: C.reduce_scatter_to_sequence_parallel_region(x, dim=0),
+        C.reduce_from_tensor_model_parallel_region,
+        lambda x: C.reduce_from_tensor_model_parallel_region(x, pm.get_tp_groups()),
+        lambda x: C.gather_from_tensor_model_parallel_region_with_dim(x, 1),
+    ):
+        with pytest.raises(RuntimeError, match="before init_parallel_mesh"):
+            fn(t)
+
+
+def test_scatter_takes_an_int_rank_and_refuses_a_tensor_rank():
+    # As on the neuron and TPU backends: a tensor rank would need a host sync.
+    pm.init_parallel_mesh(MeshSpec(tp=2))
+    t = torch.arange(8.0).reshape(2, 4)
+    assert torch.equal(C.scatter_to_process_group_spmd(t, 1, 1), t[:, 2:])
+    with pytest.raises(TypeError, match="must be a Python int"):
+        C.scatter_to_process_group_spmd(t, 1, torch.tensor(1))
 
 
 def test_world_size_one_creates_no_process_group(monkeypatch):
@@ -123,3 +150,36 @@ def test_world_size_one_creates_no_process_group(monkeypatch):
     monkeypatch.setattr(torch.distributed, "new_group", _no_new_group)
     pm.init_parallel_mesh(MeshSpec(tp=1))
     assert pm.get_cfg_group() == [[0]] and pm.get_cp_group() == [[0]]
+
+
+@pytest.mark.parametrize("backend", ["nccl", "gloo"])
+def test_the_cp_group_runs_on_a_high_priority_nccl_stream(monkeypatch, backend):
+    """On NCCL the cp group's exchanges get a high-priority stream (they overlap attention);
+    the other axes keep the default, and gloo takes no NCCL options."""
+    dist = torch.distributed
+    created = []
+
+    class _Options:
+        def __init__(self, is_high_priority_stream=False):
+            self.is_high_priority_stream = is_high_priority_stream
+
+    def _new_group(ranks, pg_options=None):
+        created.append((list(ranks), pg_options))
+        return ("group", tuple(ranks))
+
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 4)
+    monkeypatch.setattr(dist, "get_backend", lambda group=None: backend)
+    monkeypatch.setattr(dist, "new_group", _new_group)
+    nccl = type("ProcessGroupNCCL", (), {"Options": _Options})
+    monkeypatch.setattr(dist, "ProcessGroupNCCL", nccl, raising=False)
+    spec = MeshSpec(cfg=2, cp=2)
+    pm.init_parallel_mesh(spec)
+    by_ranks = {tuple(r): opts for r, opts in created}
+    assert all(by_ranks[tuple(r)] is None for r in spec.axis_groups("cfg"))
+    for r in spec.axis_groups("cp"):
+        opts = by_ranks[tuple(r)]
+        assert (opts is not None and opts.is_high_priority_stream) == (backend == "nccl")
+    assert pm.get_cp_group() == ("group", (0, 1))

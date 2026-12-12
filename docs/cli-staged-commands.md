@@ -396,6 +396,40 @@ alone). The DiT step against bf16, linear MXFP8 alone in brackets:
 - **Quality.** QK^T in MXFP8 suffers from K-channel outliers: against diffusers fp32 on the CPU,
   Qwen-Image's image is 29.08 dB, where bf16's is 36.34 dB and linear MXFP8's 37.36 dB.
 
+### Context-parallel attention kernels (`--cp-kernel`, `neuron` backend)
+
+`--cp-kernel` names what runs the context-parallel attention under the chosen `--cp-mode` at
+`--cp-degree` > 1. It writes all five kernel switches the neuron attention reads (`1` unless
+listed), so an exported one cannot change what the flag names:
+
+| `--cp-mode` | `--cp-kernel` | written `0` | what runs | models |
+|---|---|---|---|---|
+| `gather_kv` | `graph` | `DIFFLET_NEURON_GATHER_KV_KERNEL` | K/V all-gather in the graph, then `--attention`'s kernel | any |
+| `gather_kv` | `const-max` | none | the gather-KV const-max kernel (needs `--attention const-max`) | Wan, HunyuanVideo, HunyuanVideo 1.5, Qwen-Image |
+| `ring` | `loop` | `DIFFLET_NEURON_RING_KERNEL` | the permute loop | any |
+| `ring` | `running-max` | `DIFFLET_NEURON_RING_CONSTMAX` | the running-max ring kernel | Wan, FLUX.1-dev |
+| `ring` | `const-max` | none | the const-max ring kernel (Wan, FLUX.1-dev) or the joint one (the other three) | Wan, FLUX.1-dev, Qwen-Image, HunyuanVideo, HunyuanVideo 1.5 |
+| `ring` | `const-max-nosplit` | `DIFFLET_NEURON_JOINT_RING_TEXT_SPLIT` | the joint kernel, every rank computing all text rows | Qwen-Image, HunyuanVideo, HunyuanVideo 1.5 |
+| `ulysses` | none | | | |
+
+A value that does not apply to the model, the mode or `--attention` is refused before any stage
+launches. Without the flag the mode's kernel runs where a call is eligible and exported
+`DIFFLET_NEURON_*` switches are kept. `DIFFLET_NEURON_JOINT_RING_KERNEL=0` has no value of its
+own: on the joint models it traces the same graph as `loop`, and it does nothing on Wan and
+FLUX.1-dev. A ring kernel takes at most 16,384 rows per rank; a call over that runs the permute
+loop.
+
+Pass it to `compile` and `generate` alike (or `run`): the stage manifest does not record it, so
+a differing value passes the manifest check and compiles the changed blocks cold inside
+`generate`. It is the way to A/B the kernels in a `difflet bench` suite, whose variants set
+`args` only.
+
+```bash
+difflet generate --model-id hunyuanvideo-community/HunyuanVideo --backend neuron \
+  --tp-degree 2 --cp-degree 2 --cp-mode ring --cp-kernel loop \
+  --prompt "a cat walks on the grass" --output hv-ring-loop.mp4
+```
+
 ---
 
 ## HunyuanVideo 1.5 (3-stage: encode → aot_transformer → aot_vae)

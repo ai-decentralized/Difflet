@@ -29,6 +29,7 @@ from typing import Any
 from difflet.backends.gpu.serving import GpuServingRequestValidator, gpu_serving_metadata
 from difflet.common.registry.base import ServingModelMetadata
 from difflet.models.spec import ModelSpec, gpu_model_spec
+from difflet.pipeline.parallel_config import cp_kernel_switches
 from difflet.serving.engines.stage_pipeline import (
     ErasedStageRunner,
     ValidatedStageRunner,
@@ -433,6 +434,8 @@ def native_runtime_plan(profile: ServingProfile, spec: ModelSpec, source_id: str
         inputs["cp_mode"] = str(parallel.cp_mode)
     if profile.attention is not None:  # additive: the default kernel keeps the old identity
         inputs["attention"] = str(profile.attention)
+    if profile.cp_kernel is not None:  # additive: without the flag the identity is unchanged
+        inputs["cp_kernel"] = str(profile.cp_kernel)
     if profile.quant is not None:  # additive: a bf16 profile keeps its identity
         inputs["quant"] = str(profile.quant)
         targets = os.environ.get(_QUANT_TARGETS_ENV)
@@ -698,17 +701,27 @@ class NeuronServingStageAdapter:
             smoke.cleanup()
 
 
+def _cp_kernel_switches(profile: ServingProfile) -> dict[str, str]:
+    """The five kernel switches of the profile's ``--cp-kernel`` (not None)."""
+    return cp_kernel_switches(
+        profile.cp_kernel, model_type=profile.model_type, cp_mode=profile.parallel.cp_mode,
+        cp_degree=profile.parallel.cp_degree, const_max=profile.attention == "const-max")
+
+
 def export_attention_environment(profile: ServingProfile) -> None:
     """Set ``DIFFLET_EXP_ATTN_CONSTMAX`` for ``--attention const-max`` in the serving parent,
     before the ranks are spawned: the attention module reads it once, at import, so a rank
     cannot pick it up later. A variable already exported without the flag is refused: the
-    ranks would run const-max under a profile (and identity) that says cte."""
+    ranks would run const-max under a profile (and identity) that says cte. ``--cp-kernel``
+    sets its five switches the same way; without it the ambient ones are kept."""
     if profile.attention == "const-max":
         os.environ[_CONSTMAX_ENV] = "1"
     elif os.environ.get(_CONSTMAX_ENV) == "1":
         raise feature_not_supported(
             f"{_CONSTMAX_ENV}=1 is set but the profile's attention is cte: pass "
             f"--attention const-max (the profile records it) or unset {_CONSTMAX_ENV}")
+    if profile.cp_kernel is not None:
+        os.environ.update(_cp_kernel_switches(profile))
 
 
 def check_attention_kernel(profile: ServingProfile) -> None:
@@ -723,6 +736,14 @@ def check_attention_kernel(profile: ServingProfile) -> None:
             f"the neuron attention module runs {'const-max' if attention._CONSTMAX else 'cte'} "
             f"but the serving profile asks for {'const-max' if want else 'cte'}: "
             f"{_CONSTMAX_ENV} must be set before the rank imports it")
+    if profile.cp_kernel is not None:
+        for name, want in _cp_kernel_switches(profile).items():
+            got = getattr(attention, "_" + name.removeprefix("DIFFLET_NEURON_"))
+            if got != (want == "1"):
+                raise RuntimeError(
+                    f"the neuron attention module read {name}={'1' if got else '0'} but the "
+                    f"serving profile's --cp-kernel {profile.cp_kernel} needs {want}: the "
+                    "switches must be set before the rank imports it")
 
 
 def _export_rank_environment(profile: ServingProfile) -> None:

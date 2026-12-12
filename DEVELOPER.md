@@ -128,8 +128,9 @@ Rules:
   them to their own collectives (`build_parallel_layers(collectives)`).
 
 The repo-wide import guard (`scripts/test_imports.sh`) enforces that modeling files import only
-from `difflet.ops`, `torch`, stdlib, `diffusers`, and `transformers`. It runs in two tiers: the
-backend-neutral modules always, the Trainium modules only when the Neuron SDK is importable.
+from `difflet.ops`, `difflet.layers`, `torch`, stdlib, `diffusers`, and `transformers`. It runs in
+two tiers: the backend-neutral modules always, the Trainium modules only when the Neuron SDK is
+importable.
 
 ### GPU backends (CUDA)
 
@@ -172,6 +173,8 @@ DIFFLET_BACKEND=cuda difflet run --model-id black-forest-labs/FLUX.1-dev --promp
     --output /tmp/f.png --guidance-scale 3.5
 DIFFLET_BACKEND=cuda difflet run --model-id Wan-AI/Wan2.2-T2V-A14B-Diffusers --prompt "..." \
     --output /tmp/w.mp4 [--cfg-parallel]        # --cfg-parallel: two GPUs under torchrun
+DIFFLET_BACKEND=cuda difflet run --model-id Wan-AI/Wan2.2-T2V-A14B-Diffusers --prompt "..." \
+    --output /tmp/w.mp4 --cp-degree 2 --cp-mode ulysses   # one sequence shard per GPU
 DIFFLET_BACKEND=cuda difflet run --model-id Wan-AI/Wan2.1-T2V-14B-Diffusers --prompt "..." \
     --output /tmp/w21.mp4 --steps 50 --guidance-scale 5.0   # Wan 2.1's model-card settings
 DIFFLET_BACKEND=cuda difflet serve --model-id <id> [--dp-degree 2] [--torch-compile]
@@ -180,12 +183,19 @@ scripts/cpu-gate.sh                              # CPU-host gate (no SDK, no GPU
 ```
 
 What the GPU flow supports: one request shape per process; data-parallel replicas (`--dp`,
-`serve --dp-degree`, one GPU each); CFG-parallel for Wan (`difflet run` only). Refused with a
-message naming the option: tensor and sequence parallelism, context parallelism, bucketed
-`--shapes`, TeaCache except Qwen-Image's probe-free `--teacache-cadence`, TAEF1, `--host-vae`.
-Adding TP or CP means implementing the collectives or ring/Ulysses attention in
-`backends/cuda/ops_impl/` and adding the mode to the platform's `parallel_modes`; the model
-files already express them through `difflet.ops`.
+`serve --dp-degree`, one GPU each); CFG-parallel for Wan and HunyuanVideo 1.5, context
+parallelism (`--cp-mode ulysses` or `gather_kv`) for Wan and HunyuanVideo 1.5, and tensor
+parallelism with Megatron sequence parallelism inside the TP group (`--tp-degree 2`, 4 or 8,
+`--sp`) for FLUX.1-dev (`difflet run` only). Refused with a message naming the option: tensor
+parallelism for a model whose spec lists no `tp_degrees` or at a degree it does not list, `--sp`
+for a model that does not accept it or at a shape whose image tokens the degree does not divide,
+context parallelism for a model whose spec lists no `cp_modes` and ring attention, CP together
+with `--cfg-parallel`, bucketed `--shapes`, TeaCache except Qwen-Image's probe-free
+`--teacache-cadence`, TAEF1, `--host-vae`. Adding TP for another model means listing its degrees
+in its `ModelSpec.tp_degrees` (and `accepts_sequence_parallel` for SP) and loading its checkpoint
+through `GpuComponent.get_state_dict`, which keeps each rank's shards; adding CP means listing its
+modes in its `ModelSpec.cp_modes` (a joint text + image attention takes
+`joint_ulysses_attention`). The model files already express both through `difflet.ops`.
 
 Design points worth knowing:
 
@@ -267,7 +277,7 @@ mesh `{dp, cfg, cp, tp}` (tp innermost, dp outermost):
   HunyuanVideo) and Qwen-Image run a single forward pass and reject it. HunyuanVideo 1.5 is
   not guidance-distilled: its guider runs classifier-free guidance at 6.0 on every step, and
   `--cfg-parallel` (TP2 × CFG2) is its default layout on Trainium. On CUDA it runs both CFG
-  branches in sequence on one GPU, and `--cfg-parallel` is refused.
+  branches in sequence on one GPU, or one per GPU with `--cfg-parallel` (`difflet run` only).
 - `sp_enabled` — Megatron-style sequence parallelism: shards the otherwise-replicated
   norm/modulation/residual regions along the sequence axis across the *existing*
   tensor-parallel group (reduce-scatter replaces the row-parallel all-reduce). Adds no mesh
@@ -362,7 +372,7 @@ limit but requires inter-stage tensors to flow through `--work-dir` files.
 Difflet ships an optional TeaCache step-skipping path (`difflet/pipeline/teacache*.py`) to cut
 denoise time. Three modes are exposed on `difflet generate` / `difflet run`:
 
-- `--teacache-cadence N` — skip every N-th DiT step (fixed cadence, no calibration).
+- `--teacache-cadence N` — skip every N-th DiT step, N >= 2 (fixed cadence, no calibration).
 - `--teacache-online-delta ALPHA` — online-delta gating (no calibration).
 - `--teacache-speedup X` — adaptive target speedup; requires `--teacache-calibration PATH`.
 
@@ -426,8 +436,8 @@ To expose the model through the CLI, also add an orchestrator under
 
 Hard rules for new modeling code (enforced by `scripts/test_imports.sh`):
 
-- model files import **only** from `difflet.ops`, `torch`, stdlib, `diffusers`, and
-  `transformers`;
+- model files import **only** from `difflet.ops`, `difflet.layers`, `torch`, stdlib,
+  `diffusers`, and `transformers`;
 - no direct `neuronx_distributed`, `torch_neuronx`, `nkilib`, `difflet.core`, or old
   `difflet.utils.{compile_env,runtime_env,distributed,snapshot}` imports;
 - if a primitive is missing, add it to `difflet.ops` first (with at least the Trainium

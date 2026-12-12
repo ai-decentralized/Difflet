@@ -17,10 +17,12 @@ from typing import Mapping
 
 from difflet.platforms.base import Platform, PlatformCapabilities
 
-#: What a GPU platform implements today: CFG branches on two GPUs under ``torchrun``, and
-#: data-parallel replicas (one worker per GPU). TP, SP and CP need collectives and ring /
-#: Ulysses attention in the backend's ``ops_impl`` first.
-GPU_PARALLEL_MODES = frozenset({"cfg", "dp"})
+#: What a GPU platform implements today: CFG branches on two GPUs under ``torchrun``, context
+#: parallelism (one sequence shard per GPU, in the CP attention modes a model's spec lists in
+#: ``ModelSpec.cp_modes``), data-parallel replicas (one worker per GPU), and tensor parallelism
+#: with Megatron sequence parallelism inside the TP group, for the models whose spec accepts
+#: them (``ModelSpec.tp_degrees`` / ``accepts_sequence_parallel``).
+GPU_PARALLEL_MODES = frozenset({"cfg", "cp", "dp", "tp", "sp"})
 
 
 class GpuPlatform(Platform):

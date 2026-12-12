@@ -56,6 +56,7 @@ from difflet.backends.neuron.core.config_checks import (
     require_bf16_on_device,
 )
 from difflet.backends.neuron.ops_impl import attention
+from difflet.layers.attn_constmax import install_constmax_sigma
 from difflet.models.minimax_h3.contracts import (
     PATCH_SIZE,
     VAE_SPATIAL_COMPRESSION,
@@ -428,15 +429,7 @@ def add_constmax_sigma_(transformer) -> list[int]:
     routed block indices; empty when the variable is not set."""
     if os.environ.get("DIFFLET_EXP_ATTN_CONSTMAX") != "1":
         return []
-    table = json.loads(CONSTMAX_TABLE.read_text())["layers"]
-    routed = []
-    for i, block in enumerate(transformer.transformer_blocks):
-        row = table[f"transformer_blocks.{i}.attn"]
-        if row["ok"]:
-            block.attn.register_buffer("constmax_sigma", torch.full((128, 1), row["sigma"]),
-                                       persistent=False)
-            routed.append(i)
-    return routed
+    return install_constmax_sigma(transformer, json.loads(CONSTMAX_TABLE.read_text())["layers"])
 
 
 class NeuronMiniMaxH3TransformerApplication(TorchNeuronApplicationBase):

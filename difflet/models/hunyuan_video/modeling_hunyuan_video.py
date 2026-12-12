@@ -1,7 +1,8 @@
 """HunyuanVideo modeling helpers.
 
 This module is backend-neutral. It may import torch, pure diffusers utility
-layers, and ``difflet.ops`` only; Trainium-specific compile/load wrappers live
+layers, ``difflet.ops`` and the torch-only ``difflet.layers.attn_constmax``
+only; Trainium-specific compile/load wrappers live
 under ``difflet.backends.trainium``.
 """
 
@@ -32,6 +33,7 @@ from diffusers.models.normalization import (
     RMSNorm,
 )
 
+from difflet.layers.attn_constmax import install_constmax_sigma, install_ring_constmax_ok
 from difflet.ops import (
     ColumnParallelLinear,
     RowParallelLinear,
@@ -1244,27 +1246,12 @@ class HunyuanVideoTransformer3DModel(nn.Module):
                 for _ in range(num_single_layers)
             ]
         )
-        # Experiment E1 (evidence at 713d53d9): each joint
-        # attention whose layer passes the table's gap rule carries its score sigma as a [128, 1]
-        # buffer (a graph input, so each block class keeps one shared graph) for the neuron
-        # backend's const-max route; the layers that fail it stay on attention_cte. Table:
-        # scripts/attn_constmax/table.py hunyuan_video.
-        # Ring CP, always: the const-max ring kernels' Cauchy-Schwarz shift can overshoot
-        # the true row maximum by the table's gap (hard_bound - softmax_max) and underflow; layers
-        # past the gap limit ("ok": false) keep the running-max ring.
-        ring_table = json.loads(
-            Path(__file__).with_name("attn_constmax.json").read_text())["layers"]
-        for stack in ("transformer_blocks", "single_transformer_blocks"):
-            for i, block in enumerate(getattr(self, stack)):
-                block.attn.ring_constmax_ok = bool(ring_table[f"{stack}.{i}.attn"]["ok"])
+        # Table: scripts/attn_constmax/table.py hunyuan_video.
+        table = json.loads(Path(__file__).with_name("attn_constmax.json").read_text())["layers"]
+        stacks = ("transformer_blocks", "single_transformer_blocks")
+        install_ring_constmax_ok(self, table, stacks)
         if os.environ.get("DIFFLET_EXP_ATTN_CONSTMAX") == "1":
-            table = json.loads(Path(__file__).with_name("attn_constmax.json").read_text())["layers"]
-            for stack in ("transformer_blocks", "single_transformer_blocks"):
-                for i, block in enumerate(getattr(self, stack)):
-                    row = table[f"{stack}.{i}.attn"]
-                    if row["ok"]:
-                        block.attn.register_buffer("constmax_sigma", torch.full((128, 1), row["sigma"]),
-                                                   persistent=False)
+            install_constmax_sigma(self, table, stacks)
         self.norm_out = AdaLayerNormContinuous(
             inner_dim, inner_dim, elementwise_affine=False, eps=1e-6
         )

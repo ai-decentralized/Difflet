@@ -48,13 +48,13 @@ def _cpu_backend(monkeypatch):
     monkeypatch.setenv("DIFFLET_BACKEND", "cpu")
 
 
-def _build(tmp_path, *, dtype="bf16", **kwargs):
+def _build(tmp_path, *, dtype="bf16", parallel=None, shape=None, **kwargs):
     return create_gpu_application(
         "flux",
         model_path=str(tmp_path),
-        parallel=DiffletParallelConfig(tp_degree=1),
+        parallel=parallel or DiffletParallelConfig(tp_degree=1),
         dtype=dtype,
-        shape={"height": 64, "width": 64},
+        shape=shape or {"height": 64, "width": 64},
         **kwargs,
     )
 
@@ -266,3 +266,19 @@ def test_generate_forwards_overrides_and_returns_the_output_for_pt(tmp_path):
     (kw,) = app.pipe.calls
     assert kw["num_inference_steps"] == 4 and kw["guidance_scale"] == 5.0
     assert (kw["height"], kw["width"]) == (128, 96) and kw["generator"] is None
+
+
+# ------------------------------------------------------- tensor and sequence parallelism
+
+
+def test_the_parallel_config_reaches_the_dit_config(tmp_path):
+    _write_tiny_checkpoint(tmp_path)
+    app = _build(tmp_path, parallel=DiffletParallelConfig(tp_degree=2, sp_enabled=True))
+    assert (app.config.tp_degree, app.config.sp_enabled) == (2, True)
+    assert app.transformer.config.tp == 2  # the component's mesh
+
+
+def test_fused_proj_out_at_tp2_is_refused_before_the_transformer_is_built(tmp_path):
+    _write_tiny_checkpoint(tmp_path)
+    with pytest.raises(ValueError, match="fuse_proj_out runs at tp_degree 1 only"):
+        _build(tmp_path, parallel=DiffletParallelConfig(tp_degree=2), fuse_proj_out=True)

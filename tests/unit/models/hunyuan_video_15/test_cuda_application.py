@@ -1,12 +1,16 @@
 """HunyuanVideo 1.5 GPU spec, public factory, and the application on the real Diffusers driver."""
 
+import datetime
 import os
 import subprocess
 import sys
+from pathlib import Path
 from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 from diffusers import (
     AutoencoderKLHunyuanVideo15,
     ClassifierFreeGuidance,
@@ -262,7 +266,7 @@ def test_hv15_gpu_spec_preserves_legacy_backend_contract():
     assert (spec.guidance, spec.accepts_negative_prompt, spec.accepts_cfg_parallel) == (
         "cfg",
         True,
-        False,
+        True,
     )
     assert (
         spec.default_height,
@@ -322,13 +326,113 @@ def test_hv15_public_factory_loads_real_transformer(tmp_path, monkeypatch, load_
         )
 
 
-def test_hv15_cli_cfg_refusal_names_the_missing_feature():
+def test_hv15_cli_cfg_parallel_relaunches_two_ranks_under_torchrun(monkeypatch):
     from difflet.models.spec import gpu_model_spec
     from tests.unit.cli.test_gpu_cli import _orch
 
-    with pytest.raises(SystemExit, match="not implemented") as refused:
-        _orch(gpu_model_spec("hunyuan_video_15"), cfg_parallel=True).refuse_unsupported()
-    assert "no conditional/unconditional pair" not in str(refused.value)
+    launches = []
+    monkeypatch.setattr(
+        "difflet.cli.runner.run_torchrun", lambda n, argv: launches.append((n, argv)) or 0
+    )
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    orch = _orch(gpu_model_spec("hunyuan_video_15"), cfg_parallel=True)
+    assert orch.pipeline_kwargs(load=True)["parallel"].cfg_parallel_enabled is True
+    # The parent re-execs `generate` as two ranks; each loads and runs the full request.
+    flags = ["--model-id", MODEL, "--cfg-parallel", "--prompt", "a cat"]
+    orch.generate(argv=["difflet", "run", *flags])
+    assert launches == [(2, ["-m", "difflet.cli.main", "generate", *flags])]
+
+
+# ------------------------------------------------ CFG-parallel on two gloo ranks
+
+CFG_REQUESTS = [("a cat", "", 6.0), ("a cat", "motion", 6.0), ('a sign "你好"', "blur", 1.0)]
+
+
+def _cfg_generate(root, cache, *, cfg_parallel):
+    """Each request's final latents through the real driver, and the text embedding of every
+    transformer call this process ran."""
+    from difflet.backends.cuda.hunyuan_video_15.application import CudaHunyuanVideo15Application
+    from difflet.pipeline.parallel_config import DiffletParallelConfig
+
+    app = CudaHunyuanVideo15Application(
+        model_path=str(root),
+        parallel=DiffletParallelConfig(tp_degree=1, cfg_parallel_enabled=cfg_parallel),
+        dtype="fp32",
+        shape=dict(height=32, width=32, num_frames=9),
+        device="cpu",
+    )
+    app.transformer.compile(cache)
+    app.transformer.load(cache, skip_warmup=True)
+    app.pipe = _pipeline(app.adapter)
+    app._guider_config = dict(app.pipe.guider.config)
+    calls = []
+    app.transformer.module.register_forward_pre_hook(
+        lambda _m, args: calls.append(args[2].sum().item())
+    )
+    noise = torch.randn(1, 4, 3, 2, 2, generator=torch.Generator().manual_seed(8))
+    with torch.no_grad():
+        outputs = [
+            app.generate(
+                prompt,
+                negative_prompt=negative,
+                guidance_scale=scale,
+                latents=noise.clone(),
+                num_inference_steps=3,
+                output_type="latent",
+            )
+            for prompt, negative, scale in CFG_REQUESTS
+        ]
+    return outputs, calls
+
+
+def _cfg_worker(rank, root):
+    os.environ.update(WORLD_SIZE="2", RANK=str(rank), LOCAL_RANK=str(rank))
+    # A file rendezvous, not a port another pytest-xdist worker's ranks could take first.
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{root}/rendezvous",
+        rank=rank,
+        world_size=2,
+        timeout=datetime.timedelta(seconds=60),
+    )
+    from difflet.backends.cuda.ops_impl import parallel_mesh
+
+    try:
+        result = _cfg_generate(Path(root), Path(root) / f"cache-{rank}", cfg_parallel=True)
+        torch.save(result, Path(root) / f"rank-{rank}.pt")
+    finally:
+        parallel_mesh.destroy_parallel_mesh()
+        dist.destroy_process_group()
+
+
+@pytest.mark.multirank
+def test_hv15_cfg_parallel_equals_one_process(tmp_path, monkeypatch):
+    """Two ranks, one guidance branch each, gathered back: every rank's latents equal one
+    process running both branches. At guidance 1 there is one branch, which each rank runs."""
+    if not dist.is_available() or not dist.is_gloo_available():
+        pytest.skip("torch.distributed with gloo is unavailable in this torch build")
+    from diffusers import HunyuanVideo15Transformer3DModel
+    from difflet.backends.cuda.ops_impl import parallel_mesh
+
+    torch.manual_seed(42)
+    HunyuanVideo15Transformer3DModel(**TINY).save_pretrained(tmp_path / "transformer")
+    parallel_mesh.destroy_parallel_mesh()  # process-global; this process runs at cfg=1
+    expected, calls = _cfg_generate(tmp_path, tmp_path / "cache", cfg_parallel=False)
+    assert len(calls) == 6 + 6 + 3 and not torch.equal(expected[0], expected[1])
+
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    # Spawned children unpickle _cfg_worker by this module's importlib name
+    # (``unit.models.hunyuan_video_15.test_cuda_application``): put tests/ on their sys.path.
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3]))
+    mp.spawn(_cfg_worker, args=(str(tmp_path),), nprocs=2, join=True)
+    ranks = [torch.load(tmp_path / f"rank-{rank}.pt") for rank in range(2)]
+    for outputs, _ in ranks:
+        for actual, wanted in zip(outputs, expected, strict=True):
+            torch.testing.assert_close(actual, wanted, rtol=1e-6, atol=1e-6)
+    # One transformer call per step on each rank: on guided steps rank 0 ran the conditional
+    # branch and rank 1 the unconditional one; at guidance 1 both ran the conditional one.
+    assert ranks[0][1] == calls[0:12:2] + calls[12:]
+    assert ranks[1][1] == calls[1:12:2] + calls[12:]
 
 
 def test_hv15_spec_and_cli_import_without_torch():

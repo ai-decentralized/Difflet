@@ -269,8 +269,8 @@ class TorchNeuronFluxApplication:
             raise ValueError("teacache_cadence/teacache_online_delta_alpha are mutually exclusive "
                              "with the adaptive probe modes (teacache_fused/teacache_speedup).")
         from difflet.pipeline.teacache import (
-            TeaCacheCalibration,
             TeaCacheController,
+            build_probe_free_controller,
             load_teacache_calibration_or_raise,
         )
 
@@ -298,10 +298,9 @@ class TorchNeuronFluxApplication:
                 pipe.teacache_controller = TeaCacheController(calibration)
                 pipe.teacache_speedup = float(speedup)
         elif probe_free:
-            pipe.teacache_controller = TeaCacheController(TeaCacheCalibration(
-                model="flux", shape_label=shape_label, num_steps=0, poly_coef=(0.0,), threshold=0.0,
-                cadence=int(opts["teacache_cadence"] or 0),
-                online_delta_alpha=float(opts["teacache_online_delta_alpha"] or 0.0)))
+            pipe.teacache_controller = build_probe_free_controller(
+                model="flux", shape_label=shape_label, cadence=opts["teacache_cadence"],
+                online_delta_alpha=opts["teacache_online_delta_alpha"])
 
     @torch.no_grad()
     def __call__(self, **kwargs):

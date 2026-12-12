@@ -1,0 +1,10 @@
+# Keep secrets, VCS history and local state out of every image (Dockerfile copies the whole context).
+.env
+.env.*
+.git
+.claude
+.venv
+**/__pycache__
+*.egg-info
+artifacts
+tasks

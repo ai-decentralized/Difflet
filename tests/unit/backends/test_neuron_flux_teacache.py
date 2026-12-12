@@ -3,6 +3,8 @@ signal, the probe path leaves outputs unchanged, and a probe-free mode skips ste
 
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 import torch
 
@@ -14,6 +16,7 @@ from difflet.backends.neuron.flux.transformer import NeuronFluxTransformerApplic
 from difflet.backends.neuron.ops_impl import collectives as C  # noqa: E402
 from difflet.models.flux.neuron_application import TorchNeuronFluxApplication  # noqa: E402
 from difflet.pipeline.parallel_config import DiffletParallelConfig  # noqa: E402
+from difflet.pipeline.teacache import TeaCacheCalibration  # noqa: E402
 from tests.unit.backends._neuron_flux_toy import (  # noqa: E402
     PIPE_HW,
     TINY,
@@ -91,11 +94,22 @@ def test_probe_free_cadence_skips_steps(root):
     app = _app(root, teacache_cadence=2)
     assert app.pipeline.teacache_probe is None
     controller = app.pipeline.teacache_controller
+    # What _configure_teacache wrote by hand before it called build_probe_free_controller.
+    hand_built = TeaCacheCalibration(
+        model="flux", shape_label=f"{PIPE_HW}x{PIPE_HW}", num_steps=0, poly_coef=(0.0,),
+        threshold=0.0, cadence=2, online_delta_alpha=0.0)
+    assert controller.calibration == hand_built
     kwargs = dict(pipeline_kwargs("latent"), num_inference_steps=12)
     out = app(**kwargs).images
     assert torch.isfinite(out).all() and controller.skipped_steps > 0
+    assert controller.calibration == dataclasses.replace(hand_built, num_steps=12)
 
 
 def test_adaptive_and_probe_free_modes_are_exclusive(root):
     with pytest.raises(ValueError, match="mutually exclusive"):
         _app(root, teacache_fused=True, teacache_cadence=2)
+
+
+def test_cadence_and_online_delta_are_exclusive(root):
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        _app(root, teacache_cadence=2, teacache_online_delta_alpha=0.6)

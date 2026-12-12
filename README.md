@@ -60,7 +60,7 @@ Three entry points share one engine:
 
 | Backend | `DIFFLET_BACKEND` | Status | Models | Parallelism | Details |
 |---|---|---|---|---|---|
-| NVIDIA GPUs | `cuda` | ✅ Supported (subset) | FLUX.1-dev, Qwen-Image, Wan 2.1/2.2; HunyuanVideo and LTX-2 experimental | DP, CFG-parallel (Wan) | [GPU features](#nvidia-gpus) |
+| NVIDIA GPUs | `cuda` | ✅ Supported (subset) | FLUX.1-dev, Qwen-Image, Wan 2.1/2.2, HunyuanVideo 1.0/1.5, LTX-2, MiniMax-H3 | DP, CFG-parallel (Wan, LTX-2, HunyuanVideo 1.5), CP (Wan, HunyuanVideo 1.5), TP and SP (FLUX.1-dev) | [GPU features](#nvidia-gpus) |
 | AWS Trainium2 (AOT) | `trainium` | ✅ Supported | All [supported models](#supported-models) | TP, CP, SP, CFG-parallel, DP | [Trainium features](#trainium) |
 | AWS Trainium2 / Trainium3 (native PyTorch) | `neuron` | ✅ Supported | FLUX.1-dev, Qwen-Image, Wan 2.1/2.2, HunyuanVideo 1.0/1.5, LTX-2 | TP, CP, SP, CFG-parallel, DP; FP8 (`--quant mxfp8`) on Trainium3 | [Native backend results](docs/verification/neuron-backend-results.md) |
 | Cloud TPU | `tpu` | 🧪 Experimental | FLUX.1-dev, Qwen-Image, Wan, HunyuanVideo, LTX-2 (`difflet serve` and the benchmark runners) | TP | [v5e benchmarks](benchmark/v5e/RESULTS.md) |
@@ -99,8 +99,8 @@ Which features each model supports today. ✅ = supported · ⚠️ = supported 
 **Feature legend**
 
 - **TP** — tensor parallelism (`--tp-degree`). Splits each layer across devices (NeuronCores on Trainium).
-- **CP — all-gather** — context parallelism with gather-KV attention (`--cp-degree N --cp-mode gather_kv`, the default). Splits the sequence across ranks.
-- **CP — ring** — context parallelism with ring attention (`--cp-degree N --cp-mode ring`). Lower memory than all-gather for long sequences. Within one instance at CP ≤ 4, gather-KV with const-max attention measured faster for Qwen-Image and HunyuanVideo 1.5 (by ~9% on Trn3); ring was within 2% for Wan 2.2.
+- **CP — all-gather** — context parallelism with gather-KV attention (`--cp-degree N --cp-mode gather_kv`, the default). Splits the sequence across ranks. With `--attention const-max` the gather-KV const-max kernel does the all-gather inside the kernel (Wan, HunyuanVideo, HunyuanVideo 1.5, Qwen-Image).
+- **CP — ring** — context parallelism with ring attention (`--cp-degree N --cp-mode ring`). Lower memory than all-gather for long sequences. On `--backend neuron` it runs the const-max ring kernels up to 16,384 rows per rank and the permute loop above that. Within one instance at CP ≤ 4, gather-KV with const-max attention measured faster for Qwen-Image and HunyuanVideo 1.5 (by ~9% on Trn3); ring was within 2% for Wan 2.2.
 - **CP — ulysses** — context parallelism with head-sharded attention (`--cp-mode ulysses`). Needs the model's head count divisible by `tp_degree × cp_degree`.
 - **SP** — Megatron-style sequence parallelism (`--sp`). Shards the norm/modulation/residual regions along the sequence axis across the existing tensor-parallel group; `world_size` is unchanged. Mutually exclusive with `--cp-degree > 1`.
 - **CFG-parallel** — splits the conditional/unconditional CFG passes across 2 data-parallel ranks (`--cfg-parallel`). Only meaningful for true two-pass classifier-free guidance, not working for distilled guidance. `difflet serve` runs it on the native neuron backend for Wan 2.1 and LTX-2 (e.g. `--tp-degree 2 --cfg-parallel`, one device).
@@ -114,19 +114,19 @@ Which features each model supports today. ✅ = supported · ⚠️ = supported 
 
 ### NVIDIA GPUs
 
-`DIFFLET_BACKEND=cuda`. Each model copy runs on one GPU at tp=1, with no ahead-of-time compile
-step. Hardware coverage includes RTX PRO 6000 Blackwell (96 GB), A100 80 GB and B200 180GB;
-see the per-model limits below.
+`DIFFLET_BACKEND=cuda`. Each model copy runs on one GPU at tp=1 (FLUX.1-dev also across GPUs with
+`--tp-degree`), with no ahead-of-time compile step. Hardware coverage includes RTX PRO 6000
+Blackwell (96 GB), A100 80 GB and B200 180GB; see the per-model limits below.
 
 | Model | CLI generation | Serving | `--torch-compile` | TeaCache (fixed cadence) | DP | CFG-parallel | TP / CP / SP | Multi-shape |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| FLUX.1-dev | ✅ image | ✅ image | ✅ | ❌ | ✅ ² | — ¹ | ❌ | ❌ |
+| FLUX.1-dev | ✅ image | ✅ image | ✅ | ❌ | ✅ ² | — ¹ | TP, SP ✅ ¹⁴ | ❌ |
 | Qwen-Image | ✅ image | ✅ image ³ | ✅ | ✅ | ✅ | — ⁴ | ❌ | ❌ |
-| Wan 2.2 | ✅ video | ✅ video | ✅ | ❌ | ✅ ⁵ | ✅ ⁶ | ❌ | ❌ |
-| Wan 2.1 ¹¹ | ✅ video | ✅ video | ✅ | ❌ | ✅ ⁵ | ✅ ⁶ | ❌ | ❌ |
-| HunyuanVideo (original) | ⚠️ experimental ⁷ | ⚠️ experimental ⁷ | ⚠️ execution observed ⁷ | ❌ | ✅ ⁵ | — ¹ | ❌ | ❌ |
-| LTX-2 | ⚠️ video, CPU checks ⁸ | ⚠️ video, CPU checks ⁸ | ⚠️ Python qualified ⁸ | ❌ | ✅ ⁵ | ❌ | ❌ | ❌ |
-| HunyuanVideo 1.5 | ⚠️ experimental ⁹ | ⚠️ experimental ⁹ | ✅ ⁹ | ❌ | ✅ ⁵ | ❌ | ❌ | ❌ |
+| Wan 2.2 | ✅ video | ✅ video | ✅ | ❌ | ✅ ⁵ | ✅ ⁶ | CP ✅ ¹³ | ❌ |
+| Wan 2.1 ¹¹ | ✅ video | ✅ video | ✅ | ❌ | ✅ ⁵ | ✅ ⁶ | CP ✅ ¹³ | ❌ |
+| HunyuanVideo (original) | ✅ video ⁷ | ✅ video ⁷ | ✅ ⁷ | ❌ | ✅ ⁵ | — ¹ | ❌ | ❌ |
+| LTX-2 | ✅ video ⁸ | ✅ video ⁸ | ✅ ⁸ | ❌ | ✅ ⁵ | ✅ ¹² | ❌ | ❌ |
+| HunyuanVideo 1.5 | ✅ video ⁹ | ✅ video ⁹ | ✅ ⁹ | ❌ | ✅ ⁵ | ✅ ⁶ | CP ✅ ¹³ | ❌ |
 | MiniMax-H3 | ✅ video + audio ¹⁰ | ✅ video + audio ¹⁰ | ✅ | ❌ | ✅ ⁵ | — ¹⁰ | ❌ | ❌ |
 
 An option the GPU backend does not support is refused with a message naming it, not ignored.
@@ -143,19 +143,25 @@ TeaCache (adaptive), TAEF1, and `--host-vae` are refused on GPUs for these model
 5. `--dp N --requests` and `serve --dp-degree N` work, with frames bit-identical to one GPU.
    `serve --dp-degree N` runs N video jobs at once, one per GPU: with two replicas on two H200
    141 GB (MiniMax-H3: two B200 180 GB), four concurrent requests finished 1.91–1.99× faster
-   than on one card.
+   than on one card. `--dp 2 --requests` was measured for HunyuanVideo (original), HunyuanVideo
+   1.5 and LTX-2 on two H200 141 GB, and for MiniMax-H3 on two B200 180 GB.
 6. Two GPUs under `torchrun`, `difflet run` only. Output is bit-identical to one GPU.
-7. Experimental single-GPU BF16 support for `hunyuanvideo-community/HunyuanVideo`.
+7. Single-GPU BF16 support for `hunyuanvideo-community/HunyuanVideo`.
    Eager and compiled Python, CLI and HTTP generation were verified at 320×512×61,
-   50 steps on a 96 GB GPU. See the [HunyuanVideo CUDA guide](docs/verification/hunyuanvideo-cuda.md)
+   50 steps on a 96 GB GPU. With `--torch-compile` the output is bit-identical to stock
+   Diffusers' eager output, 7% faster than eager. See the [HunyuanVideo CUDA guide](docs/verification/hunyuanvideo-cuda.md)
    for usage, accuracy and benchmark limits. HunyuanVideo 1.5 is a separate model.
 8. LTX-2 single-GPU BF16 Python audiovisual generation passes eager/compiled correctness
-   and performance checks on B200. CLI/HTTP video-only paths have CPU coverage; GPU frontend
-   validation is not claimed. The opt-in profile requires explicit TP=1 and a pre-CUDA startup
-   setting; see the [LTX-2 CUDA guide](docs/verification/ltx2-cuda.md).
-9. Experimental single-GPU BF16 text-to-video for
+   and performance checks on B200. The CLI and HTTP server return video without the audio
+   track; in eager mode on an RTX PRO 6000 their MP4s matched the Python video at 27.2 dB and
+   31.7 dB PSNR, and with `--torch-compile` their output is identical to compiled Python's.
+   The opt-in profile requires explicit TP=1 and a pre-CUDA startup setting; see
+   the [LTX-2 CUDA guide](docs/verification/ltx2-cuda.md).
+9. Single-GPU BF16 text-to-video for
    `hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v`, separate from the Trainium
-   HunyuanVideo 1.5 path. Classifier-free guidance runs both branches in sequence on one GPU.
+   HunyuanVideo 1.5 path. Classifier-free guidance runs both branches in sequence on one GPU,
+   or one per GPU with `--cfg-parallel`: on two RTX PRO 6000 a 480×848×121 video finishes
+   1.94× faster.
    On one RTX PRO 6000, eager and compiled output meet a relative accuracy bar against
    vLLM-Omni and warm latency is within 10% of it; see the
    [HunyuanVideo 1.5 CUDA guide](docs/verification/hunyuanvideo15-cuda.md).
@@ -169,6 +175,21 @@ TeaCache (adaptive), TAEF1, and `--host-vae` are refused on GPUs for these model
    Wan 2.2 with its one transformer. The defaults are Wan 2.2's (40 steps, guidance 4.0); Wan
    2.1's model card uses `--steps 50 --guidance-scale 5.0`. It has no second denoising stage,
    so `--guidance-scale-2` and a served `guidance_scale_2` are refused.
+12. Two GPUs under `torchrun`, `difflet run` only. Each GPU runs its guidance branch at batch 1,
+   while one GPU runs the pair as one batch of 2, and BF16 rounds differently at the two batch
+   sizes: frames come out 24.9 to 44.6 dB PSNR from one GPU's, and bit-identical to one GPU
+   running the pair at batch 1. On two RTX PRO 6000 96 GB, a 512×768×121 video finishes 1.96×
+   faster; see the [LTX-2 CUDA guide](docs/verification/ltx2-cuda.md).
+13. Context parallelism: `--cp-degree 2 --cp-mode ulysses` (or `gather_kv`) splits one
+   request's sequence across two GPUs under `torchrun`, `difflet run` only; ring attention and
+   CP together with `--cfg-parallel` are refused. On two RTX PRO 6000s over PCIe, frames are
+   bit-identical to one GPU; Wan 2.2 at 480×832×81 runs 1.83× faster than on one card, and
+   HunyuanVideo 1.5 at 480×848×121 1.65× faster.
+14. Tensor parallelism: `--tp-degree 2` (or 4, 8) shards FLUX.1-dev's DiT across GPUs under
+   `torchrun`, and `--sp` adds Megatron sequence parallelism inside the TP group; `difflet run`
+   only. On RTX PRO 6000s over PCIe, output passes the gate relative to diffusers' own bf16 noise
+   floor over eight seeds, a 1024² request runs 1.29× faster on two cards than on one (1.44× on four), and
+   each card holds 22.8 GiB instead of 33.8 GiB.
 
 Measured timings against stock diffusers, and the full pass/limit matrix, are in
 [docs/verification/gpu-backend-results.md](docs/verification/gpu-backend-results.md).
@@ -295,7 +316,7 @@ reference for all seven models).
 11. DP works, but on a 4-core `trn2.3xlarge` each 2-core replica runs out of HBM loading the compiled VAE at the default 320×512×61 shape. Use a smaller shape or a host with more cores per replica.
 12. On the native backend (`DIFFLET_BACKEND=neuron`) Wan 2.2 A14B serves with both experts resident: the low-noise expert takes over below the checkpoint's `boundary_ratio`, with the request's `guidance_scale_2`. At 480×832×81 the two experts do not fit one trn3 device (four cores), even in MXFP8, so serve it on eight cores of two directly linked devices (for example `NEURON_RT_VISIBLE_CORES=40-47`, devices 10 and 11) with `--tp-degree 8 --sp`; MXFP8 is limited to `--tp-degree` 4 or less there (the FFN's K, 13824, must split into multiples of 128). On the other backends Wan 2.1 is the qualified serving checkpoint.
 13. MiniMax-H3 supports the Trainium four-stage CLI at TP4 and CP1: text and DiT use four cores, and each VAE uses one core. The verified end-to-end shape is **256×448×124**; pass `--height 256 --width 448 --num-frames 124`. The registry default **768×1344×124** is not qualified on `trn2.3xlarge`: the standard DiT graph exceeds device memory, and compilation with precomputed AdaLN exceeded host memory. The 640×1152×124 DiT compiled successfully but has not been verified end to end. Python API generation, resident serving, DP, JSONL batching, multi-shape compilation, and TeaCache are not supported for H3. See the [verification](docs/design/minimax_h3/01_e2e_reverification_2026-09-30.md) and [bring-up handoff](docs/design/minimax_h3/00_trainium_bringup_handoff.md).
-14. Native backend (`--backend neuron`) only. The model always carries a padded-text attention mask, which the joint const-max ring kernel applies at run time; the Trainium (AoT) backend's ring kernel has no text-mask path, so it refuses `--cp-mode ring` (for HunyuanVideo 1.5 before any stage launches). Layers whose const-max calibration exceeds its gap limit run the running-max ring instead of the const-max kernel.
+14. Native backend (`--backend neuron`) only. The model always carries a padded-text attention mask, which the joint const-max ring kernel applies at run time; the Trainium (AoT) backend's ring kernel has no text-mask path, so it refuses `--cp-mode ring` (for HunyuanVideo 1.5 before any stage launches). Layers whose const-max calibration exceeds its gap limit run the permute loop instead of the const-max kernel (the joint models have no running-max ring).
 15. `--tp-degree 4 --sp` needs the image token count divisible by 4. It works at 320×512×61; at the default 480×848×121 it is refused before compile, so use the default `--tp-degree 2 --cfg-parallel` there.
 16. The DiT runs on the NeuronCores; the VAE decodes on the host by default (diffusers' tiled decoder in fp32), because the compiled decoder does not build on neuronx-cc 2.26 (`--device-vae` opts into it). The host decode takes about 7 minutes at 320×512×61 and about 45 minutes at 480×848×121. Verified on device: TP2, TP2 × CFG2, TP4, TP4 + SP, TP2 × CP2 (ulysses and gather_kv), DP, JSONL batches and the default shape; see [docs/verification/hv15-aot-evidence.md](docs/verification/hv15-aot-evidence.md).
 17. Available but not recommended for HunyuanVideo 1.5: the calibration signal is weak and the output is visibly degraded, and the probe loads a second copy of the DiT weights, so it does not fit at the default shape. Use `--teacache-cadence 2` (20 of 50 steps skipped, about 40% less denoise time).
@@ -412,7 +433,7 @@ image = pipe(
 image.save("out.png")
 ```
 
-LTX-2 also has an experimental single-GPU CUDA path with joint audiovisual Python output
+LTX-2 also has a single-GPU CUDA path with joint audiovisual Python output
 and an opt-in native-compatible BF16 profile. See the [LTX-2 CUDA guide](docs/verification/ltx2-cuda.md)
 for its separate runtime, explicit TP=1/startup requirements and qualified eager/compiled results.
 
@@ -658,6 +679,7 @@ paths, and stage core counts are in [docs/cli-staged-commands.md](docs/cli-stage
 | `--tp-degree N` | compile, generate, run, serve | Tensor-parallel degree (default: registry default) |
 | `--cp-degree N` | compile, generate, run, serve | Context-parallel degree (default 1) |
 | `--cp-mode {gather_kv,ring,ulysses}` | compile, generate, run, serve | Context-parallel attention strategy |
+| `--cp-kernel {graph,loop,running-max,const-max,const-max-nosplit}` | compile, generate, run, serve | `--backend neuron`, CP > 1: what runs the CP attention. `gather_kv`: `graph` or `const-max` (the gather-KV const-max kernel, needs `--attention const-max`). `ring`: `loop`, `running-max` (Wan, FLUX.1-dev), `const-max`, `const-max-nosplit` (Qwen-Image, HunyuanVideo, HunyuanVideo 1.5). Default: the mode's kernel where eligible. Replaces the `DIFFLET_NEURON_*` kernel switches (`DIFFLET_NEURON_JOINT_RING_KERNEL=0` has no value of its own: it is `loop` on the joint models and does nothing on Wan and FLUX.1-dev) |
 | `--cfg-parallel` | compile, generate, run, serve | Split the uncond/cond CFG passes across 2 ranks (true-CFG models only) |
 | `--sp` | compile, generate, run, serve | Megatron-style sequence parallelism over the TP group (Flux, Qwen-Image, Wan, HunyuanVideo, HunyuanVideo 1.5) |
 | `--dp N` | compile, generate, run | Data-parallel replicas; a router spreads requests across them |
@@ -667,11 +689,11 @@ paths, and stage core counts are in [docs/cli-staged-commands.md](docs/cli-stage
 | `--total-cores N` | compile, generate, run | Core budget for validation (default: `NEURON_RT_NUM_CORES`) |
 | `--height/--width/--num-frames` | compile, generate, run, serve | Output shape (default: the model's registry shape) |
 | `--shapes HxWxF[,...]` | compile, generate, run, serve | Compile or serve several shapes from one bucketed artifact |
-| `--teacache-cadence N` | generate, run, serve | Skip every N-th denoise step (serve: TPU and the native neuron backend) |
+| `--teacache-cadence N` | generate, run, serve | Skip every N-th denoise step, N >= 2 (serve: TPU and the native neuron backend) |
 | `--teacache-speedup F`, `--teacache-calibration PATH` | generate, run, serve | Adaptive TeaCache target and calibration file |
 | `--teacache-online-delta ALPHA` | generate, run, serve | Probe-free online-delta TeaCache (serve: as `--teacache-cadence`) |
 | `--torch-compile` | generate, run, serve | CUDA backend only: `torch.compile` the DiT blocks (eager is the default) |
-| `--attention {cte,const-max}` | compile, generate, run, serve | `--backend neuron`: the DiT attention kernel; `const-max` uses each layer's committed score bound (FLUX.1-dev, Qwen-Image, Wan, HunyuanVideo, LTX-2) |
+| `--attention {cte,const-max,mx_attention}` | compile, generate, run, serve | `--backend neuron`: the DiT attention kernel; `const-max` uses each layer's committed score bound (FLUX.1-dev, Qwen-Image, Wan, HunyuanVideo, HunyuanVideo 1.5, LTX-2, MiniMax-H3); `mx_attention` (not on serve): the MXFP8 attention kernel, see [docs/cli-staged-commands.md](docs/cli-staged-commands.md) |
 | `--quant mxfp8` | compile, generate, run, serve | `--backend neuron` on Trainium3: MXFP8 DiT linears (Qwen-Image, FLUX.1-dev, LTX-2, Wan, HunyuanVideo; HunyuanVideo-1.5 with `DIFFLET_QUANT_TARGETS`). `serve` writes the quantized checkpoint under `--cache-dir` at its first start and reuses it after |
 | `--prompt` | generate, run | Text prompt |
 | `--negative-prompt TEXT`, `--true-cfg-scale F` | generate, run | Qwen-Image on `--backend neuron`: opt-in true classifier-free guidance |

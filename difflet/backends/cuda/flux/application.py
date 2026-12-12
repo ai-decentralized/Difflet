@@ -31,6 +31,9 @@ class CudaFluxApplication(GpuApplication):
         self.load_text_encoders = bool(kwargs.get("load_text_encoders", True))
         self.load_vae = bool(kwargs.get("load_vae", True))
         self.local_files_only = bool(kwargs.get("local_files_only", True))
+        if kwargs.get("fuse_proj_out") and int(self.parallel.tp_degree) > 1:
+            # The fused gemm would drop the reduce of the split projections' partials.
+            raise ValueError("fuse_proj_out runs at tp_degree 1 only")
         self.adapter = None
         self.pipe = None
 
@@ -45,6 +48,7 @@ class CudaFluxApplication(GpuApplication):
             height=self.shape["height"],
             width=self.shape["width"],
             tp_degree=int(self.parallel.tp_degree),
+            sp_enabled=bool(self.parallel.sp_enabled),
             torch_dtype=self.dtype,
         )
         self.transformer = CudaFluxTransformerApplication(

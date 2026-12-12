@@ -1,0 +1,112 @@
+# Difflet on Amazon EKS: one serve process on one chip of a trn2.48xlarge or trn3.48xlarge node.
+# Prerequisites: the node group uses the AL2023 Neuron AMI (amiType AL2023_x86_64_NEURON), the
+# Neuron device plugin is installed (the node advertises aws.amazon.com/neuron: 16; this manifest
+# does not use the Neuron DRA driver), and the AWS account is subscribed to the AWS Marketplace
+# product. See README.md in this directory.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: difflet-wan21
+  labels:
+    app: difflet-wan21
+spec:
+  replicas: 1
+  # The pod takes every Neuron device of the node, so a rolling update has nowhere to start
+  # the new pod. Stop the old pod first.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: difflet-wan21
+  template:
+    metadata:
+      labels:
+        app: difflet-wan21
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: node.kubernetes.io/instance-type
+                    operator: In
+                    values:
+                      - trn2.48xlarge
+                      - trn3.48xlarge
+      # Neuron node groups are often tainted so that only Neuron pods land on them.
+      tolerations:
+        - key: aws.amazon.com/neuron
+          operator: Exists
+          effect: NoSchedule
+      containers:
+        - name: difflet
+          image: 709825985650.dkr.ecr.us-east-1.amazonaws.com/yotta-labs/difflet:0.0.3
+          # The image entrypoint is difflet. Put the subcommand in args: command would replace
+          # the entrypoint.
+          args:
+            - serve
+            - --model-id
+            - Wan-AI/Wan2.1-T2V-14B-Diffusers
+            - --tp-degree
+            - "4"
+            - --height
+            - "480"
+            - --width
+            - "832"
+            - --num-frames
+            - "9"
+            - --port
+            - "8091"
+            - --worker-restart-timeout
+            - "3600"
+          env:
+            # Cores 0-3 are the first chip. One Trainium2 chip is 4 cores.
+            - name: NEURON_RT_VISIBLE_CORES
+              value: "0-3"
+          ports:
+            - name: http
+              containerPort: 8091
+          resources:
+            limits:
+              # Map every Neuron device of the node, not a subset.
+              aws.amazon.com/neuron: 16
+          volumeMounts:
+            - name: cache
+              mountPath: /root/.cache
+          # Port 8091 opens only after the weights are downloaded and loaded. The first start
+          # can take 20 minutes or more; allow up to 60.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 30
+            failureThreshold: 120
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 30
+            failureThreshold: 3
+      volumes:
+        # Weights stay on the node, so a restarted pod does not download them again.
+        - name: cache
+          hostPath:
+            path: /var/lib/difflet-cache
+            type: DirectoryOrCreate
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: difflet-wan21
+spec:
+  selector:
+    app: difflet-wan21
+  ports:
+    - name: http
+      port: 8091
+      targetPort: http

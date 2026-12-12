@@ -62,7 +62,8 @@ GPU platforms `device_count()`, `device_memory_bytes()` and `visible_devices()` 
 `difflet.backends.registry` keep their names as aliases.
 
 Parallel support is checked in one place: `platform.unsupported_parallel_modes(parallel)`, plus
-CFG-parallel for a model without a conditional/unconditional pair (`policy.unsupported_parallel`).
+CFG-parallel for a model without a conditional/unconditional pair and context parallelism in a
+`--cp-mode` outside the model's `ModelSpec.cp_modes` (`policy.unsupported_parallel`).
 The application, the CLI and serving all call it and only format the message differently.
 
 ## Model specs
@@ -119,6 +120,23 @@ worker already runs one process per device when `supports_torchrun_mpmd` is set.
 on CUDA is implementing its collectives (or ring/Ulysses attention) in `backends/cuda/ops_impl/`
 and adding it to the platform's `parallel_modes`. On cards without NVLink, CFG-parallel and
 context parallelism come before tensor parallelism, which all-reduces every layer over PCIe.
+
+Context parallelism is a platform mode with `ulysses_attention` (one all-to-all each way over the
+CP group), its joint text + image variant `joint_ulysses_attention` (the image stream exchanged,
+the replicated text narrowed to the same heads on each rank) and gather-KV (the modeling
+all-gathers K and V) implemented; ring attention still raises. Two cards without NVLink or PCIe
+peer-to-peer exchange through host memory, so `ulysses_attention` sends the heads in blocks
+(`ULYSSES_HEAD_BLOCKS`): one block's exchange runs while the previous block attends, on a
+high-priority NCCL stream for the cp group so the exchange is not queued behind the attention
+kernels it overlaps. A CP rank's GEMMs see 1/cp of the rows, and for a skinny GEMM cuBLAS may
+then pick a split-K kernel that sums its partials in BF16, so `GpuComponent` runs a CP forward
+with `allow_bf16_reduced_precision_reduction` off (FP32 partial sums) and restores it after; with
+it, Wan's CP frames are bit-identical to one GPU's. A component whose replicated GEMMs (computed
+whole on every rank) one GPU reduces in BF16 sets `cp_fp32_gemm_reductions = False` and keeps one
+GPU's setting instead: HunyuanVideo 1.5's token refiner and text stream are such GEMMs. A model
+opts in by listing the modes its application runs in `ModelSpec.cp_modes` (Wan and HunyuanVideo
+1.5: `gather_kv`, `ulysses`). `difflet run` re-execs itself under `torchrun` for `--cp-degree`;
+`difflet serve` keeps one GPU per replica and refuses it.
 
 ## Design choices
 

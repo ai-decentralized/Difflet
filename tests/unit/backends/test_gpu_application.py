@@ -16,7 +16,7 @@ from difflet.backends.gpu import application as ab
 from difflet.backends.cuda.ops_impl import linear as L
 from difflet.backends.cuda.ops_impl import parallel_mesh as pm
 from difflet.models.spec import gpu_model_spec, gpu_model_specs
-from difflet.pipeline.parallel_config import DiffletParallelConfig
+from difflet.pipeline.parallel_config import CP_MODES, DiffletParallelConfig
 from difflet.pipeline.parallel_mesh import MeshSpec
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
@@ -146,8 +146,9 @@ class _Block(nn.Module):
 
 
 class _App(ab.GpuComponent):
-    def __init__(self, device=DEVICE, **kwargs):
-        super().__init__(config=MeshSpec(tp=1), device=device, dtype=torch.float32, **kwargs)
+    def __init__(self, device=DEVICE, mesh=None, **kwargs):
+        mesh = mesh or MeshSpec(tp=1)
+        super().__init__(config=mesh, device=device, dtype=torch.float32, **kwargs)
 
     def build_module(self):
         pm.init_parallel_mesh(self.config)
@@ -258,6 +259,42 @@ def test_load_then_forward_runs_the_module(tmp_path):
     assert torch.allclose(out, app.module(x))
 
 
+@pytest.mark.parametrize("cp,reduced_precision", [(1, True), (2, False)])
+def test_a_context_parallel_forward_keeps_gemm_reductions_in_fp32(tmp_path, cp, reduced_precision):
+    """A CP rank's warm-up and forward run with reduced-precision GEMM reductions off, so its
+    shorter GEMMs keep one GPU's kernel; one process at cp=1 keeps torch's default, and the
+    setting is restored after the forward either way."""
+    matmul = torch.backends.cuda.matmul
+    assert matmul.allow_bf16_reduced_precision_reduction  # torch's default
+    seen = []
+    app = _App(mesh=MeshSpec(cp=cp))
+    app.compile(str(tmp_path))
+    app.load(str(tmp_path), skip_warmup=True)
+    app.module.register_forward_pre_hook(
+        lambda *_: seen.append(matmul.allow_bf16_reduced_precision_reduction)
+    )
+    app.warmup()
+    app(torch.randn(2, 8, device=DEVICE))
+    assert seen == [reduced_precision, reduced_precision]
+    assert matmul.allow_bf16_reduced_precision_reduction
+
+
+def test_a_component_can_keep_the_gemm_reductions_of_one_gpu_under_cp(tmp_path):
+    """A component with ``cp_fp32_gemm_reductions`` off runs its CP forward with the process's
+    setting, as one GPU does."""
+    matmul = torch.backends.cuda.matmul
+    seen = []
+    app = _App(mesh=MeshSpec(cp=2))
+    app.cp_fp32_gemm_reductions = False
+    app.compile(str(tmp_path))
+    app.load(str(tmp_path), skip_warmup=True)
+    app.module.register_forward_pre_hook(
+        lambda *_: seen.append(matmul.allow_bf16_reduced_precision_reduction)
+    )
+    app(torch.randn(2, 8, device=DEVICE))
+    assert seen == [True]
+
+
 def test_load_accepts_and_ignores_trainium_rank_range(tmp_path):
     app = _App()
     app.compile(str(tmp_path))
@@ -302,19 +339,93 @@ def test_registry_routes_cuda_to_an_application_that_needs_its_transformer(tmp_p
 
 
 @pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize("cp_mode", CP_MODES)
+def test_context_parallel_runs_only_in_the_spec_cp_modes(tmp_path, model, cp_mode):
+    spec = gpu_model_spec(model)
+    parallel = DiffletParallelConfig(tp_degree=1, cp_degree=2, cp_mode=cp_mode)
+    if cp_mode in spec.cp_modes:
+        assert _build(tmp_path, model, parallel=parallel).parallel is parallel
+    elif spec.cp_modes:
+        # The message names the mode and the ones the model runs.
+        with pytest.raises(NotImplementedError, match=f"--cp-mode {cp_mode} .*runs --cp-mode"):
+            _build(tmp_path, model, parallel=parallel)
+    else:
+        with pytest.raises(NotImplementedError, match="context parallelism.*not supported"):
+            _build(tmp_path, model, parallel=parallel)
+
+
 @pytest.mark.parametrize(
-    "parallel,expected",
+    "model", [spec.model_type for spec in gpu_model_specs() if "ulysses" in spec.cp_modes]
+)
+def test_ulysses_refuses_a_cp_degree_that_does_not_divide_the_heads_before_any_load(
+    tmp_path, model
+):
+    from difflet.registry import resolve_model
+
+    spec = gpu_model_spec(model)
+    heads = resolve_model(spec.cli_model_ids[0]).require_capabilities().num_attention_heads
+    divides = DiffletParallelConfig(cp_degree=2 if heads % 2 == 0 else heads, cp_mode="ulysses")
+    assert _build(tmp_path, model, parallel=divides).parallel is divides
+    uneven = DiffletParallelConfig(cp_degree=heads + 1, cp_mode="ulysses")
+    with pytest.raises(ValueError, match=f"{heads} attention heads over .* = {heads + 1} ranks"):
+        _build(tmp_path, model, parallel=uneven)
+
+
+@pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize(
+    "parallel,accepts,expected",
     [
-        ({"tp_degree": 2}, "tensor parallelism.*not supported"),
-        ({"tp_degree": 1, "cp_degree": 2}, "context parallelism.*not supported"),
-        ({"tp_degree": 1, "sp_enabled": True}, "sequence parallelism.*not supported"),
+        ({"tp_degree": 2}, "tp_degrees", "tensor parallelism.*not supported"),
+        (
+            {"tp_degree": 1, "sp_enabled": True},
+            "accepts_sequence_parallel",
+            "sequence parallelism.*not supported",
+        ),
     ],
 )
-def test_unsupported_parallel_modes_are_refused_before_any_load(
-    tmp_path, model, parallel, expected
+def test_tensor_and_sequence_parallel_run_only_where_the_spec_accepts_them(
+    tmp_path, model, parallel, accepts, expected
 ):
-    with pytest.raises(NotImplementedError, match=expected):
-        _build(tmp_path, model, parallel=DiffletParallelConfig(**parallel))
+    config = DiffletParallelConfig(**parallel)
+    if getattr(gpu_model_spec(model), accepts):
+        assert _build(tmp_path, model, parallel=config).parallel is config
+    else:
+        with pytest.raises(NotImplementedError, match=expected):
+            _build(tmp_path, model, parallel=config)
+
+
+TP_MODELS = [spec.model_type for spec in gpu_model_specs() if spec.tp_degrees]
+
+
+@pytest.mark.parametrize("model", TP_MODELS)
+def test_a_tp_degree_the_spec_does_not_list_is_refused_before_any_load(tmp_path, model):
+    spec = gpu_model_spec(model)
+    for degree in spec.tp_degrees:
+        config = DiffletParallelConfig(tp_degree=degree)
+        assert _build(tmp_path, model, parallel=config).parallel is config
+    unlisted = next(d for d in range(2, 64) if d not in spec.tp_degrees)
+    with pytest.raises(ValueError, match=f"--tp-degree {unlisted} does not split"):
+        _build(tmp_path, model, parallel=DiffletParallelConfig(tp_degree=unlisted))
+
+
+@pytest.mark.parametrize(
+    "model", [s.model_type for s in gpu_model_specs() if s.sequence_token_pixels]
+)
+def test_sp_at_a_shape_whose_image_tokens_the_degree_does_not_divide_is_refused(tmp_path, model):
+    spec = gpu_model_spec(model)
+    tp, p = spec.tp_degrees[0], spec.sequence_token_pixels
+    sp = DiffletParallelConfig(tp_degree=tp, sp_enabled=True)
+    # tp + 1 tokens on one side and one on the other: tp does not divide them.
+    shape = {"height": p * (tp + 1), "width": p}
+    with pytest.raises(ValueError, match=f"{tp + 1} image tokens .* across {tp} ranks"):
+        ab.create_gpu_application(
+            model, model_path=str(tmp_path), parallel=sp, dtype="bf16", shape=shape
+        )
+    shape = {"height": p * tp, "width": p}
+    app = ab.create_gpu_application(
+        model, model_path=str(tmp_path), parallel=sp, dtype="bf16", shape=shape
+    )
+    assert app.parallel is sp
 
 
 @pytest.mark.parametrize("model", MODELS)

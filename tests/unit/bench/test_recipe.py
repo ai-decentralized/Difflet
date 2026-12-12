@@ -82,6 +82,17 @@ def test_route_sends_every_flag_to_generate_and_compile_known_ones_to_compile():
                             "--teacache-cadence", "2"]
 
 
+def test_cp_kernel_routes_to_compile_and_generate_and_no_value_is_a_yaml_boolean():
+    """A suite variant sets ``--cp-kernel`` in ``args``: both commands get it, and YAML reads
+    every value as the string it is."""
+    import yaml
+
+    from difflet.pipeline.parallel_config import CP_KERNELS
+
+    assert R.route(["--cp-kernel", "loop"]) == (["--cp-kernel", "loop"], ["--cp-kernel", "loop"])
+    assert [yaml.safe_load(value) for value in CP_KERNELS] == list(CP_KERNELS)
+
+
 def test_route_accepts_equals_form():
     assert R.route(["--tp-degree=4"]) == (["--tp-degree", "4"], ["--tp-degree", "4"])
 

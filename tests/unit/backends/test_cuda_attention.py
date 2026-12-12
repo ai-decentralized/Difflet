@@ -10,6 +10,8 @@ import torch
 
 from difflet.backends.cpu.ops_impl import attention as CPU_A
 from difflet.backends.cuda.ops_impl import attention as A
+from difflet.backends.cuda.ops_impl import parallel_mesh as pm
+from difflet.pipeline.parallel_mesh import MeshSpec
 
 
 def _qkv(b=1, h=2, s=4, d=8, seed=0):
@@ -101,14 +103,63 @@ def test_cross_attention_forces_tp_flags_off_and_no_causal():
 
 
 @pytest.mark.parametrize(
-    "name",
-    ["ring_attention", "joint_ring_attention", "ulysses_attention", "joint_ulysses_attention"],
+    ("name", "instead"),
+    [
+        ("ring_attention", "--cp-mode ulysses or gather_kv"),
+        ("joint_ring_attention", "--cp-mode ulysses or gather_kv"),
+    ],
 )
-def test_context_parallel_modes_fail_loudly(name):
-    # Context parallel across cards is not supported on the CUDA backend yet (TP is not an attention
-    # mode).
-    with pytest.raises(NotImplementedError, match="not supported"):
+def test_unimplemented_context_parallel_attention_names_the_mode_to_use(name, instead):
+    # Ring attention is not implemented on the CUDA backend.
+    message = f"not implemented on the CUDA backend yet; use {instead}$"
+    with pytest.raises(NotImplementedError, match=message):
         getattr(A, name)()
+
+
+@pytest.fixture
+def cp1_mesh():
+    # Ulysses reads the CP degree from the mesh; cp=1 is the single-process case. Multi-rank
+    # Ulysses runs under gloo in test_cuda_cp_attention.py.
+    pm.destroy_parallel_mesh()
+    pm.init_parallel_mesh(MeshSpec())
+    yield
+    pm.destroy_parallel_mesh()
+
+
+def test_ulysses_at_cp1_is_local_attention(cp1_mesh):
+    q, k, v = _qkv()
+    assert torch.equal(A.ulysses_attention(q, k, v, scale=0.3), A.attention(q, k, v, scale=0.3))
+
+
+def test_joint_ulysses_at_cp1_masks_padded_text_like_the_cpu_reference(cp1_mesh):
+    q_img, k_img, v_img = _qkv(b=2, s=6, seed=1)
+    q_txt, k_txt, v_txt = _qkv(b=2, s=3, seed=2)
+    key_valid_len = torch.tensor([6 + 1, 6 + 3], dtype=torch.int32)  # row 0: two padded keys
+    args = (q_img, q_txt, k_img, v_img, k_txt, v_txt)
+    out = A.joint_ulysses_attention(*args, scale=0.3, key_valid_len=key_valid_len)
+    ref = CPU_A.joint_ulysses_attention(*args, scale=0.3, key_valid_len=key_valid_len)
+    for got, want in zip(out, ref):
+        torch.testing.assert_close(got, want)
+
+
+def test_joint_ulysses_refuses_causal():
+    q, k, v = _qkv()
+    with pytest.raises(NotImplementedError, match="non-causal attention only"):
+        A.joint_ulysses_attention(q, q, k, v, k, v, scale=1.0, causal=True)
+
+
+@pytest.mark.parametrize(
+    "heads,cp,blocks", [(40, 2, 4), (40, 4, 2), (24, 2, 4), (6, 2, 3), (2, 2, 1), (5, 5, 1)]
+)
+def test_ulysses_pipelines_the_most_head_blocks_that_split_evenly(heads, cp, blocks):
+    assert A.ULYSSES_HEAD_BLOCKS == 4
+    assert A._head_blocks(heads, cp) == blocks
+
+
+def test_ulysses_refuses_causal():
+    q, k, v = _qkv()
+    with pytest.raises(NotImplementedError, match="non-causal attention only"):
+        A.ulysses_attention(q, k, v, scale=1.0, causal=True)
 
 
 def test_heads_folded_inputs_reach_sdpa_as_four_dimensional(monkeypatch):

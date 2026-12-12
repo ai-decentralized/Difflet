@@ -291,6 +291,24 @@ def test_cfg_parallel_experts_take_the_batch_of_two(tmp_path, monkeypatch):
     assert contract["encoder_hidden_states"]["shape"] == (2, TEXT_SEQ_LEN, TINY["text_dim"])
 
 
+@pytest.mark.parametrize("cp_mode", ["ulysses", "gather_kv"])
+def test_context_parallel_experts_shard_the_sequence_on_a_cp_mesh(tmp_path, monkeypatch, cp_mode):
+    """--cp-degree 2: both experts are context-parallel in the requested mode on a cp=2 mesh,
+    at the requested batch (every rank runs the orchestrator's calls unchanged)."""
+    from difflet.pipeline.parallel_mesh import MeshSpec
+
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    root = tmp_path / "wan"
+    _write_model(root)
+    parallel = DiffletParallelConfig(tp_degree=1, cp_degree=2, cp_mode=cp_mode)
+    app = _build(root, parallel=parallel, device="cpu")
+    for expert in (app.transformer, app.transformer_2):
+        assert expert.dit_config.context_parallel_enabled is True
+        assert expert.dit_config.cp_mode == cp_mode
+        assert expert.dit_config.batch_size == 1
+        assert expert.config == MeshSpec(cp=2, tp=1)
+
+
 def test_cfg_parallel_off_keeps_the_requested_batch(tmp_path):
     root = tmp_path / "wan"
     _write_model(root)

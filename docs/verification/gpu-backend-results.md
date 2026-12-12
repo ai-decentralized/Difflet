@@ -6,8 +6,11 @@ run. Hardware: NVIDIA RTX PRO 6000 Blackwell (Server and Workstation editions, 9
 NVLink), torch 2.11.0+cu128; Flux with two replicas on 2 × A100 80 GB. Wan 2.1's six-seed accuracy
 against diffusers and its speed are from one A100 80 GB (SXM4); its DiT parity, its Python, CLI,
 staged-CLI, `--dp 2`, `--cfg-parallel` and HTTP cells, its fused-against-unfused comparison and
-Wan 2.2's checks with the fused eager blocks are from H200s. The video models' `serve --dp-degree 2`
-table is from two H200 141 GB, and from two B200 180 GB for MiniMax-H3.
+Wan 2.2's checks with the fused eager blocks are from H200s. The video models' `--dp 2` and
+`serve --dp-degree 2` tables are from two H200 141 GB, and from two B200 180 GB for MiniMax-H3.
+Wan's context parallelism is from two RTX PRO 6000 Server Edition cards on PCIe.
+FLUX.1-dev's tensor-parallel numbers are from four RTX PRO 6000 Server Edition cards on
+one host (PCIe through the host bridge, NCCL peer-to-peer, no NVLink), torch 2.11.0+cu128.
 
 Statuses: **PASS** (ran end to end) / **LIMIT** (works with a documented constraint) / **N/A**
 (refused by design) / **NOT MEASURED** (not refused, not run).
@@ -27,7 +30,9 @@ Statuses: **PASS** (ran end to end) / **LIMIT** (works with a documented constra
 | `serve --dp-degree 2` | PASS | PASS on 2 × A100 | PASS on 2 × H200, frames bit-identical, 1.97× | PASS on 2 × H200, frames bit-identical, 1.99× |
 | `--cfg-parallel` (2 GPUs) | N/A: one pass per step | N/A: guidance-distilled | PASS, bit-identical | PASS, bit-identical |
 | `--dp` × `--cfg-parallel` | N/A | N/A | NOT MEASURED (needs 4 GPUs) | NOT MEASURED |
-| CP, TP, `--sp` | N/A: refused | N/A: refused | N/A: refused | N/A: refused |
+| `--cp-degree 2`, ulysses / gather_kv | N/A: refused | N/A: refused | PASS, bit-identical, 1.83× at 81 frames | PASS, bit-identical, 1.83× at 81 frames |
+| `--cp-mode ring`, CP × `--cfg-parallel` | N/A: refused | N/A: refused | N/A: refused | N/A: refused |
+| TP, `--sp` | N/A: refused | PASS on 2 GPUs (and 4) | N/A: refused | N/A: refused |
 
 Wan 2.1 (`Wan-AI/Wan2.1-T2V-14B-Diffusers`) runs Wan 2.2's application with its one transformer
 and Wan 2.2's spec defaults (40 steps, guidance 4.0); every Wan 2.1 number here uses its model
@@ -87,15 +92,80 @@ The Qwen-Image prompt trim took its DiT forward from 516 ms to 323 ms; the fused
 q/k RMSNorm took Wan's from 614 ms to 536 ms. Two GPUs: Wan `--cfg-parallel` 26.1 s against
 50.9 s on one GPU (1.95×); Qwen `--dp 2` ran four requests in 58 s against 190 s serially.
 
+## Tensor parallelism: FLUX.1-dev
+
+`difflet run --tp-degree 2` (and `--sp`) on two RTX PRO 6000s against one card of the same kind,
+1024², 28 steps, guidance 3.5, one prompt, eager unless noted. Output is compared with stock
+diffusers from the same on-device noise, as the single-GPU gate does: per seed, diffusers against
+itself with its bf16 gemm reductions flipped is the noise floor; gate A takes the mean PSNR over
+seeds (at least the floor's mean − 1.21 dB, cosine deviation at most 1.3225× the floor's), gate
+B every seed against the floor's worst seed.
+
+| PSNR against diffusers, seeds 0–7 | min | mean | max | gates A / B |
+|---|---|---|---|---|
+| diffusers vs itself (the floor) | 36.72 | 39.75 | 43.37 | — |
+| One GPU | 32.40 | 40.00 | 44.89 | pass / miss on seed 0 |
+| `--tp-degree 2` | 38.38 | 41.30 | 43.22 | pass / pass |
+| `--tp-degree 2 --sp` | 36.51 | 40.86 | 43.95 | pass / pass |
+
+Flux's sampling magnifies rounding-level differences on some seeds: on seed 0, one GPU (and every
+compiled configuration) lands 32 dB from diffusers while two GPUs land at 42.7 dB, so TP's
+difference from one card there is the one-card image's, not an error TP adds. Compiled, over
+seeds 0–2 against a floor of 37.67–41.11 dB, one GPU reads 32.06–38.08 dB (mean 35.94), TP2
+32.25–37.59 (35.40) and TP2 with SP 31.90–39.14 (35.93): TP tracks the compiled single-card path.
+
+At the DiT level (one forward on the parity inputs, seeds 0–2, rel_l1 against the fp32 reference as
+a multiple of diffusers' bf16 error, gate 1.15×): one GPU 0.96–0.99×, TP2 1.02–1.05×, TP2 with SP
+1.01–1.06×, TP4 1.01–1.05×. Block by block, TP2 differs from one GPU from the first block on
+(2.5e-3 to 3.5e-3 rel_l1) and stays under 1.0e-2 through all 57 blocks (median 6.1e-3 on seed 0),
+against 3.2e-3 for one card with its bf16 reduction flag flipped: each row-parallel sum becomes two
+bf16 partials and a bf16 add, the same kind of change, and it does not compound.
+
+| Warm request (DiT forward) | Eager | Compiled | Peak memory per card |
+|---|---|---|---|
+| diffusers | 8.30 s | — | 33.8 GiB |
+| One GPU | 8.61 s (302 ms) | 6.93 s (240 ms) | 33.8 GiB |
+| `--tp-degree 2` | 6.70 s (235 ms), 1.29× | 5.50 s (191 ms), 1.26× | 22.8 GiB |
+| `--tp-degree 2 --sp` | 6.87 s (241 ms), 1.25× | 5.85 s (204 ms), 1.18× | 22.8 GiB |
+| `--tp-degree 4` | 5.96 s (213 ms), 1.44× | — | 17.3 GiB |
+
+The text encoders and the VAE stay whole on every card; the DiT's share drops from 24.1 GiB to 12.9
+GiB at TP2. One TP2 forward moves 2.0 GiB in 117 all-reduces; a 28 MB all-reduce took 0.83 ms
+between these cards, so of the ~84 ms a TP2 forward spends above half of one card's, about 64 ms is
+those all-reduces, which are not overlapped with compute. With SP the same bytes move as
+reduce-scatters and all-gathers, which at 1024² costs a little time and saves almost no memory. On
+cards connected by NVLink the all-reduces would take under 10 ms and TP2 would come close to
+halving the DiT forward; on hosts where NCCL goes through host memory (about 12 GB/s on the earlier
+two-card PRO 6000 hosts) they would take ~180 ms, and TP2 would likely be slower than one card.
+Both are estimates from the measured bytes, not runs.
+
 ## Original HunyuanVideo
 
-Experimental BF16 support passed 12 full-length accuracy cases and 24 timed-video checks
+BF16 support passed 12 full-length accuracy cases and 24 timed-video checks
 at 320×512×61, 50 steps, guidance 6, seeds 0–2 on an RTX PRO 6000 Blackwell 96 GB.
-Public Python, CLI and resident HTTP checks passed in eager and compiled modes.
+Public Python, CLI and resident HTTP checks passed in eager and compiled modes. On the
+current code, `--torch-compile` output is bit-identical to stock Diffusers' eager output on
+seeds 0–2, at 64.2 s per warm request against 69.2 s eager, and `difflet run` and
+`difflet serve` return the compiled Python output exactly.
 Six matched eager pairs measured 65.626 s versus 67.300 s for the unmodified Omni
 Diffusers adapter on a controlled common runtime. The modified compiled control is
 supplementary; an official compiled comparison remains unavailable. See the
 [HunyuanVideo CUDA guide](hunyuanvideo-cuda.md) for methodology and limits.
+
+## Data parallelism for HunyuanVideo 1.0/1.5, LTX-2 and MiniMax-H3
+
+`difflet run --dp 2 --dp-schedule round_robin --requests` ran four requests on two replicas,
+against each card running the same four requests alone (BF16, torch 2.11.0+cu128). Every
+`--dp 2` output was `torch.equal` to the same request on the same card (MiniMax-H3: video and
+audio), and the two cards' one-card outputs were equal. Generation time is the four requests
+on one card against the slower of the two replicas.
+
+| Model | GPUs | Shape, steps | One card | `--dp 2` | Speedup |
+|---|---|---|---|---|---|
+| HunyuanVideo (original) | 2 × H200 141 GB | 320×512×61, 50 | 204.4 s | 103.4 s | 1.98× |
+| HunyuanVideo 1.5 | 2 × H200 141 GB | 480×832×33, 50 | 151.8 s | 76.4 s | 1.99× |
+| LTX-2 | 2 × H200 141 GB | 512×768×121, 40 | 159.5 s | 81.6 s | 1.95× |
+| MiniMax-H3 | 2 × B200 180 GB | 256×448×124, 50 | 45.0 s | 23.8 s | 1.89× |
 
 ## `serve --dp-degree 2` for the video models
 
@@ -121,9 +191,48 @@ MiniMax-H3's frames, audio and sample rate were all compared. Its requests take 
 so the fixed per-job cost (writing the MP4 with its audio track, and the client polling) weighs
 more and its speedup is the lowest of the six.
 
+## Context parallelism for Wan
+
+`difflet run --cp-degree 2 --cp-mode ulysses` (or `gather_kv`) runs one request on two GPUs under
+`torchrun`, each holding half of the video tokens. Ulysses trades the sequence shard for a head
+shard with one all-to-all each way around every attention; gather-KV all-gathers K and V. Each
+card keeps the whole model (both experts for Wan 2.2), so CP shortens a request but does not lower
+memory per card: 73.1 GiB per card at 480×832×81, against 71.8 GiB on one. Eager, BF16, torch
+2.11.0+cu128, two RTX PRO 6000 Server Edition cards on PCIe (no NVLink).
+
+Accuracy, against one GPU at the same seed:
+
+- 480×832×9: Wan 2.2 seeds 0–2 (40 steps, guidance 4.0 / 3.0) in both modes, Wan 2.1 seeds 0–5
+  (50 steps, guidance 5.0) with Ulysses and seeds 0–2 with gather-KV: every video bit-identical.
+- 480×832×81, seed 0, Ulysses: bit-identical for Wan 2.2 and Wan 2.1; three repeats of the Wan 2.2
+  request gave the same frames.
+- One DiT forward of each Wan 2.2 expert at 9 and 81 frames (UMT5 text, timesteps 951.3 and
+  497.7): CP equals one GPU in both modes.
+
+A CP rank's GEMMs see half of the rows. At 9 frames that made cuBLAS run the 5120→64 output
+projection as a split-K GEMM that sums its partials in BF16, and Wan 2.1 seed 1 moved to 22.7 dB
+from one GPU's video, under its 24.3 dB noise floor (diffusers against itself with a BF16-rounded
+timestep). A CP forward now runs with `torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction`
+off, which keeps one GPU's kernel; every number in this section is with that setting. One GPU's
+forward does not change with it.
+
+| Model | Shape, steps | One GPU | `--cp-degree 2 --cp-mode ulysses` | Speedup |
+|---|---|---|---|---|
+| Wan 2.2 | 480×832×81, 40 | 394.6 s | 216.2 s | 1.83× |
+| Wan 2.1 | 480×832×81, 50 | 492.4 s | 269.2 s | 1.83× |
+
+Wan 2.2 is the median of three warm requests, Wan 2.1 one warm request. These two cards have PCIe
+peer-to-peer access; with `NCCL_P2P_DISABLE=1` (exchanges through host memory) Wan 2.2 took
+217.5 s (1.81×), and two cards without peer-to-peer support gave 1.76× before the FP32-reduction
+change. Ulysses sends the heads in four blocks, so one block's all-to-all overlaps the previous
+block's attention: 37 ms per 81-frame attention call against 48 ms in one block. Gather-KV
+measured 1.38× at 81 frames on the cards without peer-to-peer, before the same change.
+
 ## Remaining qualification
 
-1. Wan `--dp` × `--cfg-parallel` (needs four GPUs; allowed by construction).
+1. Wan `--dp` × `--cfg-parallel` and `--dp` × `--cp-degree 2` (need four GPUs; allowed by
+   construction). `--torch-compile` with CP ran before the FP32-reduction change and was not
+   re-run after it.
 2. FLUX.1-dev with two replicas on two RTX PRO 6000s (measured on 2 × A100 instead).
 3. The fused Flux `proj_out` (`fuse_proj_out`, off by default): about 1% faster per DiT forward,
    but seed 0's e2e PSNR moved from 41.58 dB to 31.56 dB in eager mode (42.27 dB compiled). A
@@ -134,7 +243,7 @@ more and its speedup is the lowest of the six.
 
 ## LTX-2 CUDA
 
-Experimental single-GPU BF16 audiovisual generation is qualified in eager and compiled
+Single-GPU BF16 audiovisual generation is qualified in eager and compiled
 modes against pinned native Omni, using an explicit native-compatible generation profile.
 The four-way B200 comparison measures Difflet eager/compiled and native eager/corrected-private
 compiled on reduced and larger workloads. Upstream default native compilation failed quality
