@@ -32,6 +32,11 @@ SPEC = ModelSpec(
         "the transformer has guidance_embeds=False and generation is one pass per step "
         "without classifier-free guidance"
     ),
+    # The degrees that divide the DiT's 24 attention heads (every sharded width is a multiple
+    # of its 3072 hidden size).
+    tp_degrees=(2, 4, 8),
+    accepts_sequence_parallel=True,
+    sequence_token_pixels=16,  # the VAE's 8x downscale, then 2x2 latent patches
     refused_cli_flags=(
         ("shapes", "--shapes (bucketed request shapes)"),
         ("teacache_speedup", "--teacache-speedup (TeaCache probe path)"),

@@ -10,7 +10,8 @@ Wan 2.2's checks with the fused eager blocks are from H200s. The video models' `
 `serve --dp-degree 2` tables are from two H200 141 GB, and from two B200 180 GB for MiniMax-H3.
 Wan's context parallelism is from two RTX PRO 6000 Server Edition cards on PCIe.
 FLUX.1-dev's tensor-parallel numbers are from four RTX PRO 6000 Server Edition cards on
-one host (PCIe through the host bridge, NCCL peer-to-peer, no NVLink), torch 2.11.0+cu128.
+one host (PCIe through the host bridge, NCCL peer-to-peer, no NVLink), torch 2.11.0+cu128;
+Qwen-Image's from two such cards.
 
 Statuses: **PASS** (ran end to end) / **LIMIT** (works with a documented constraint) / **N/A**
 (refused by design) / **NOT MEASURED** (not refused, not run).
@@ -32,7 +33,7 @@ Statuses: **PASS** (ran end to end) / **LIMIT** (works with a documented constra
 | `--dp` × `--cfg-parallel` | N/A | N/A | NOT MEASURED (needs 4 GPUs) | NOT MEASURED |
 | `--cp-degree 2`, ulysses / gather_kv | N/A: refused | N/A: refused | PASS, bit-identical, 1.83× at 81 frames | PASS, bit-identical, 1.83× at 81 frames |
 | `--cp-mode ring`, CP × `--cfg-parallel` | N/A: refused | N/A: refused | N/A: refused | N/A: refused |
-| TP, `--sp` | N/A: refused | PASS on 2 GPUs (and 4) | N/A: refused | N/A: refused |
+| TP, `--sp` | PASS on 2 GPUs (DiT forward gated) | PASS on 2 GPUs (and 4) | N/A: refused | N/A: refused |
 
 Wan 2.1 (`Wan-AI/Wan2.1-T2V-14B-Diffusers`) runs Wan 2.2's application with its one transformer
 and Wan 2.2's spec defaults (40 steps, guidance 4.0); every Wan 2.1 number here uses its model
@@ -138,6 +139,51 @@ cards connected by NVLink the all-reduces would take under 10 ms and TP2 would c
 halving the DiT forward; on hosts where NCCL goes through host memory (about 12 GB/s on the earlier
 two-card PRO 6000 hosts) they would take ~180 ms, and TP2 would likely be slower than one card.
 Both are estimates from the measured bytes, not runs.
+
+## Tensor parallelism: Qwen-Image
+
+`difflet run --tp-degree 2` (and `--sp`) on two RTX PRO 6000s against one card of the same kind,
+50 steps, four prompts with seeds 0–3 and the same initial noise, eager unless noted.
+
+**DiT forward** (one forward per seed at 1024², the prompt's Qwen2.5-VL embedding; rel_l1 against
+diffusers in fp32 as a multiple of diffusers' bf16 error, gate 1.15×): one GPU 1.00–1.06×,
+`--tp-degree 2` 1.00–1.03×, with `--sp` 1.00–1.05×. Block by block on seed 0, TP2 differs from one
+GPU by 1.7e-3 rel_l1 after the first block and 8.4e-3 after the last (median 1.5e-2 over the 60
+blocks): each row-parallel sum becomes two bf16 partials and a bf16 add.
+
+**Images**, PSNR (dB) per seed:
+
+| | 1024², seeds 0–3 | mean | 928×1664, seeds 0–3 | mean |
+|---|---|---|---|---|
+| diffusers against itself, bf16 GEMM-reduction flag flipped | 27.9 / 33.9 / 55.6 / 31.3 | 37.2 | 40.7 / 41.9 / 50.1 / 42.5 | 43.8 |
+| One GPU against itself, flag flipped | 32.2 / 30.2 / 55.2 / 44.1 | 40.4 | 42.9 / 46.6 / 39.0 / 35.5 | 41.0 |
+| `--tp-degree 2` against one GPU | 40.4 / 29.8 / 44.0 / 32.0 | 36.5 | 41.0 / 44.2 / 34.9 / 52.1 | 43.1 |
+| `--tp-degree 2 --sp` against one GPU | 32.9 / 31.9 / 56.9 / 42.5 | 41.0 | 43.8 / 49.6 / 47.6 / 38.0 | 44.8 |
+
+Qwen-Image's 50-step sampling turns any rounding-level change into a per-seed spread of about 28 to
+57 dB: the two rows above, diffusers with another attention kernel, and TP2 with its row-parallel
+partials summed in FP32 and rounded once (one GPU's arithmetic, run as an experiment) all land in
+it, and that last one falls under the flipped-flag rows on the same seeds TP2 does. Four seeds
+cannot tell such draws apart, so the image PSNRs are reported and the DiT forward is the gate. One
+GPU against diffusers reads 30.5–54.8 dB at 1024²; TP2 against diffusers 30.7–43.5 dB.
+
+| Warm request (DiT forward) | 1024², eager | 928×1664, eager | 1024², compiled | Peak memory per card |
+|---|---|---|---|---|
+| diffusers | 15.13 s | 22.70 s | — | 57.9 GiB |
+| One GPU | 16.42 s (325 ms) | 25.08 s | 12.40 s | 57.9 GiB (59.9 at 928×1664) |
+| `--tp-degree 2` | 14.30 s (284 ms), 1.15× | 20.29 s, 1.24× | 11.42 s, 1.09× | 38.9 GiB (40.9) |
+| `--tp-degree 2 --sp`, a masked text row left | 17.29 s (344 ms), 0.95× | 25.85 s, 0.97× | 15.31 s | 38.9 GiB (40.9) |
+| `--tp-degree 2 --sp`, no masked row | 15.31 s (310 ms), 1.07× | 21.69 s, 1.16× | — | 38.9 GiB (40.9) |
+
+The DiT's share drops from 38.1 GiB to 19.0 GiB per card; the text encoder and the VAE stay whole on
+each. One TP2 forward moves 3.0 GB in 240 all-reduces (after the attention and the MLP of each of the
+two streams, in each of the 60 blocks); a 25 MB all-reduce took 0.74 ms between these cards, so about
+90 ms of the forward is communication that is not overlapped with compute, and TP2 saves 41 ms of
+one card's 325. `--sp` splits the text stream across the TP group too, so its length must divide by
+the TP degree: the prompt trim then keeps up to tp − 1 padding rows, masked (three of the four
+prompts here). With a mask the joint attention takes SDPA's memory-efficient kernel, 1.11 ms per
+rank and layer at 1024² against 0.45 ms for flash, which is the difference between the two `--sp`
+rows. At these shapes `--sp` saves no memory over TP alone.
 
 ## Original HunyuanVideo
 
