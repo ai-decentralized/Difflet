@@ -99,18 +99,10 @@ def test_registry_builds_the_cuda_wan_application(tmp_path, monkeypatch):
     assert app.enable_transformer_2 is True
 
 
-@pytest.mark.parametrize(
-    "parallel,expected",
-    [
-        (DiffletParallelConfig(tp_degree=4), "not supported"),
-        (DiffletParallelConfig(tp_degree=1, cp_degree=2, cp_mode="ring"), "--cp-mode ring"),
-        (DiffletParallelConfig(tp_degree=1, sp_enabled=True), "not supported"),
-    ],
-)
-def test_cuda_refuses_tp_sp_and_ring_up_front(tmp_path, parallel, expected):
+def test_cuda_refuses_ring_up_front(tmp_path):
     # Refused before either 14B expert is touched, not at the first collective.
-    with pytest.raises(NotImplementedError, match=expected):
-        _create_on_cuda(tmp_path, parallel)
+    with pytest.raises(NotImplementedError, match="--cp-mode ring"):
+        _create_on_cuda(tmp_path, DiffletParallelConfig(tp_degree=1, cp_degree=2, cp_mode="ring"))
 
 
 def test_cuda_accepts_cfg_parallel(tmp_path, monkeypatch):

@@ -5,7 +5,8 @@ The module is the backend-neutral ``WanTransformer3DModel``
 selected backend at import time. It is built on the meta device, materialized in the
 requested dtype, and filled from one expert's diffusers safetensors directory
 (``transformer/`` or ``transformer_2/``) through the shared checkpoint loader with
-the FFN rename (``checkpoint_key``); at tp=1 every tensor loads whole. In eager mode on a
+the FFN rename (``checkpoint_key``), which reads each rank's tensor-parallel slice of a sharded
+tensor from the safetensors (at tp=1 every tensor loads whole). In eager mode on a
 CUDA device a bf16 expert's blocks then run ``fused_block.py``'s forward where they fit the
 layout it computes (``apply_load_time_swaps``).
 
@@ -18,7 +19,8 @@ from __future__ import annotations
 import torch
 
 from difflet.backends._torch_megatron.checkpoint import load_checkpoint_into
-from difflet.backends.gpu.application import GpuComponent
+from difflet.backends.cuda.ops_impl import parallel_mesh
+from difflet.backends.gpu.application import GpuComponent, _fp32_gemm_reductions
 from difflet.models.wan.dit_config import WanDiTConfig, checkpoint_key
 from difflet.pipeline.parallel_mesh import MeshSpec
 
@@ -35,6 +37,12 @@ class CudaWanTransformerApplication(GpuComponent):
     mesh: the modeling scatters the patch sequence by cp rank, attends across the CP group
     (``config.cp_mode``) and all-gathers the output, so every rank returns the full
     prediction for the same batch.
+
+    Under tensor parallelism ``tp_degree`` processes each hold their shard of the expert on a
+    tp mesh: every attention's heads and the FFN's hidden columns are split across the TP group
+    and the row-parallel projections sum over it, so every rank returns the full prediction.
+    With ``sp_enabled`` the patch sequence between the projections is split across the same
+    group (Megatron sequence parallelism).
     """
 
     def __init__(
@@ -49,7 +57,7 @@ class CudaWanTransformerApplication(GpuComponent):
         mesh = MeshSpec(
             cfg=2 if config.cfg_parallel_enabled else 1,
             cp=cp_degree if config.context_parallel_enabled else 1,
-            tp=1,
+            tp=int(config.tp_degree),
         )
         super().__init__(
             config=mesh, device=device, dtype=config.torch_dtype, torch_compile=torch_compile
@@ -59,9 +67,9 @@ class CudaWanTransformerApplication(GpuComponent):
         self.dit_config = config
 
     def _refuse_load_without_its_world(self) -> None:
-        """A cfg=2 or cp>1 expert holds one CFG branch or sequence shard per process: loading
-        it needs a process group of the mesh's world size (the CLI re-execs itself under
-        torchrun for this). Refuse before the weights are read rather than fail in the
+        """A cfg=2, cp>1 or tp>1 expert holds one CFG branch, sequence shard or weight shard per
+        process: loading it needs a process group of the mesh's world size (the CLI re-execs
+        itself under torchrun for this). Refuse before the weights are read rather than fail in the
         warm-up's first collective. Compile needs no group: the CLI parent writes the manifest
         before torchrun starts the ranks."""
         need = int(self.config.world_size)
@@ -75,7 +83,7 @@ class CudaWanTransformerApplication(GpuComponent):
                 f"but this process has {'no' if have is None else f'a world-{have}'} "
                 "torch.distributed process group: run under "
                 f"`torchrun --nproc_per_node={need}` (the difflet CLI does this for "
-                "--cfg-parallel and --cp-degree)"
+                "--cfg-parallel, --cp-degree and --tp-degree)"
             )
 
     def load(
@@ -107,11 +115,13 @@ class CudaWanTransformerApplication(GpuComponent):
             return WanTransformer3DModel(self.dit_config, dtype=self.dit_config.torch_dtype)
 
     def load_weights(self, module: torch.nn.Module) -> None:
+        # Each rank reads only its slice of a sharded tensor (the dim its layer declares), so the
+        # host never holds the whole expert; norms and row-parallel biases load whole.
         load_checkpoint_into(
             module,
             self.model_path,
-            tp_size=1,
-            tp_rank=0,
+            tp_size=self._mesh().tp,
+            tp_rank=parallel_mesh.get_tp_rank(),
             dtype=self.dit_config.torch_dtype,
             # difflet's FFN is net_in/net_out where diffusers has net.0.proj/net.2.
             rename=checkpoint_key,
@@ -119,6 +129,16 @@ class CudaWanTransformerApplication(GpuComponent):
             # uninitialized storage materialize_meta_ gave it.
             strict=True,
         )
+
+    def _forward_scope(self):
+        """At tp > 1, as under context parallelism (the base class's scope), the forward's GEMMs
+        keep their split-K partial sums in FP32. A rank's GEMMs are narrower than one GPU's (its
+        heads and FFN columns), and with ``--sp`` the 5120-to-64 output projection sees 1/tp of
+        the rows, the shape at which cuBLAS sums in BF16 for a CP rank. One GPU's own output does
+        not change with the setting at Wan's shapes."""
+        if self._mesh().tp > 1:
+            return _fp32_gemm_reductions()
+        return super()._forward_scope()
 
     def apply_load_time_swaps(self, module: torch.nn.Module) -> None:
         # Eager on a CUDA device: each block's elementwise chains as fused Triton kernels

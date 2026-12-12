@@ -8,7 +8,7 @@ against diffusers and its speed are from one A100 80 GB (SXM4); its DiT parity, 
 staged-CLI, `--dp 2`, `--cfg-parallel` and HTTP cells, its fused-against-unfused comparison and
 Wan 2.2's checks with the fused eager blocks are from H200s. The video models' `--dp 2` and
 `serve --dp-degree 2` tables are from two H200 141 GB, and from two B200 180 GB for MiniMax-H3.
-Wan's context parallelism is from two RTX PRO 6000 Server Edition cards on PCIe.
+Wan's context and tensor parallelism are from two RTX PRO 6000 Server Edition cards on PCIe.
 FLUX.1-dev's tensor-parallel numbers are from four RTX PRO 6000 Server Edition cards on
 one host (PCIe through the host bridge, NCCL peer-to-peer, no NVLink), torch 2.11.0+cu128.
 
@@ -32,7 +32,8 @@ Statuses: **PASS** (ran end to end) / **LIMIT** (works with a documented constra
 | `--dp` × `--cfg-parallel` | N/A | N/A | NOT MEASURED (needs 4 GPUs) | NOT MEASURED |
 | `--cp-degree 2`, ulysses / gather_kv | N/A: refused | N/A: refused | PASS, bit-identical, 1.83× at 81 frames | PASS, bit-identical, 1.83× at 81 frames |
 | `--cp-mode ring`, CP × `--cfg-parallel` | N/A: refused | N/A: refused | N/A: refused | N/A: refused |
-| TP, `--sp` | N/A: refused | PASS on 2 GPUs (and 4) | N/A: refused | N/A: refused |
+| TP, `--sp` | N/A: refused | PASS on 2 GPUs (and 4) | PASS on 2 GPUs, TP2 and TP2 with SP bit-identical, 1.38× at 81 frames | PASS on 2 GPUs at 9 frames |
+| TP × `--cfg-parallel` or `--cp-degree` | N/A | N/A | N/A: refused | N/A: refused |
 
 Wan 2.1 (`Wan-AI/Wan2.1-T2V-14B-Diffusers`) runs Wan 2.2's application with its one transformer
 and Wan 2.2's spec defaults (40 steps, guidance 4.0); every Wan 2.1 number here uses its model
@@ -138,6 +139,62 @@ cards connected by NVLink the all-reduces would take under 10 ms and TP2 would c
 halving the DiT forward; on hosts where NCCL goes through host memory (about 12 GB/s on the earlier
 two-card PRO 6000 hosts) they would take ~180 ms, and TP2 would likely be slower than one card.
 Both are estimates from the measured bytes, not runs.
+
+## Tensor parallelism: Wan
+
+`difflet run --tp-degree 2` (and `--sp`) for Wan 2.2 T2V-A14B and Wan 2.1 T2V-14B on two RTX PRO
+6000 Server Edition cards (PCIe through the host bridge, NCCL peer-to-peer, no NVLink) against one
+card of the same kind, eager, torch 2.11.0+cu128. Each rank holds half of every attention's heads
+and of the FFN's columns in both experts; UMT5 and the VAE stay whole on every card. The fused eager
+blocks run at every degree.
+
+**TP2 and TP2 with `--sp` give the same frames, bit for bit**, in every request and every DiT
+forward below: SP's reduce-scatter sums the same two partials as TP's all-reduce, and the output
+projection SP runs on half of the rows keeps one GPU's GEMM kernel (FP32 split-K reductions, as for
+context parallelism). Without that setting SP moves away from TP at 9 frames (the DiT ratio below
+rises from 1.02–1.06× to 1.04–1.08×); TP alone does not change with it.
+
+Accuracy is gated against one GPU from the same seed, relative to one GPU's own bf16 noise floor:
+one GPU against itself with the timestep rounded through bf16, the perturbation of Wan's
+documented diffusers floor (flipping the bf16 GEMM-reduction flag does not move Wan's one-GPU
+output). Gate A takes the mean over seeds (PSNR at least the floor's mean − 1.21 dB, cosine
+deviation at most 1.3225× the floor's), gate B every seed against the floor's worst.
+
+| PSNR against one GPU | Seeds | Floor, min / mean | TP2 (= TP2 with SP), min / mean | Gates A / B |
+|---|---|---|---|---|
+| Wan 2.2, 480×832×81, 40 steps, guidance 4.0 / 3.0 | 0–3 | 15.42 / 19.53 dB | 24.07 / 28.93 dB | pass / pass |
+| Wan 2.1, 480×832×9, 50 steps, guidance 5.0 | 0–7 | 14.22 / 21.25 dB | 21.02 / 28.10 dB | pass / pass |
+
+Wan's sampling turns a rounding-level change into a different video over 81 frames, so the floor
+is low; TP2 lands 9.4 dB above it on the mean, with a cosine deviation of 0.0078 against the
+floor's 0.062. For Wan 2.1, TP2 is above the floor on seven of the eight seeds and 0.8 dB under it
+on seed 1 (21.0 dB against 21.8); its cosine deviation is 0.0052 against the floor's 0.020. A Wan 2.1
+request at 9 frames takes 37.4 s at TP2 (40.7 s with SP) against 48.6 s on one card. At the DiT level (one forward of each Wan 2.2 expert on seeded latents with the
+prompt's UMT5 embedding, 9 frames seeds 0–2 and 81 frames seed 0, rel_l1 against diffusers in fp32
+as a multiple of diffusers' bf16 error, gate 1.15×): one GPU 1.02–1.07×, TP2 1.02–1.08×.
+
+| Wan 2.2, 480×832×81 | Warm request | DiT forward | Memory per card |
+|---|---|---|---|
+| One GPU | 406.7 s | 4.94 s | 72.1 GiB |
+| `--tp-degree 2` | 295.2 s, 1.38× | 3.64 s, 1.36× | 46.5 GiB |
+| `--tp-degree 2 --sp` | 314.1 s, 1.29× | 3.84 s, 1.29× | 46.1 GiB |
+
+Requests are the median of four (seeds 0–3) after a warm-up; the one-GPU requests ran beside
+another one-GPU job on the second card (#229 measured 394.6 s alone, which would make TP2 1.34×).
+Each expert's weights drop from 26.6 GiB to 13.5 GiB per card. One TP2 forward at 81 frames moves
+40.3 GB in 120 all-reduces of the 335 MB activations (plus 160 of the q/k norms' row statistics); at
+9.7 ms each between these cards that is about 1.2 s of the 3.64 s forward, not overlapped with
+compute, while the rest is half of one card's forward. SP moves the same bytes as reduce-scatters
+and all-gathers, which take 12.7 ms per pair here, so it is slower than TP2 at the same memory.
+
+With `--torch-compile` (Wan 2.2 at 9 frames, seeds 0–2), TP2 lands 28.4–34.3 dB from eager one
+GPU and TP2 with SP 24.9–33.9 dB, as compiled one GPU does (29.3–34.0 dB; Wan 2.2's documented
+floor for these seeds is 23.4–27.6 dB), at 29.0 s and 32.2 s per request against 37.7 s. Compiled,
+TP2 and TP2 with SP are not bit-identical: Inductor picks its kernels per shape.
+
+`--tp-degree` 4 and 8 are accepted (they divide the 40 heads and the FFN's 13824 columns) but were
+not run. TP together with `--cfg-parallel` or `--cp-degree > 1` is refused before launch: each needs
+four or more GPUs and has not been measured.
 
 ## Original HunyuanVideo
 

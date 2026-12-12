@@ -117,6 +117,38 @@ def test_rms_norm_rotary_matches_the_norm_then_the_rotation(fused):
     assert (diff > 0).float().mean().item() <= 1e-3
 
 
+@hardware_rounding
+@pytest.mark.parametrize("rotate", [True, False], ids=["rotary", "norm-only"])
+def test_a_head_shard_normalizes_by_the_given_statistic(fused, rotate):
+    """A tensor-parallel rank's q holds half the heads: its rows are normalized by the RMS over
+    every head (``rstd``), with its half of the weight, as the full row's norm would be."""
+    from difflet.backends._torch_megatron.embeddings import apply_rotary_emb
+    from difflet.models.wan.modeling_wan import WanRotaryPosEmbed
+
+    rope = WanRotaryPosEmbed(HEAD_DIM, (1, 2, 2), 1024).to(DEVICE)
+    cos, sin = rope(torch.zeros(1, 16, 3, 20, 26, device=DEVICE))
+    full = torch.randn(1, cos.shape[1], DIM, device=DEVICE, dtype=BF16)
+    weight = (1 + 0.1 * torch.randn(DIM, device=DEVICE)).to(BF16)
+    normed = F.rms_norm(full, (DIM,), weight=weight, eps=1e-6)[..., DIM // 2 :]
+    if rotate:
+        heads = normed.unflatten(-1, (-1, HEAD_DIM))
+        want = apply_rotary_emb(heads, cos, sin).flatten(-2)
+    else:
+        want = normed
+    shard = full[..., DIM // 2 :]
+    squares = fused.sum_squares(shard) + fused.sum_squares(full[..., : DIM // 2])
+    torch.testing.assert_close(squares, full.float().pow(2).sum(-1).flatten(), rtol=1e-5, atol=0)
+    rstd = torch.rsqrt(squares / DIM + 1e-6)
+    tables = (cos, sin) if rotate else (None, None)
+    got = fused.rms_norm_rotary(shard, weight[DIM // 2 :], 1e-6, *tables, HEAD_DIM, rstd=rstd)
+    pair = normed.float().abs()
+    if rotate:
+        pair = pair + normed.float().unflatten(-1, (-1, 2)).flip(-1).flatten(-2).abs()
+    diff = (got.float() - want.float()).abs()
+    assert got.shape == want.shape and bool((diff <= pair * 2**-7).all())
+    assert (diff > 0).float().mean().item() <= 1e-3
+
+
 def _block(dim=256, heads=2):
     from difflet.models.wan.modeling_wan import WanRotaryPosEmbed, WanTransformerBlock
 

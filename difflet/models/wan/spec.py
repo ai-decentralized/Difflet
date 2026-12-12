@@ -32,6 +32,12 @@ SPEC = ModelSpec(
     accepts_cfg_parallel=True,
     # Ring attention raises on the GPU backends; gather-KV all-gathers K and V in the modeling.
     cp_modes=("gather_kv", "ulysses"),
+    # The degrees that divide the DiT's 40 attention heads and its FFN's 13824 hidden columns.
+    tp_degrees=(2, 4, 8),
+    accepts_sequence_parallel=True,
+    # The VAE's 8x spatial downscale, then 2x2 patches: --sp needs each latent frame's tokens to
+    # divide by the degree.
+    sequence_token_pixels=16,
     accepts_negative_prompt=True,
     refused_cli_flags=(
         ("shapes", "--shapes (bucketed request shapes)"),
@@ -57,7 +63,7 @@ SPEC = ModelSpec(
     ),
     refused_application_kwargs=("shapes",),
     refused_application_kwarg_prefixes=("teacache_",),
-    refused_application_kwargs_reason="one request shape at tp=1; no TeaCache",
+    refused_application_kwargs_reason="one request shape; no TeaCache",
     prompt_budgets=(
         PromptBudget(
             tokenizer_subdir="tokenizer",
