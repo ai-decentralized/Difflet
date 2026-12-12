@@ -19,6 +19,7 @@ from difflet.backends.gpu.cli import GpuOrchestrator
 from difflet.backends.gpu.policy import guidance_scale_2_refusal
 from difflet.cli.orchestrators import wan as trainium_wan
 from difflet.models.spec import gpu_model_specs
+from difflet.pipeline.parallel_config import CP_MODES
 from difflet.platforms.base import PARALLEL_MODE_FLAGS
 from difflet.registry import resolve_model
 
@@ -243,8 +244,9 @@ def _refusals():
         # A --cp-mode without --cp-degree > 1 asks for no parallelism.
         cases.append(({"cp_mode": "ulysses"}, "cp_mode='ulysses' requires cp_degree > 1"))
         if spec.cp_modes:
-            # Ring attention is not implemented on the GPU backends.
-            cases.append(({"cp_degree": 2, "cp_mode": "ring"}, "--cp-mode ring"))
+            # A --cp-mode the model does not run on the GPU backends.
+            for mode in sorted(set(CP_MODES) - set(spec.cp_modes)):
+                cases.append(({"cp_degree": 2, "cp_mode": mode}, f"--cp-mode {mode}"))
         else:
             cases.append(({"cp_degree": 2}, PARALLEL_MODE_FLAGS["cp"]))
         if "ulysses" in spec.cp_modes:

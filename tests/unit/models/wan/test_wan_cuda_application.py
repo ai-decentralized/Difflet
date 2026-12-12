@@ -24,7 +24,7 @@ from diffusers import AutoencoderKLWan, UniPCMultistepScheduler, WanTransformer3
 
 from difflet.backends.cuda.wan.application import DEFAULT_GUIDANCE_SCALE_2
 from difflet.backends.gpu.application import create_gpu_application
-from difflet.pipeline.parallel_config import DiffletParallelConfig
+from difflet.pipeline.parallel_config import CP_MODES, DiffletParallelConfig
 
 # The tiny expert of tests/unit/backends/test_cuda_wan_transformer.py.
 TINY = dict(
@@ -291,7 +291,7 @@ def test_cfg_parallel_experts_take_the_batch_of_two(tmp_path, monkeypatch):
     assert contract["encoder_hidden_states"]["shape"] == (2, TEXT_SEQ_LEN, TINY["text_dim"])
 
 
-@pytest.mark.parametrize("cp_mode", ["ulysses", "gather_kv"])
+@pytest.mark.parametrize("cp_mode", CP_MODES)
 def test_context_parallel_experts_shard_the_sequence_on_a_cp_mesh(tmp_path, monkeypatch, cp_mode):
     """--cp-degree 2: both experts are context-parallel in the requested mode on a cp=2 mesh,
     at the requested batch (every rank runs the orchestrator's calls unchanged)."""

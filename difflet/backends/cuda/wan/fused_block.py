@@ -12,12 +12,11 @@ different order, so results agree with the modeling within bf16 rounding, not bi
 CUDA transformer does this for a bf16 model in eager mode only: the kernels round where bf16
 does, and under ``--torch-compile`` inductor fuses the same chains itself. The fused forward
 is written for one layout, which the CUDA backend runs today: tp=1 without sequence
-parallelism, context parallelism in the modes the backend implements (``ulysses``,
-``gather_kv``), the interleaved rotary, no const-max attention sigma, an affine
-cross-attention norm, and one timestep per sample. The shared modeling supports more than
-that, so ``fuse_blocks`` checks each block at load (``_fits``) and leaves any other block on
-the modeling's forward, and ``fused_block_forward`` hands a per-token timestep, or one
-timestep for a whole batch, back to it.
+parallelism (context parallelism in any ``cp_mode``), the interleaved rotary, no const-max
+attention sigma, an affine cross-attention norm, and one timestep per sample. The shared
+modeling supports more than that, so ``fuse_blocks`` checks each block at load (``_fits``) and
+leaves any other block on the modeling's forward, and ``fused_block_forward`` hands a per-token
+timestep, or one timestep for a whole batch, back to it.
 """
 
 from __future__ import annotations
@@ -27,14 +26,10 @@ import types
 import torch
 import torch.nn.functional as F
 
-from difflet.backends.cuda.ops_impl.attention import ulysses_attention
+from difflet.backends.cuda.ops_impl.attention import ring_attention, ulysses_attention
 from difflet.backends.cuda.ops_impl.collectives import (
     gather_from_tensor_model_parallel_region_with_dim,
 )
-
-#: The context-parallel modes ``_attend`` runs; the modeling also has ring, which the CUDA
-#: backend does not implement.
-_CP_MODES = ("ulysses", "gather_kv")
 
 try:
     import triton
@@ -234,13 +229,15 @@ def rms_norm_rotary(
 def _attend(attn, q, k, v) -> torch.Tensor:
     """SDPA on ``[B, heads, S, head_dim]`` views. A context-parallel self-attention holds one
     sequence shard of q, k and v and attends the whole sequence as the modeling does:
-    ``ulysses`` swaps the sequence shard for a head shard and back, ``gather_kv``
-    all-gathers K and V over the CP group. Cross-attention keys come from the replicated text,
-    so it is never context-parallel."""
+    ``ulysses`` swaps the sequence shard for a head shard and back, ``ring`` passes the K/V
+    shards around the CP group, ``gather_kv`` all-gathers K and V over it. Cross-attention keys
+    come from the replicated text, so it is never context-parallel."""
     scale = attn.head_dim**-0.5
     if attn.context_parallel_enabled and not attn.is_cross_attention:
         if attn.cp_mode == "ulysses":
             return ulysses_attention(q, k, v, scale=scale)
+        if attn.cp_mode == "ring":
+            return ring_attention(q, k, v, scale=scale)
         k, v = (
             gather_from_tensor_model_parallel_region_with_dim(
                 t, gather_dim=2, process_group=attn.cp_group
@@ -302,7 +299,6 @@ def _fits(block) -> bool:
         if (
             attn.tp_degree != 1
             or attn.sp_enabled
-            or (attn.context_parallel_enabled and attn.cp_mode not in _CP_MODES)
             or attn.rope_layout != "interleaved"
             or hasattr(attn, "constmax_sigma")
         ):

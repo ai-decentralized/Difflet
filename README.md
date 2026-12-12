@@ -180,11 +180,13 @@ TeaCache (adaptive), TAEF1, and `--host-vae` are refused on GPUs for these model
    sizes: frames come out 24.9 to 44.6 dB PSNR from one GPU's, and bit-identical to one GPU
    running the pair at batch 1. On two RTX PRO 6000 96 GB, a 512×768×121 video finishes 1.96×
    faster; see the [LTX-2 CUDA guide](docs/verification/ltx2-cuda.md).
-13. Context parallelism: `--cp-degree 2 --cp-mode ulysses` (or `gather_kv`) splits one
-   request's sequence across two GPUs under `torchrun`, `difflet run` only; ring attention and
-   CP together with `--cfg-parallel` are refused. On two RTX PRO 6000s over PCIe, frames are
-   bit-identical to one GPU; Wan 2.2 at 480×832×81 runs 1.83× faster than on one card, and
-   HunyuanVideo 1.5 at 480×848×121 1.65× faster.
+13. Context parallelism: `--cp-degree 2 --cp-mode ulysses` (or `gather_kv`, or `ring` for Wan)
+   splits one request's sequence across two GPUs under `torchrun`, `difflet run` only; CP
+   together with `--cfg-parallel` is refused. On two RTX PRO 6000s over PCIe, Ulysses and
+   gather-KV frames are bit-identical to one GPU; Wan 2.2 at 480×832×81 runs 1.83× faster than on
+   one card, and HunyuanVideo 1.5 at 480×848×121 1.65× faster. Ring runs Wan 2.2 1.89× faster;
+   its frames differ from one GPU's by about as much as one GPU's do when it swaps SDPA's flash
+   kernel for the memory-efficient one.
 14. Tensor parallelism: `--tp-degree 2` (or 4, 8) shards FLUX.1-dev's DiT across GPUs under
    `torchrun`, and `--sp` adds Megatron sequence parallelism inside the TP group; `difflet run`
    only. On RTX PRO 6000s over PCIe, output passes the gate relative to diffusers' own bf16 noise

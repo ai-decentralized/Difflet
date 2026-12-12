@@ -8,7 +8,8 @@ against diffusers and its speed are from one A100 80 GB (SXM4); its DiT parity, 
 staged-CLI, `--dp 2`, `--cfg-parallel` and HTTP cells, its fused-against-unfused comparison and
 Wan 2.2's checks with the fused eager blocks are from H200s. The video models' `--dp 2` and
 `serve --dp-degree 2` tables are from two H200 141 GB, and from two B200 180 GB for MiniMax-H3.
-Wan's context parallelism is from two RTX PRO 6000 Server Edition cards on PCIe.
+Wan's context parallelism is from two RTX PRO 6000 Server Edition cards on PCIe (ring's
+attention-kernel comparison from one Workstation Edition card).
 FLUX.1-dev's tensor-parallel numbers are from four RTX PRO 6000 Server Edition cards on
 one host (PCIe through the host bridge, NCCL peer-to-peer, no NVLink), torch 2.11.0+cu128.
 
@@ -31,7 +32,8 @@ Statuses: **PASS** (ran end to end) / **LIMIT** (works with a documented constra
 | `--cfg-parallel` (2 GPUs) | N/A: one pass per step | N/A: guidance-distilled | PASS, bit-identical | PASS, bit-identical |
 | `--dp` × `--cfg-parallel` | N/A | N/A | NOT MEASURED (needs 4 GPUs) | NOT MEASURED |
 | `--cp-degree 2`, ulysses / gather_kv | N/A: refused | N/A: refused | PASS, bit-identical, 1.83× at 81 frames | PASS, bit-identical, 1.83× at 81 frames |
-| `--cp-mode ring`, CP × `--cfg-parallel` | N/A: refused | N/A: refused | N/A: refused | N/A: refused |
+| `--cp-degree 2 --cp-mode ring` | N/A: refused | N/A: refused | PASS, within the noise floor, 1.89× at 81 frames | LIMIT: 9 frames seed 1 0.2 dB under one GPU's attention-kernel floor; 1.89× at 81 frames |
+| CP × `--cfg-parallel` | N/A: refused | N/A: refused | N/A: refused | N/A: refused |
 | TP, `--sp` | N/A: refused | PASS on 2 GPUs (and 4) | N/A: refused | N/A: refused |
 
 Wan 2.1 (`Wan-AI/Wan2.1-T2V-14B-Diffusers`) runs Wan 2.2's application with its one transformer
@@ -193,9 +195,10 @@ more and its speedup is the lowest of the six.
 
 ## Context parallelism for Wan
 
-`difflet run --cp-degree 2 --cp-mode ulysses` (or `gather_kv`) runs one request on two GPUs under
-`torchrun`, each holding half of the video tokens. Ulysses trades the sequence shard for a head
-shard with one all-to-all each way around every attention; gather-KV all-gathers K and V. Each
+`difflet run --cp-degree 2 --cp-mode ulysses` (or `ring`, or `gather_kv`) runs one request on two
+GPUs under `torchrun`, each holding half of the video tokens. Ulysses trades the sequence shard for
+a head shard with one all-to-all each way around every attention; ring passes the K/V shards
+around the two GPUs and merges the partial attentions; gather-KV all-gathers K and V. Each
 card keeps the whole model (both experts for Wan 2.2), so CP shortens a request but does not lower
 memory per card: 73.1 GiB per card at 480×832×81, against 71.8 GiB on one. Eager, BF16, torch
 2.11.0+cu128, two RTX PRO 6000 Server Edition cards on PCIe (no NVLink).
@@ -227,6 +230,47 @@ peer-to-peer access; with `NCCL_P2P_DISABLE=1` (exchanges through host memory) W
 change. Ulysses sends the heads in four blocks, so one block's all-to-all overlaps the previous
 block's attention: 37 ms per 81-frame attention call against 48 ms in one block. Gather-KV
 measured 1.38× at 81 frames on the cards without peer-to-peer, before the same change.
+
+### Ring
+
+Ring attention keeps each GPU's query half and attends it to both K/V halves in turn, handing its
+own half to the other GPU while it attends to it; the two partial results merge in FP32 by their
+log-sum-exp. Each partial leaves SDPA's flash kernel in BF16 before the merge, so ring frames are
+not bit-identical to one GPU's. The bar is the one Wan's other modes had to meet when not
+bit-identical: per seed, PSNR against one GPU at or above Wan's noise floor for that seed (at 9
+frames the documented diffusers floor; at 81 frames, with none documented, one GPU against itself
+with the timestep rounded to BF16 on the same cards), and a DiT forward of each Wan 2.2 expert no
+further from one GPU than one GPU is from itself with a BF16-rounded timestep. Where a seed missed
+it, the comparison is one GPU with the DiT's SDPA held to its memory-efficient kernel instead of
+flash (measured on one RTX PRO 6000 Workstation Edition).
+
+| Model, shape | Seed | Ring vs one GPU | Noise floor | One GPU, other attention kernel |
+|---|---|---|---|---|
+| Wan 2.2, 480×832×9 | 0 / 1 / 2 | 28.67 / 35.20 / 31.83 dB | 27.58 / 27.05 / 23.37 dB | |
+| Wan 2.1, 480×832×9 | 0 / 3 / 4 / 5 | 31.47 / 25.65 / 28.83 / 34.45 dB | 26.36 / 20.65 / 27.27 / 14.16 dB | |
+| Wan 2.1, 480×832×9 | 1 | 21.36 dB | 24.34 dB | 21.55 dB |
+| Wan 2.1, 480×832×9 | 2 | 24.71 dB | 28.74 dB | 24.70 dB |
+| Wan 2.2, 480×832×81 | 0 | 33.24 dB | 20.31 dB | |
+| Wan 2.1, 480×832×81 | 0 | 29.56 dB | 21.28 dB | |
+
+One DiT forward differs from one GPU's by a relative L1 of 3.2–6.2 × 10⁻³ (both experts, 9 and 81
+frames), against 5.5–6.7 × 10⁻³ for the BF16-rounded timestep and 3.2–6.1 × 10⁻³ for one GPU on the
+memory-efficient kernel. Wan 2.1 seeds 1 and 2 at 9 frames are under the documented floor; there
+ring lands where one GPU lands with the other attention kernel (0.2 dB under it on seed 1). Three
+repeats of the 81-frame Wan 2.2 request gave the same frames.
+
+| Model | Shape, steps | One GPU | Ring | Ulysses | Gather-KV |
+|---|---|---|---|---|---|
+| Wan 2.2 | 480×832×81, 40 | 392.4 s | 207.7 s (1.89×) | 216.9 s (1.81×) | 236.6 s (1.66×) |
+| Wan 2.1 | 480×832×81, 50 | 489.5 s | 258.5 s (1.89×) | | |
+
+Same two cards with peer-to-peer access, the four Wan 2.2 columns one after another; medians of
+three warm requests (Wan 2.1 one). One 81-frame attention call took 33.4 ms with ring (with a
+point-to-point hand-off; the all-to-all below is no slower), 36.8 ms with Ulysses and 44.9 ms with
+gather-KV, against 31.5 ms for one GPU's half of the queries with no exchange. Peak memory per card at 480×832×81 is 72.6 GiB with ring (71.8 GiB on one GPU, 73.1 GiB
+with Ulysses). The K/V hand-off is an all-to-all that sends the whole half to the other GPU: sent
+point to point, each layer's buffers stayed reserved until the communicator's stream reached them,
+about 19 GiB more per card for the same frames and time.
 
 ## Remaining qualification
 

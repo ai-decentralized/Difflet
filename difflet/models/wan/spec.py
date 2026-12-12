@@ -30,8 +30,8 @@ SPEC = ModelSpec(
     # Wan 2.1 has one transformer and no expert boundary.
     guidance_scale_2_checkpoint_ids=(WAN22,),
     accepts_cfg_parallel=True,
-    # Ring attention raises on the GPU backends; gather-KV all-gathers K and V in the modeling.
-    cp_modes=("gather_kv", "ulysses"),
+    # Gather-KV all-gathers K and V in the modeling; ring and Ulysses are the backend's ops.
+    cp_modes=("gather_kv", "ring", "ulysses"),
     accepts_negative_prompt=True,
     refused_cli_flags=(
         ("shapes", "--shapes (bucketed request shapes)"),

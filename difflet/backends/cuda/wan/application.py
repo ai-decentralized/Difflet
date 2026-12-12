@@ -23,7 +23,7 @@ call and return host tensors.
 
 **Context parallel.** With ``cp_degree > 1`` (``difflet run`` re-execs itself under
 ``torchrun``) every process runs the whole pipeline on the same inputs, and each expert's
-forward splits the patch sequence over the CP group (``cp_mode`` ``ulysses`` or
+forward splits the patch sequence over the CP group (``cp_mode`` ``ulysses``, ``ring`` or
 ``gather_kv``, ``SPEC.cp_modes``) and all-gathers its output, so every rank's loop sees the
 full prediction.
 """

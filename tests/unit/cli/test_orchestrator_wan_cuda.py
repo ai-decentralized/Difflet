@@ -15,6 +15,7 @@ import torch
 
 from difflet.cli.orchestrators import wan as trainium_wan
 from difflet.models.wan.spec import SPEC
+from difflet.pipeline.parallel_config import CP_MODES
 from tests.unit.cli import test_gpu_cli as gpu_cli_tests
 from tests.unit.cli.test_gpu_cli import _App, _batch, _exploding_generate, _manifest, _orch
 
@@ -99,7 +100,7 @@ def test_world_size_is_cfg_times_cp_times_tp(over, world_size):
     assert _orch(SPEC, **over).world_size == world_size
 
 
-@pytest.mark.parametrize("cp_mode", ["ulysses", "gather_kv"])
+@pytest.mark.parametrize("cp_mode", CP_MODES)
 def test_cp_degree_reaches_the_pipeline_and_re_execs_under_torchrun(
     recorder, saved, launches, cp_mode
 ):
