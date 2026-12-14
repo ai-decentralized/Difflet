@@ -303,6 +303,20 @@ compiled TP2 lands 23.5 and 23.9 dB from compiled one GPU, where one GPU's compi
 are themselves 24.9 and 15.1 dB apart, and under compile TP2 with SP is not bit-identical to TP2
 (Inductor generates kernels per shape).
 
+## Tensor parallelism: LTX-2
+
+`difflet run --tp-degree 2` (and 4, and `--tp-degree 2 --cfg-parallel`) on four RTX PRO 6000s over
+PCIe, 512×768×121, 40 steps, guidance 4, seeds 0–3, eager, default profile. The gate follows LTX-2's
+Trainium TP gate, one transformer forward: on real inputs from a one-GPU run, the error against an
+FP32 reference is 1.004–1.016× one GPU's BF16 error at TP2 and TP4, both streams (1.07–1.08× for the
+audio with `--cfg-parallel`, batch 1 per GPU). End to end, videos land 22.5–45.3 dB PSNR from one
+GPU's (on the LTX-2 guide's scale), against 24.9–44.6 dB for the guidance pair run at batch 1 and
+25.4–36.7 dB for one GPU with its BF16 reduction setting toggled; per seed, TP is up to 4.3 dB under
+the first. A request is not faster (69.3 s on one GPU, 71.6 s at TP2, 69.1 s at TP4, 36.1 s at TP2
+with `--cfg-parallel` against 35.8 s for `--cfg-parallel` alone): one forward all-reduces 19.5 GB.
+Each card holds 56.6 GiB at TP2 and 48.0 GiB at TP4 instead of 73.9 GiB. Details in the
+[LTX-2 guide](ltx2-cuda.md#tensor-parallelism).
+
 ## Original HunyuanVideo
 
 BF16 support passed 12 full-length accuracy cases and 24 timed-video checks

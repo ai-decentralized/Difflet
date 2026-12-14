@@ -585,24 +585,32 @@ def test_cfg_parallel_component_has_a_cfg_two_mesh_and_batch_two_examples(tmp_pa
     assert manifest["mesh"] == {"dp": 1, "cfg": 2, "cp": 1, "tp": 1}
 
 
-def test_cfg_parallel_load_without_a_world_two_group_is_refused_before_the_weights(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize(
+    "parallel, world",
+    [
+        (dict(cfg_parallel_enabled=True), 2),
+        (dict(tp_degree=2), 2),
+        (dict(cfg_parallel_enabled=True, tp_degree=2), 4),
+    ],
+)
+def test_parallel_load_without_its_world_is_refused_before_the_weights(
+    tmp_path, monkeypatch, parallel, world
 ):
     monkeypatch.delenv("WORLD_SIZE", raising=False)
     from difflet.backends.cuda.ltx_2 import transformer
 
     def no_load(*args, **kwargs):
-        pytest.fail("weights were read before the CFG world was checked")
+        pytest.fail("weights were read before the process group was checked")
 
     monkeypatch.setattr(transformer, "load_checkpoint_into", no_load)
     Config, Component, _ = _api()
     directory = tmp_path / "transformer"
     _checkpoint(directory)
-    cfg = Config.from_pretrained(directory, cfg_parallel_enabled=True, **GEOMETRY)
+    cfg = Config.from_pretrained(directory, **parallel, **GEOMETRY)
     app = Component(model_path=str(directory), config=cfg, device="cpu")
     app.compile(tmp_path / "cache")
     assert not dist.is_initialized()
-    with pytest.raises(RuntimeError, match=r"torchrun --nproc_per_node=2"):
+    with pytest.raises(RuntimeError, match=rf"torchrun --nproc_per_node={world}"):
         app.load(tmp_path / "cache")
     assert app.module is None and not app.is_loaded
 
@@ -711,3 +719,136 @@ def test_cfg_parallel_equals_one_process_on_the_same_batch(tmp_path, monkeypatch
             for actual, wanted in zip(got["results"][name], want, strict=True):
                 assert actual.shape == wanted.shape
                 torch.testing.assert_close(actual, wanted, rtol=1e-6, atol=1e-6)
+
+
+# ------------------------------------------- tensor parallelism on gloo ranks
+
+
+def test_tp_component_splits_every_block_by_heads_and_feed_forward_columns(tmp_path, monkeypatch):
+    # The CLI parent compiles before torchrun starts the ranks: the manifest records the tp mesh,
+    # and the module this rank builds holds half of every attention and feed-forward.
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    Config, Component, _ = _api()
+    directory = tmp_path / "transformer"
+    reference = _checkpoint(directory)
+    cfg = Config.from_pretrained(directory, tp_degree=2, **GEOMETRY)
+    app = Component(model_path=str(directory), config=cfg, device="cpu")
+    assert app.config == MeshSpec(tp=2)
+    app.compile(tmp_path / "cache")
+    manifest = json.loads((tmp_path / "cache" / "cuda_manifest.json").read_text())
+    assert manifest["mesh"] == {"dp": 1, "cfg": 1, "cp": 1, "tp": 2}
+    module = app.build_module().transformer
+    names = (
+        "attn1",
+        "audio_attn1",
+        "attn2",
+        "audio_attn2",
+        "audio_to_video_attn",
+        "video_to_audio_attn",
+    )
+    for block, whole in zip(module.transformer_blocks, reference.transformer_blocks, strict=True):
+        for name in names:
+            attn, full = getattr(block, name), getattr(whole, name)
+            assert attn.heads * 2 == full.heads and attn.inner_dim * 2 == full.inner_dim
+            assert attn.to_q.weight.shape == (attn.inner_dim, full.to_q.in_features)
+            assert (
+                attn.to_k.weight.shape
+                == attn.to_v.weight.shape
+                == (
+                    attn.inner_kv_dim,
+                    full.to_k.in_features,
+                )
+            )
+            assert attn.norm_q.weight.shape == attn.norm_k.weight.shape == (attn.inner_dim,)
+            assert attn.to_out[0].weight.shape == (full.out_dim, attn.inner_dim)
+        for ff, full in ((block.ff, whole.ff), (block.audio_ff, whole.audio_ff)):
+            up, down = full.net[0].proj, full.net[2]
+            assert ff.net[0].proj.weight.shape == (up.out_features // 2, up.in_features)
+            assert ff.net[2].weight.shape == (down.out_features, down.in_features // 2)
+
+
+#: The layouts each world size runs, all against one process: tp=2 on two ranks; tp=4 and
+#: CFG-parallel beside tp=2 (one TP group per guidance branch) on four.
+TP_LAYOUTS = {
+    2: (dict(tp_degree=2),),
+    4: (dict(tp_degree=4), dict(tp_degree=2, cfg_parallel_enabled=True)),
+}
+
+
+def _tp_worker(rank: int, world: int, root: str) -> None:
+    os.environ.update(WORLD_SIZE=str(world), RANK=str(rank), LOCAL_RANK=str(rank))
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{root}/rendezvous",
+        rank=rank,
+        world_size=world,
+        timeout=datetime.timedelta(seconds=60),
+    )
+    from difflet.backends.cuda.ops_impl import parallel_mesh
+
+    try:
+        Config, Component, Adapter = _api()
+        directory = Path(root) / "transformer"
+        inputs = torch.load(Path(root) / "inputs.pt")
+        results = []
+        for index, parallel in enumerate(TP_LAYOUTS[world]):
+            cfg = Config.from_pretrained(
+                directory, torch_dtype=torch.float32, **parallel, **GEOMETRY
+            )
+            app = Component(model_path=str(directory), config=cfg, device="cpu")
+            cache = Path(root) / f"cache-{index}-{rank}"
+            app.compile(cache)
+            app.load(cache)  # the warm-up runs every reduce (and the CFG split and gather)
+            assert app.module.transformer.transformer_blocks[0].attn1.heads == (
+                TINY["num_attention_heads"] // parallel["tp_degree"]
+            )
+            adapter = Adapter(app)
+            with torch.no_grad():
+                got = {name: adapter(**kwargs) for name, kwargs in inputs["calls"].items()}
+                got["ten_tensor"] = app(*inputs["ten_tensor"])
+            results.append(got)
+            parallel_mesh.destroy_parallel_mesh()
+        torch.save(results, Path(root) / f"rank-{rank}.pt")
+    finally:
+        parallel_mesh.destroy_parallel_mesh()
+        dist.destroy_process_group()
+
+
+@pytest.mark.multirank
+@pytest.mark.parametrize("world", sorted(TP_LAYOUTS))
+def test_tensor_parallel_equals_one_process(tmp_path, monkeypatch, world):
+    """Every rank of every layout returns both streams equal to one process, for guidance's
+    masked pair, an unguided batch of 1 and the ten-tensor call. FP32: TP reorders each
+    row-parallel sum and the q/k statistics, so they agree to rounding; a wrong head slice of
+    the weights, norms or rotary tables, or a missed reduce, moves them by far more."""
+    if not dist.is_available() or not dist.is_gloo_available():
+        pytest.skip("torch.distributed with gloo is unavailable in this torch build")
+    reference, app, adapter = _loaded(tmp_path)  # one process, FP32; saves the checkpoint
+    calls = {"diffusers": _pair(reference), "unguided": _kwargs(_bundle(reference))}
+    ten_tensor = tuple(
+        torch.cat([a, b])
+        for a, b in zip(
+            _bundle(reference).as_model_inputs(),
+            _bundle(reference, scale=0.37).as_model_inputs(),
+            strict=True,
+        )
+    )
+    with torch.no_grad():
+        expected = {name: adapter(**kwargs) for name, kwargs in calls.items()}
+        expected["ten_tensor"] = app(*ten_tensor)
+    assert all(out.abs().max() > 0.1 for outs in expected.values() for out in outs)
+    torch.save({"calls": calls, "ten_tensor": ten_tensor}, tmp_path / "inputs.pt")
+
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
+    mp.spawn(_tp_worker, args=(world, str(tmp_path)), nprocs=world, join=True)
+    assert not dist.is_initialized()
+
+    for rank in range(world):
+        layouts = torch.load(tmp_path / f"rank-{rank}.pt")
+        assert len(layouts) == len(TP_LAYOUTS[world])
+        for got in layouts:
+            for name, want in expected.items():
+                for actual, wanted in zip(got[name], want, strict=True):
+                    assert actual.shape == wanted.shape
+                    torch.testing.assert_close(actual, wanted, rtol=1e-5, atol=1e-5)

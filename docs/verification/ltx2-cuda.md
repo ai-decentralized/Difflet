@@ -18,8 +18,9 @@ to the frames that output gives through each writer, and Dynamo traced compiled 
 both processes. With the default profile at that shape, compiled and eager output are
 bit-identical.
 
-Use BF16 and one resident shape, on one GPU or, with CFG-parallel, two. Height/width
-must be multiples of 32; frame count must be 8k+1. TP/CP/SP parallelism, quantization,
+Use BF16 and one resident shape, on one GPU, on two with CFG-parallel, or split across GPUs
+with tensor parallelism. Height/width must be multiples of 32; frame count must be 8k+1.
+CP/SP parallelism, quantization,
 offload, TeaCache, TAEF1 and bucketed shapes are outside this CUDA implementation. With
 the default profile, `difflet run --dp 2 --requests` ran four requests on two H200 141 GB,
 each output identical to the same request on one card, with generation 1.95× faster than
@@ -106,6 +107,63 @@ time of the three requests after the first falls from 69.6 s on one GPU to 35.6 
 (1.96x), prompt encoding and decoding included. Not run on a GPU: the opt-in official
 profile, `--torch-compile` with `--cfg-parallel`, and the audio stream, which the CLI does
 not write.
+
+## Tensor parallelism
+
+`difflet run --tp-degree 2` (or 4, 8) splits the transformer across GPUs; `difflet run` relaunches
+itself under `torchrun` with one process per GPU. Each GPU holds its share of every block's
+attention heads and feed-forward columns, in both the video and the audio stream, and reads only
+that share of the checkpoint. The queries and keys are normalized over all heads through one small
+FP32 all-reduce; the input, output, timestep and modulation layers stay whole on every GPU. With
+`--cfg-parallel` as well, each guidance branch runs on its own TP group (`--tp-degree 2
+--cfg-parallel` on four GPUs). From Python, start `cfg × tp` processes with `torchrun` and pass
+`DiffletParallelConfig(tp_degree=2)`. `difflet serve`, `--sp`, `--cp-degree` and the
+`ltx_official_bf16` profile at `tp_degree` > 1 are refused.
+
+As for LTX-2 on Trainium, the gate is one transformer forward. On the transformer's real inputs
+from a one-GPU run (two seeds, the 1st and the 21st of 40 steps, guidance's pair), the error
+against an FP32 reference is 1.004-1.016× one GPU's BF16 error for the video and 0.997-1.016× for
+the audio at TP2 and TP4. With `--cfg-parallel`, each GPU runs its branch at batch 1 and the audio's
+is 1.07-1.08×. One GPU is bit-identical to stock Diffusers.
+
+Over 40 guided steps the videos drift further apart, as any change of BF16 rounding does with this
+model. PSNR to one GPU's video, computed as in the CFG-parallel section:
+
+| 512x768x121, PSNR to one GPU (dB) | seed 0 | seed 1 | seed 2 | seed 3 |
+|---|---|---|---|---|
+| Guidance pair at batch 1 (CFG-parallel) | 24.85 | 36.18 | 44.58 | 32.41 |
+| One GPU, BF16 reduced-precision GEMM reductions toggled | 25.43 | 34.61 | 36.69 | 34.68 |
+| `--tp-degree 2` | 22.50 | 34.32 | 44.94 | 31.05 |
+| `--tp-degree 4` | 22.65 | 35.26 | 45.29 | 28.12 |
+| `--tp-degree 2 --cfg-parallel` | 23.15 | 35.69 | 43.97 | 31.27 |
+
+TP lands up to 4.3 dB under the first row on some seeds and above it on others. Each row-parallel
+layer rounds two BF16 partial sums and then their sum, where one GPU rounds once, so a TP forward
+differs from one GPU's by about 1.3× what toggling the reduction setting does. Summing the partials
+in FP32 brings that to 1.0× but makes a request 37% slower, and one seed still lands 2.5 dB under
+the first row, so the sums stay BF16, as on Trainium.
+
+| 512x768x121, 40 steps | GPUs | Request | vs one GPU | Memory per card |
+|---|---|---|---|---|
+| One GPU | 1 | 69.3 s | 1.00× | 73.9 GiB |
+| `--tp-degree 2` | 2 | 71.6 s | 0.97× | 56.6 GiB |
+| `--tp-degree 4` | 4 | 69.1 s | 1.00× | 48.0 GiB |
+| `--cfg-parallel` | 2 | 35.8 s | 1.94× | 73.9 GiB |
+| `--tp-degree 2 --cfg-parallel` | 4 | 36.1 s | 1.92× | 56.6 GiB |
+
+At this shape TP saves memory, not time. One forward of the guidance pair all-reduces 19.5 GB over
+PCIe, which costs what splitting the matrix multiplies saves: a forward takes 1.70 s on one GPU,
+1.76 s at TP2 and 1.70 s at TP4. The transformer's weights take 17.9 GiB per GPU at TP2 and 9.3 GiB
+at TP4 instead of 35.2 GiB; the rest of each card is the text encoder and decoders every GPU
+keeps.
+
+Checked with `difflet run --requests` on four RTX PRO 6000 96 GB over PCIe, torch 2.11.0 (CUDA
+12.8), Diffusers 0.38.0, the default profile in eager mode and checkpoint revision
+`64f65d09e0b76c96202b5bc09997673184cf9b5d`: the CFG-parallel section's four requests (40 steps,
+guidance 4, seeds 0-3, one with a negative prompt); request times are the median of the four after
+a short warm-up request. With `--torch-compile`, TP2 takes 62.5 s against 61.0 s on one compiled
+GPU. Not run on a GPU: `--tp-degree 8`, and the audio stream end to end (the CLI does not write
+it; the forward check covers both streams).
 
 ## Audiovisual correctness and fair performance
 

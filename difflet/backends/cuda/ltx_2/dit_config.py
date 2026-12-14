@@ -32,6 +32,7 @@ _RUNTIME_FIELDS = frozenset(
         "audio_vae_temporal_compression_ratio",
         "torch_dtype",
         "cfg_parallel_enabled",
+        "tp_degree",
     }
 )
 
@@ -108,6 +109,9 @@ class Ltx2DiTConfig:
     #: One CFG branch per process: the transformer splits guidance's batch of 2 over a cfg=2
     #: mesh, so its warm-up and input contract are batch 2.
     cfg_parallel_enabled: bool = False
+    #: Ranks of the TP group: each holds 1/tp of every block's attention heads and feed-forward
+    #: columns (the shared policy accepts only the spec's ``tp_degrees``).
+    tp_degree: int = 1
 
     def __post_init__(self) -> None:
         if self.out_channels is None:
