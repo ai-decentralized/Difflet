@@ -19,6 +19,16 @@ from difflet.pipeline.parallel_mesh import MeshSpec
 
 
 class CudaHunyuanVideoTransformerApplication(GpuComponent):
+    """The DiT on one GPU, sharded over a TP group (see the module docstring), or under context
+    parallelism on each of ``config.cp_degree`` processes of a cp mesh: each carries one block of
+    the video tokens through the blocks and every one returns the whole prediction."""
+
+    # One GPU sums some BF16 GEMM partials in BF16 in the token refiner and the text stream,
+    # which every CP rank computes whole, so FP32 reductions there would move a rank away from
+    # one GPU. With the setting kept, the video GEMMs on a rank's half of the rows run one
+    # GPU's kernels.
+    cp_fp32_gemm_reductions = False
+
     def __init__(
         self,
         *,
@@ -28,13 +38,44 @@ class CudaHunyuanVideoTransformerApplication(GpuComponent):
         torch_compile=False,
     ):
         super().__init__(
-            config=MeshSpec(tp=int(config.tp_degree)),
+            config=MeshSpec(cp=config.cp_degree, tp=int(config.tp_degree)),
             device=device,
             dtype=config.torch_dtype,
             torch_compile=torch_compile,
         )
         self.model_path = model_path
         self.dit_config = config
+
+    def _refuse_load_without_its_world(self):
+        """A tp>1 or cp>1 transformer holds one weight shard or one block of the video tokens per
+        process: loading it needs a process group of the mesh's world size (the CLI re-execs
+        itself under torchrun for this). Refuse before the weights are read rather than fail in
+        the warm-up's first collective. Compile needs no group: the CLI parent writes the manifest
+        before torchrun starts the ranks."""
+        need = self.config.world_size
+        if need == 1:
+            return
+        dist = torch.distributed
+        have = dist.get_world_size() if dist.is_available() and dist.is_initialized() else None
+        if have != need:
+            raise RuntimeError(
+                f"HunyuanVideo on mesh {self.config} runs one process per GPU on {need} GPUs, "
+                f"but this process has {'no' if have is None else f'a world-{have}'} "
+                "torch.distributed process group: run under "
+                f"`torchrun --nproc_per_node={need}` (the difflet CLI does this for --tp-degree "
+                "and --cp-degree)"
+            )
+
+    def load(
+        self, compiled_model_path, start_rank_id=None, local_ranks_size=None, skip_warmup=False
+    ):
+        self._refuse_load_without_its_world()
+        super().load(
+            compiled_model_path,
+            start_rank_id=start_rank_id,
+            local_ranks_size=local_ranks_size,
+            skip_warmup=skip_warmup,
+        )
 
     def build_module(self):
         from accelerate import init_empty_weights

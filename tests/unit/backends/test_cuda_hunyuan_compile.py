@@ -54,7 +54,7 @@ def test_compiled_hunyuan_retains_bfloat16_residual_affine_rounding(tmp_path):
     inputs = [torch.randn(256, 64, generator=generator, dtype=torch.bfloat16) for _ in range(5)]
     app = _TinyHunyuan(
         model_path="unused",
-        config=SimpleNamespace(torch_dtype=torch.bfloat16, tp_degree=1),
+        config=SimpleNamespace(torch_dtype=torch.bfloat16, tp_degree=1, cp_degree=1),
         device="cpu",
         torch_compile=True,
     )
