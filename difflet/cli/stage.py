@@ -38,6 +38,7 @@ _ORCHESTRATOR_MAP: dict[str, str] = {
     "black-forest-labs/FLUX.1-dev": "difflet.cli.orchestrators.flux.FluxOrchestrator",
     "Lightricks/LTX-2": "difflet.cli.orchestrators.ltx_2.LTX2Orchestrator",
     "MiniMaxAI/MiniMax-H3": "difflet.cli.orchestrators.minimax_h3.MiniMaxH3Orchestrator",
+    "sand-ai/MAGI-2-preview": "difflet.cli.orchestrators.magi2.Magi2Orchestrator",
 }
 
 

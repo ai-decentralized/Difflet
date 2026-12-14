@@ -11,6 +11,7 @@ from difflet.pipeline import difflet_pipeline as dp
 
 BUILTIN_MODELS = {
     "flux", "wan", "hunyuan_video", "hunyuan_video_15", "qwen_image", "minimax_h3", "ltx_2",
+    "magi2",
 }
 
 
