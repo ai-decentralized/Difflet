@@ -69,6 +69,7 @@ class CudaQwenImageApplication(GpuApplication):
             text_seq_len=self.text_seq_len,
             batch_size=self.batch_size,
             tp_degree=int(parallel.tp_degree),
+            sp_enabled=bool(parallel.sp_enabled),
             torch_dtype=self.dtype,
             context_parallel_enabled=int(getattr(parallel, "cp_degree", 1)) > 1,
             cp_mode=getattr(parallel, "cp_mode", "gather_kv"),

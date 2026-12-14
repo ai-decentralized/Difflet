@@ -43,6 +43,8 @@ class QwenImageDiTConfig:
     batch_size: int = 1
     vae_scale_factor: int = 8
     tp_degree: int = 1
+    #: Megatron sequence parallelism inside the TP group (``modeling_qwen``'s SP fork).
+    sp_enabled: bool = False
     dp_degree: int = 1
     context_parallel_enabled: bool = False
     cp_mode: str = "gather_kv"

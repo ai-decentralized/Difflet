@@ -3,8 +3,12 @@
 The module is the backend-neutral ``_QwenImageTransformerTraceModule``, whose
 ``difflet.ops`` calls bind to the selected backend at import time. It is built on the
 meta device, materialized in the requested dtype, and filled from the diffusers
-``transformer/`` safetensors through the shared checkpoint loader (at tp=1 every rank's
-slice is the whole tensor).
+``transformer/`` safetensors through the shared checkpoint loader, which reads each rank's
+tensor-parallel slice of a sharded tensor (at tp=1 every rank's slice is the whole tensor).
+Under ``torchrun`` with ``--tp-degree N`` the modeling's Megatron layers split every block's
+attention heads and MLP columns across the TP group and sum the row-parallel projections over
+it; ``--sp`` also splits both streams' tokens across the group between the projections
+(``modeling_qwen``'s SP fork).
 """
 
 from __future__ import annotations
@@ -63,11 +67,17 @@ class CudaQwenImageTransformerApplication(GpuComponent):
         # Eager GPU execution lets the prompt padding mask reach the attention
         # (Trainium/TPU keep dropping it: the mask path does not trace under XLA), and
         # the padding is sliced off before the DiT: same output, flash SDPA back.
+        # Under SP the trim runs in ``forward`` instead (``trim_text_to_shards``).
         with init_empty_weights(include_buffers=False):
             module = _QwenImageTransformerTraceModule(
-                self.dit_config, apply_text_mask=True, trim_text_padding=True
+                self.dit_config, apply_text_mask=True, trim_text_padding=self._text_shards() == 1
             )
         return module
+
+    def _text_shards(self) -> int:
+        """How many ranks the text stream is split across: the TP group under SP, else one."""
+        cfg = self.dit_config
+        return int(cfg.tp_degree) if cfg.sp_enabled else 1
 
     def load_weights(self, module: torch.nn.Module) -> None:
         load_checkpoint_into(
@@ -91,10 +101,14 @@ class CudaQwenImageTransformerApplication(GpuComponent):
         dtype = cfg.torch_dtype
         mask = torch.zeros(batch, int(cfg.text_seq_len), dtype=torch.bool)
         mask[:, : min(WARMUP_VALID_TEXT_TOKENS, int(cfg.text_seq_len))] = True
+        text = torch.zeros(batch, int(cfg.text_seq_len), int(cfg.joint_attention_dim), dtype=dtype)
+        if self._text_shards() > 1:
+            # ``warmup`` calls the module directly, so it gets the text ``forward`` would pass.
+            text, mask = trim_text_to_shards(text, mask, self._text_shards())
         return (
             torch.zeros(batch, int(cfg.image_seq_len), int(cfg.in_channels), dtype=dtype),
             torch.zeros(batch, dtype=dtype),
-            torch.zeros(batch, int(cfg.text_seq_len), int(cfg.joint_attention_dim), dtype=dtype),
+            text,
             mask,
             None,
         )
@@ -109,9 +123,37 @@ class CudaQwenImageTransformerApplication(GpuComponent):
     ):
         if self.module is None or not self.is_loaded:
             raise RuntimeError("model is not loaded; call load() first")
+        shards = self._text_shards()
+        if shards > 1 and encoder_hidden_states_mask is not None:
+            encoder_hidden_states, encoder_hidden_states_mask = trim_text_to_shards(
+                encoder_hidden_states, encoder_hidden_states_mask, shards
+            )
         return self.module(
             hidden_states, timestep, encoder_hidden_states, encoder_hidden_states_mask, guidance
         )
+
+
+def trim_text_to_shards(
+    encoder_hidden_states: torch.Tensor, mask: torch.Tensor, shards: int
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """The prompt trim (``_trim_text_padding``) with its length rounded up to a multiple of
+    ``shards``, so that sequence parallelism can split the text stream evenly across the TP group.
+
+    The rows kept past the last valid token stay masked, so the image output is the trimmed
+    prompt's; the mask is dropped only when every kept row is valid (then the attention takes
+    the flash kernel, as on one GPU). With a mask SDPA runs its memory-efficient kernel, about
+    2.5x slower than flash per attention at 1024x1024, so a prompt whose valid length is not a
+    multiple of ``shards`` makes a slower request and rounds differently from ``--tp-degree``
+    alone.
+    """
+    from difflet.models.qwen_image.modeling_qwen_image import _trim_text_padding
+
+    trimmed, trimmed_mask = _trim_text_padding(encoder_hidden_states, mask)
+    length = int(trimmed.shape[1])
+    rounded = -(-length // shards) * shards
+    if rounded == length:
+        return trimmed, trimmed_mask
+    return encoder_hidden_states[:, :rounded], mask[:, :rounded].to(torch.bool)
 
 
 def transformer_dir(model_path: str) -> str:
@@ -123,4 +165,5 @@ __all__ = [
     "WARMUP_VALID_TEXT_TOKENS",
     "CudaQwenImageTransformerApplication",
     "transformer_dir",
+    "trim_text_to_shards",
 ]
