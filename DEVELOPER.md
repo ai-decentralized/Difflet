@@ -186,12 +186,14 @@ What the GPU flow supports: one request shape per process; data-parallel replica
 `serve --dp-degree`, one GPU each); CFG-parallel for Wan and HunyuanVideo 1.5, context
 parallelism (`--cp-mode ulysses`, `ring` or `gather_kv` for Wan; `ulysses` or `gather_kv` for
 HunyuanVideo 1.5), and tensor parallelism with Megatron sequence parallelism inside the TP group
-(`--tp-degree 2`, 4 or 8, `--sp`) for FLUX.1-dev and Wan (`difflet run` only). Refused with a
-message naming the option: tensor parallelism for a model whose spec lists no `tp_degrees` or at
-a degree it does not list, `--sp` for a model that does not accept it or at a shape whose image
-tokens the degree does not divide, TP together with `--cfg-parallel` or `--cp-degree > 1`,
-context parallelism for a model whose spec lists no `cp_modes` or in a mode it does not list, CP
-together with `--cfg-parallel`, bucketed `--shapes`, TeaCache except Qwen-Image's probe-free
+(`--tp-degree 2`, 4 or 8, `--sp`) for FLUX.1-dev, Wan, HunyuanVideo 1.0 and HunyuanVideo 1.5,
+which also runs it beside `--cfg-parallel` (`difflet run` only). Refused with a message naming
+the option: tensor parallelism for a model whose spec lists no `tp_degrees` or at a degree it
+does not list, `--sp` for a model that does not accept it or at a shape whose image tokens the
+degree does not divide, TP together with `--cp-degree > 1`, or with `--cfg-parallel` for a model
+whose spec does not set `tp_beside_cfg_parallel`, context parallelism for a model whose spec
+lists no `cp_modes` or in a mode it does not list, CP together with `--cfg-parallel`, bucketed
+`--shapes`, TeaCache except Qwen-Image's probe-free
 `--teacache-cadence`, TAEF1, `--host-vae`. Adding TP for another model means listing its degrees
 in its `ModelSpec.tp_degrees` (and `accepts_sequence_parallel` for SP) and loading its checkpoint
 through `GpuComponent.get_state_dict`, which keeps each rank's shards (Wan's experts, too large
