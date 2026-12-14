@@ -18,7 +18,8 @@ Reference-to-video (Ref2VA) is not supported.
 ## Requirements
 
 - One NVIDIA GPU that holds the whole model: about 122 GB of weights plus activations, so a
-  180 GB-class card such as a B200. Every component stays on the device.
+  180 GB-class card such as a B200. Every component stays on the device. Or four 96 GB GPUs,
+  such as RTX PRO 6000s, with `--tp-degree 4` ([Tensor parallelism](#tensor-parallelism)).
 - The GPU backend's setup: a CUDA 12.8+ driver and Python 3.11 or newer.
 - About 140 GB of free disk for the checkpoint.
 
@@ -203,10 +204,64 @@ T2VA requests through both servers, and a compiled 10 s `difflet run`, returned 
 1344x768 at 24 fps with AAC 32 kHz stereo. T2VA is not part of the acceptance test; for
 information, the 10 s clip scores SSIM 0.901 against MiniMax's official `assets/t2va.mp4`.
 
+## Tensor parallelism
+
+`difflet run --tp-degree 4` (or 2, 8) runs one request across that many GPUs under `torchrun`; the
+CLI starts one process per GPU itself, and only the first writes the MP4.
+
+```bash
+DIFFLET_BACKEND=cuda difflet run --model-id MiniMaxAI/MiniMax-H3 \
+  --revision 0919fb684102ef115126612f3fbb84d1027e7317 --tp-degree 4 \
+  --height 768 --width 1344 --num-frames 192 --steps 50 --seed 0 --first-frame first_frame.png \
+  --prompt "The family keeps talking while steam rises from the ramen." --output i2va.mp4
+```
+
+- **Transformer.** Split as Trainium's TP4 splits it: every attention by heads, every SwiGLU
+  feed-forward by hidden columns, and the AdaLN projections, the text embedder and the output
+  modulation by output columns. Each GPU reads only its slices of the checkpoint.
+- **Text encoder.** Split by layers: each GPU holds a block of the 50 language layers and passes
+  each layer's output to the others, so the encoder's output is one GPU's, bit for bit. Splitting
+  every layer's tensors instead changes each layer's rounding, and after 50 layers that moved the
+  generated audio by more than its noise floor.
+- **Kept whole** on every GPU: the VAEs and the vision tower. Every GPU decodes the clip.
+
+Measured on four RTX PRO 6000 Server Edition cards (PCIe through the host bridge, no NVLink) with
+the install above. One such card cannot hold H3 whole, so the one-GPU reference ran the same
+request on one of these cards with each component loaded just before its stage and freed after
+it: the same modules and kernels. Requests are I2VA at 1344x768 with 192 frames and 50 steps,
+with the acceptance test's image and prompt, seeds 0-2.
+
+Accuracy is compared with that one-GPU run, against its noise floor: one GPU with each step's
+timestep rounded through BF16. Gate A takes the mean over seeds (at least the floor's mean minus
+1.21 dB, cosine deviation at most 1.3225x the floor's), gate B every seed against the floor's
+worst seed.
+
+| PSNR against one GPU, seeds 0 / 1 / 2 | Floor | `--tp-degree 4` | Gates A / B |
+|---|---|---|---|
+| Video | 28.82 / 32.83 / 32.05 dB | 30.15 / 31.96 / 31.01 dB | pass / pass |
+| Audio | 50.47 / 66.43 / 59.38 dB | 49.45 / 55.00 / 61.65 dB | miss by 2.2 dB / pass |
+
+The audio's mean misses on seed 1, where the floor itself lands unusually close (66.4 dB). With
+the text encoder exact, the remaining difference is the transformer's: its row-parallel sums round
+differently from one GPU's. One transformer forward on fixed inputs (24 cases at 256x448x124,
+error against an FP32 reference as a multiple of one GPU's) lands within one GPU's own spread: TP4
+1.03x on average (at most 1.51x), one GPU with its BF16 GEMM-reduction flag flipped 0.98x (1.27x),
+with the timestep rounded through BF16 1.03x (1.53x).
+
+| 1344x768x192, 50 steps | Request | Denoising | Transformer forward | Memory per card |
+|---|---|---|---|---|
+| One GPU (components one at a time) | 1093 s | 1073 s | 20.8 s | |
+| `--tp-degree 4` | 437.7 s, 2.50x | 417 s | 8.1 s, 2.56x | 60.9 GiB |
+
+Times are medians over the three seeds; the one-GPU request excludes its per-stage loading.
+
+`--tp-degree 2` and 8 run the same code. At `--tp-degree 2` the transformer forward takes 12.0 s
+(1.74x); its end-to-end output was not gated.
+
 ## Limits
 
-- One GPU per generation: tensor, sequence, context and CFG parallelism are refused.
-  Replicas work: `difflet run --dp 2 --requests` ran four requests on two B200 180 GB, each
+- Tensor parallelism runs in `difflet run` only; sequence, context and CFG parallelism are
+  refused. Replicas work: `difflet run --dp 2 --requests` ran four requests on two B200 180 GB, each
   video and audio identical to the same request on one card, with generation 1.89× faster
   than on one card.
 - Ref2VA, a last keyframe, negative prompts and guidance scales are not supported. The

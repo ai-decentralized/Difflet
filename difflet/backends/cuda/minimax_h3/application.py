@@ -1,11 +1,15 @@
-"""MiniMax-H3 on one CUDA GPU: text-to-video and first-frame image-to-video, with audio.
+"""MiniMax-H3 on CUDA: text-to-video and first-frame image-to-video, with audio.
 
-Every component stays on the device, about 122 GB of weights, so H3 needs a GPU of the
-B200's size. ``load`` brings up the transformer (with compiled blocks under
+Every component stays on the device, about 122 GB of weights, so on one GPU H3 needs a GPU
+of the B200's size. ``load`` brings up the transformer (with compiled blocks under
 ``torch_compile``) and its companions: the Qwen3-VL text encoder with its vision tower, the
 visual VAE's encoder (for the keyframe) and decoder, and the audio VAE's decoder. A request
 encodes the prompt (and the keyframe), denoises (``denoise.denoise``) and decodes both
 streams; the media are returned on the CPU.
+
+With ``--tp-degree`` N (``torchrun``, one process per GPU) the transformer and the text
+encoder's language layers are split across the N GPUs, as on Trainium; the VAEs and the
+vision tower stay whole on every GPU, and every rank runs the whole request.
 
 The modules are CUDA's own (``modeling``, ``vae``, ``audio_vae``; the text encoder is
 Transformers' Qwen3-VL). The keyframe's canvas and its presentation to the text encoder, the
@@ -64,13 +68,17 @@ class CudaMiniMaxH3Application(GpuApplication):
         from difflet.backends.cuda.minimax_h3.transformer import CudaMiniMaxH3TransformerApplication
 
         self.transformer = CudaMiniMaxH3TransformerApplication(
-            model_path=self.transformer_path, device=self.device, torch_compile=self.torch_compile
+            model_path=self.transformer_path,
+            device=self.device,
+            torch_compile=self.torch_compile,
+            tp_degree=int(self.parallel.tp_degree),
         )
 
     def load_companions(self) -> None:
         from transformers import AutoImageProcessor, AutoTokenizer
 
         from difflet.backends.cuda.minimax_h3.text_encoder import load_text_encoder
+        from difflet.backends.cuda.ops_impl import parallel_mesh
 
         root = Path(self.model_path)
         self.tokenizer = AutoTokenizer.from_pretrained(root / "tokenizer", local_files_only=True)
@@ -79,8 +87,13 @@ class CudaMiniMaxH3Application(GpuApplication):
         self.image_processor = AutoImageProcessor.from_pretrained(
             root / "processor", local_files_only=True
         )
+        tp = int(self.parallel.tp_degree)
         self.text_encoder = load_text_encoder(
-            root / "text_encoder", dtype=self.dtype, device=self.device
+            root / "text_encoder",
+            dtype=self.dtype,
+            device=self.device,
+            tp_degree=tp,
+            tp_rank=parallel_mesh.get_tp_rank() if tp > 1 else 0,
         )
         self.video_encoder = load_video_encoder(root / "vae", device=self.device)
         self.video_decoder = load_video_decoder(root / "vae", device=self.device)
