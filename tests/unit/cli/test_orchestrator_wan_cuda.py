@@ -1,6 +1,7 @@
 """Wan 2.2 on the GPU CLI flow: what only Wan does. The video output (MP4 through the Trainium
-orchestrator's ``_save_video``, ``.pt`` fallback), CFG-parallel under ``torchrun`` and per-request
-negative prompts. The flow itself is tested once per model in test_gpu_cli.py.
+orchestrator's ``_save_video``, ``.pt`` fallback), CFG-parallel under ``torchrun``, per-request
+negative prompts and the probe-free TeaCache cadence. The flow itself is tested once per model in
+test_gpu_cli.py.
 
 CPU-only: DiffletPipeline.from_pretrained is replaced by a recorder; no weights, no GPU.
 """
@@ -54,6 +55,11 @@ def test_a_non_mp4_output_is_saved_as_the_tensor(recorder, saved, tmp_path):
     orch = _orch(SPEC, output=str(out))
     orch.generate()
     assert saved == [] and torch.equal(torch.load(out), orch._last_pipe.app.result)
+
+
+def test_teacache_cadence_is_forwarded_as_an_application_kwarg(recorder, saved, tmp_path):
+    _orch(SPEC, teacache_cadence=2, output=str(tmp_path / "wan.mp4")).generate()
+    assert recorder[0][1]["application_kwargs"] == {"teacache_cadence": 2}
 
 
 # ------------------------------------------------- CFG-parallel under torchrun
