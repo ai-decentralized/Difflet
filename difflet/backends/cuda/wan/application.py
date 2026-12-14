@@ -26,6 +26,13 @@ call and return host tensors.
 forward splits the patch sequence over the CP group (``cp_mode`` ``ulysses``, ``ring`` or
 ``gather_kv``, ``SPEC.cp_modes``) and all-gathers its output, so every rank's loop sees the
 full prediction.
+
+**TeaCache.** ``teacache_cadence`` (``--teacache-cadence N``) is the orchestrator's probe-free
+controller: inside ``[warmup, steps - cooldown)`` every N-th step reuses the last full step's
+noise prediction plus its residual instead of running the DiT, and a switch between the two
+experts drops the cached residual. The decision depends on the step index alone, so under
+CFG, tensor or context parallelism every rank skips the same steps and no collective is left
+unmatched. The modes that need a calibration file or a per-step signal are refused (``SPEC``).
 """
 
 from __future__ import annotations
@@ -156,6 +163,8 @@ class CudaWanApplication(GpuApplication):
         self.enable_transformer_2 = bool(kwargs.get("enable_transformer_2", True))
         self.load_text_encoder = bool(kwargs.get("load_text_encoder", True))
         self.load_vae = bool(kwargs.get("load_vae", True))
+        cadence = kwargs.get("teacache_cadence")
+        self.teacache_cadence = int(cadence) if cadence is not None else None
         self.transformer_2_path = os.path.join(self.model_path, "transformer_2")
         self.transformer_2 = None
         self.text_encoder = None
@@ -272,6 +281,7 @@ class CudaWanApplication(GpuApplication):
             width=self.shape["width"],
             num_frames=self.shape["num_frames"],
             max_text_length=self.text_seq_len,
+            teacache_cadence=self.teacache_cadence,
         )
 
     # ------------------------------------------------------------- DiT API

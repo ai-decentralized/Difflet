@@ -15,11 +15,16 @@ the application's own device-moving DiT callable into the Difflet module.
 
 from __future__ import annotations
 
+import datetime
 import json
+import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 from diffusers import AutoencoderKLWan, UniPCMultistepScheduler, WanTransformer3DModel
 
 from difflet.backends.cuda.wan.application import DEFAULT_GUIDANCE_SCALE_2
@@ -614,3 +619,118 @@ def test_generate_pt_decodes_through_the_vae(tmp_path, monkeypatch):
         expected = reference_vae.decode(latents * std + mean, return_dict=False)[0]
     assert frames.shape == (1, 3, 5, 16, 16) and frames.dtype is torch.float32
     torch.testing.assert_close(frames, expected)
+
+
+# ------------------------------------------------------------------ TeaCache (fixed cadence)
+
+TEACACHE_STEPS = 14  # the controller's window is [5, 9): cadence 2 may skip steps 6 and 8
+
+
+def _run_steps(calls):
+    """The timesteps whose step ran the DiT (a CFG step makes one or two calls)."""
+    return list(dict.fromkeys(call if isinstance(call, float) else call.timestep for call in calls))
+
+
+@pytest.mark.parametrize(
+    "snapshot,cadence,skipped",
+    [
+        ({}, None, []),
+        # Wan 2.2: the low-noise expert takes over at step 5, and the switch drops the cached
+        # residual, so step 6 has no residual to reuse and runs the DiT.
+        ({}, 2, [8]),
+        # Wan 2.1: one transformer, no switch.
+        (dict(transformer_2=False, boundary_ratio=None), 2, [6, 8]),
+    ],
+)
+def test_teacache_cadence_skips_the_scheduled_steps(
+    tmp_path, monkeypatch, snapshot, cadence, skipped
+):
+    app, _, _ = _loaded_app(tmp_path, snapshot=snapshot, teacache_cadence=cadence)
+    assert (app.pipeline._teacache_controller is None) is (cadence is None)
+    calls = _spy_experts(monkeypatch, app)
+    app.generate("a cat", num_inference_steps=TEACACHE_STEPS, seed=0, output_type="latent")
+    timesteps = _expected_timesteps(tmp_path / "wan", TEACACHE_STEPS)
+    assert timesteps[4] >= BOUNDARY > timesteps[5]
+    assert _run_steps(calls) == [t for i, t in enumerate(timesteps) if i not in skipped]
+
+
+# Every layout Wan runs on two GPUs: one CFG branch, one sequence shard or one tensor shard per
+# rank. 32x32 pixels give each latent frame four patch tokens, which --sp divides.
+TWO_RANK_LAYOUTS = {
+    "cfg": dict(cfg_parallel_enabled=True),
+    **{f"cp-{mode}": dict(cp_degree=2, cp_mode=mode) for mode in CP_MODES},
+    "tp": dict(tp_degree=2),
+    "tp-sp": dict(tp_degree=2, sp_enabled=True),
+}
+
+
+def _teacache_rank(rank: int, root: str, work_dir: str) -> None:
+    from difflet.backends.cuda.ops_impl import parallel_mesh as pm
+
+    os.environ.update(WORLD_SIZE="2", RANK=str(rank), LOCAL_RANK=str(rank))
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{work_dir}/rendezvous",
+        rank=rank,
+        world_size=2,
+        timeout=datetime.timedelta(seconds=120),
+    )
+    try:
+        results = {}
+        for name, layout in TWO_RANK_LAYOUTS.items():
+            app = create_gpu_application(
+                "wan",
+                model_path=root,
+                parallel=DiffletParallelConfig(**layout),
+                dtype="fp32",
+                shape=dict(SHAPE, height=32, width=32),
+                text_seq_len=TEXT_SEQ_LEN,
+                device="cpu",
+                load_text_encoder=False,
+                text_encoder=FakeTextEncoder(),
+                load_vae=False,
+                teacache_cadence=2,
+            )
+            cache = Path(work_dir) / f"{name}-{rank}"
+            app.compile(str(cache))
+            app.load(str(cache), skip_warmup=True)
+            app.pipeline._tokenizer = StubTokenizer()
+            calls = []
+            for expert in (app.transformer, app.transformer_2):
+                expert.register_forward_pre_hook(lambda _m, args: calls.append(float(args[1][0])))
+            latents = app.generate(
+                "a cat", num_inference_steps=TEACACHE_STEPS, seed=0, output_type="latent"
+            )
+            results[name] = (calls, latents)
+            pm.destroy_parallel_mesh()
+        torch.save(results, Path(work_dir) / f"rank-{rank}.pt")
+    finally:
+        pm.destroy_parallel_mesh()
+        dist.destroy_process_group()
+
+
+@pytest.mark.multirank
+def test_teacache_cadence_skips_the_same_steps_on_every_rank(tmp_path, monkeypatch):
+    """Under CFG, context and tensor parallelism each rank runs the whole denoise loop and the
+    expert's collectives: both ranks must skip the same steps (else one waits in a collective
+    the other never joins) and end on the same latents."""
+    if not dist.is_available() or not dist.is_gloo_available():
+        pytest.skip("torch.distributed with gloo is unavailable in this torch build")
+    root = tmp_path / "wan"
+    _write_model(root)
+    timesteps = _expected_timesteps(root, TEACACHE_STEPS)
+    # The ranks bind difflet.ops to the CUDA backend's gloo-capable collectives on their fresh
+    # import, and unpickle _teacache_rank by this module's importlib name: put tests/ on their
+    # sys.path.
+    monkeypatch.setenv("DIFFLET_BACKEND", "cuda")
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3]))
+    mp.spawn(_teacache_rank, args=(str(root), str(tmp_path)), nprocs=2, join=True)
+    assert not dist.is_initialized()
+
+    ranks = [torch.load(tmp_path / f"rank-{rank}.pt") for rank in range(2)]
+    for name in TWO_RANK_LAYOUTS:
+        (calls, latents), (calls_1, latents_1) = (result[name] for result in ranks)
+        assert calls == calls_1, name
+        assert _run_steps(calls) == timesteps[:8] + timesteps[9:], name  # step 8 skipped
+        assert torch.equal(latents, latents_1), name
