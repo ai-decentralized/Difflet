@@ -42,10 +42,10 @@ prompts work through `difflet run --negative-prompt`, `--requests` batches, `--d
 Python API and the server. One request can also run on two GPUs with
 [context parallelism](#context-parallel-on-two-gpus).
 
-Image-to-video, the 720p checkpoints, TeaCache, host VAE, TAEF1 and shape buckets are not
-supported. `difflet run --dp 2 --requests` ran four requests on two
-H200 141 GB, each output identical to the same request on one card, with generation 1.99×
-faster than on one card.
+Image-to-video, the 720p checkpoints, host VAE, TAEF1 and shape buckets are not supported; of
+TeaCache, only the [fixed cadence](#fixed-cadence-teacache) runs. `difflet run --dp 2 --requests`
+ran four requests on two H200 141 GB, each output identical to the same request on one card, with
+generation 1.99× faster than on one card.
 
 ## How it runs
 
@@ -184,6 +184,54 @@ two GPUs and 149 s on four with `--cfg-parallel`, against 411 s on one (1.44× a
 about what splitting the compute saves. The transformer's weights take 7.9 GiB per card at
 `--tp-degree 2` instead of 15.5 GiB. Per-seed numbers, the speed table and the memory are in the
 [GPU backend results](gpu-backend-results.md#tensor-parallelism-hunyuanvideo-15).
+
+## Fixed-cadence TeaCache
+
+`difflet run --teacache-cadence N` (in Python, `application_kwargs={"teacache_cadence": N}`)
+skips the transformer on a fixed schedule. Inside `[5, steps - 5)` every N-th step reuses the last full
+step's prediction plus its last change instead of running the transformer; at the default 50
+steps with cadence 2 that is 30 full steps and 20 skipped, the same schedule as on Trainium.
+Diffusers' guider calls the transformer once per guidance branch, and each branch keeps its own
+cache. The checkpoint's guider applies guidance on every step with a fixed scale and no rescale,
+so the combine is linear: extrapolating each branch equals extrapolating the guided prediction,
+which is what HunyuanVideo 1.5's Trainium loop caches. The schedule depends on the step index
+alone, so under `--cfg-parallel`, `--tp-degree` (with or without `--sp`) and `--cp-degree` every
+GPU skips the same steps, and CFG-parallel's exchange of the two predictions still runs on every
+step. `--teacache-speedup`, `--teacache-calibration` and `--teacache-online-delta` are refused,
+as are `--dp` with TeaCache and `difflet serve --teacache-cadence` on GPUs.
+
+```bash
+DIFFLET_BACKEND=cuda difflet run \
+  --model-id hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v \
+  --tp-degree 2 --cfg-parallel --teacache-cadence 2 \
+  --seed 0 --prompt "a cat walking across a sunlit garden" --output video.mp4
+```
+
+Checked on four RTX PRO 6000 Blackwell Server Edition 96 GB with `--tp-degree 2 --cfg-parallel`,
+the layout Trainium recommends for this model, at 320×512×61, 50 steps and guidance 6, each
+request with and without `--teacache-cadence 2`. Every GPU skipped steps 6–44 (even) in every
+request. The denoise loop took 0.600–0.605× as long (0.601× with `--torch-compile`), a full
+step cost the same, and peak allocated memory stayed at 30.76 GiB per card.
+
+Seed 42 used the prompt of Trainium's TeaCache run, "a cinematic shot of a red fox running
+through a snowy forest". The CUDA generator draws different initial noise from Trainium's CPU
+generator for the same seed, so the comparison with Trainium starts from Trainium native's own
+noise. From there the cached latents land at cosine 0.935 from the no-cache ones, between the
+0.932 (native) and 0.939 (AOT) of Trainium's [cadence 2](hv15-aot-evidence.md#support-matrix);
+seeds 0 and 1 land at 0.981 and 0.983. Trainium's form of the cache (one cache on the guided
+prediction) run on the same GPUs gives 0.941, 0.984 and 0.983. The two forms are the same linear
+math rounded to BF16 at different points; their results differ from each other by cosine
+0.983–0.993, and compiling the transformer alone moves seed 42 by 0.991. On the CUDA generator's
+own noise the three seeds land at 0.894, 0.961 and 0.974 (0.886 compiled): as on Trainium, the
+distance depends on the sample. The middle frame keeps the same fox, pose, scene and framing,
+with softer detail on the legs.
+
+`difflet run` under `torchrun` with `--tp-degree 2 --cfg-parallel --teacache-cadence 2` wrote
+its MP4 and printed 30 full and 20 skipped steps on every GPU; the refused flags exit before the
+model loads. Not run on GPUs: the cache with `--cfg-parallel` alone, `--tp-degree` without
+`--cfg-parallel`, and `--cp-degree`, which two- and four-process CPU tests cover (every process
+skips the same steps and ends on equal latents). Per-run numbers are in the
+[GPU backend results](gpu-backend-results.md#fixed-cadence-teacache-for-hunyuanvideo-15).
 
 ## Matched comparison with vLLM-Omni
 

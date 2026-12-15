@@ -4,6 +4,10 @@ from difflet.models.spec import ModelSpec
 
 MODEL_ID = "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v"
 
+# The probe-free fixed cadence runs around the DiT adapter; the modes that need a calibration
+# file or a per-step signal do not run on the GPU flow.
+_TEACACHE = "(only --teacache-cadence runs here)"
+
 SPEC = ModelSpec(
     model_type="hunyuan_video_15",
     display_name="HunyuanVideo 1.5",
@@ -31,18 +35,18 @@ SPEC = ModelSpec(
     tp_beside_cfg_parallel=True,
     refused_cli_flags=(
         ("shapes", "--shapes"),
-        ("teacache_cadence", "--teacache-cadence"),
-        ("teacache_speedup", "--teacache-speedup"),
-        ("teacache_online_delta", "--teacache-online-delta"),
-        ("teacache_calibration", "--teacache-calibration"),
+        ("teacache_speedup", f"--teacache-speedup {_TEACACHE}"),
+        ("teacache_online_delta", f"--teacache-online-delta {_TEACACHE}"),
+        ("teacache_calibration", f"--teacache-calibration {_TEACACHE}"),
         ("host_vae", "--host-vae"),
         ("taef1", "--taef1"),
         ("taef1_path", "--taef1-path"),
         ("true_cfg_scale", "--true-cfg-scale"),
         ("guidance_scale_2", "--guidance-scale-2"),
     ),
+    forwarded_cli_flags=("torch_compile", "teacache_cadence"),
     refused_serving_options=(
-        ("teacache_speedup", "--teacache-speedup"),
+        ("teacache_speedup", "--teacache-speedup (adaptive TeaCache)"),
         ("host_vae", "--host-vae"),
     ),
     refused_video_fields=(
@@ -51,9 +55,20 @@ SPEC = ModelSpec(
         ("boundary_ratio", "there is one transformer"),
         ("flow_shift", "the scheduler configuration comes from the checkpoint"),
     ),
-    refused_application_kwargs=("shapes", "host_vae", "taef1", "taef1_path"),
-    refused_application_kwarg_prefixes=("teacache_",),
-    refused_application_kwargs_reason="one resident shape with standard CFG",
+    refused_application_kwargs=(
+        "shapes",
+        "host_vae",
+        "taef1",
+        "taef1_path",
+        "teacache_speedup",
+        "teacache_calibration",
+        "teacache_calibration_path",
+        "teacache_online_delta_alpha",
+        "teacache_fused",
+    ),
+    refused_application_kwargs_reason=(
+        "one resident shape with standard CFG; of TeaCache, only the fixed teacache_cadence runs"
+    ),
     # No prompt budgets: Diffusers' driver crops its own chat template and glyph text.
     smoke_prompt="a cat walking across a sunlit garden",
     application="difflet.backends.cuda.hunyuan_video_15.application:CudaHunyuanVideo15Application",

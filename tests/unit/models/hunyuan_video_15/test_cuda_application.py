@@ -497,3 +497,184 @@ assert "torch" not in sys.modules
         timeout=30,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+# ------------------------------------------------------------ TeaCache (fixed cadence)
+
+TEACACHE_STEPS = 14  # the controller's window is [5, 9): cadence 2 skips steps 6 and 8
+SKIPPED = (6, 8)
+
+
+def _teacache_generate(root, cache, *, cadence, guidance_scale=6.0, **parallel):
+    """One request through the real driver: the application, the final latents, the timestep
+    of every transformer call this process ran, the scheduler's timesteps and the guided
+    prediction of every step."""
+    from difflet.backends.cuda.hunyuan_video_15.application import CudaHunyuanVideo15Application
+    from difflet.pipeline.parallel_config import DiffletParallelConfig
+
+    app = CudaHunyuanVideo15Application(
+        model_path=str(root),
+        parallel=DiffletParallelConfig(**{"tp_degree": 1, **parallel}),
+        dtype="fp32",
+        shape=dict(height=32, width=32, num_frames=9),
+        device="cpu",
+        teacache_cadence=cadence,
+    )
+    app.transformer.compile(cache)
+    app.transformer.load(cache, skip_warmup=True)
+    app.pipe = _pipeline(app.adapter)
+    app._guider_config = dict(app.pipe.guider.config)
+    calls, guided = [], []
+    app.transformer.module.register_forward_pre_hook(lambda _m, args: calls.append(args[1].item()))
+    step = app.pipe.scheduler.step
+    app.pipe.scheduler.step = lambda pred, *a, **k: (
+        guided.append(pred.clone()) or step(pred, *a, **k)
+    )
+    noise = torch.randn(1, 4, 3, 2, 2, generator=torch.Generator().manual_seed(8))
+    with torch.no_grad():
+        latents = app.generate(
+            "a cat",
+            guidance_scale=guidance_scale,
+            latents=noise,
+            num_inference_steps=TEACACHE_STEPS,
+            output_type="latent",
+        )
+    return app, latents, calls, app.pipe.scheduler.timesteps.tolist(), guided
+
+
+def _scheduled_calls(timesteps, *, skipped, branches):
+    return [t for i, t in enumerate(timesteps) if i not in skipped for _ in range(branches)]
+
+
+@pytest.mark.parametrize("cadence, scale", [(None, 6.0), (2, 6.0), (2, 1.0)])
+def test_hv15_teacache_cadence_skips_the_scheduled_steps_of_every_branch(
+    tmp_path, capsys, cadence, scale
+):
+    from diffusers import HunyuanVideo15Transformer3DModel
+    from difflet.backends.cuda.ops_impl import parallel_mesh
+
+    torch.manual_seed(42)
+    HunyuanVideo15Transformer3DModel(**TINY).save_pretrained(tmp_path / "transformer")
+    parallel_mesh.destroy_parallel_mesh()  # process-global; this process runs at cfg=1
+    app, latents, calls, timesteps, guided = _teacache_generate(
+        tmp_path, tmp_path / "cache", cadence=cadence, guidance_scale=scale
+    )
+    assert (app.adapter.teacache is None) is (cadence is None)
+    assert len(timesteps) == len(guided) == TEACACHE_STEPS
+    # The guider runs the conditional and then the unconditional branch on every full step
+    # (the conditional one alone at guidance 1), and neither on a skipped step.
+    skipped = SKIPPED if cadence else ()
+    assert calls == _scheduled_calls(timesteps, skipped=skipped, branches=1 if scale == 1 else 2)
+    assert torch.isfinite(latents).all()
+    stats = "[teacache] stats: {'full_steps': 12, 'skipped_steps': 2}"
+    assert (stats in capsys.readouterr().out) is (cadence is not None)
+    if cadence:
+        # Each branch extrapolates its own prediction and the guider combines them linearly,
+        # so a skipped step's guided prediction is the extrapolation of the guided ones: the
+        # prediction the Trainium loop caches.
+        torch.testing.assert_close(guided[6], 2 * guided[5] - guided[4])
+        torch.testing.assert_close(guided[8], 2 * guided[7] - guided[6])
+
+
+def test_hv15_teacache_cadence_reaches_the_application():
+    from difflet.models.spec import gpu_model_spec
+    from tests.unit.cli.test_gpu_cli import _orch
+
+    orch = _orch(gpu_model_spec("hunyuan_video_15"), teacache_cadence=2)
+    orch.refuse_unsupported()
+    assert orch.pipeline_kwargs(load=True)["application_kwargs"] == {"teacache_cadence": 2}
+
+
+# The layouts HunyuanVideo 1.5 runs on several GPUs, by process count.
+TEACACHE_LAYOUTS = {
+    2: {
+        "cfg": dict(cfg_parallel_enabled=True),
+        "tp": dict(tp_degree=2),
+        "tp-sp": dict(tp_degree=2, sp_enabled=True),
+        "ulysses": dict(cp_degree=2, cp_mode="ulysses"),
+        "gather_kv": dict(cp_degree=2, cp_mode="gather_kv"),
+    },
+    4: {"tp-cfg": dict(tp_degree=2, cfg_parallel_enabled=True)},
+}
+
+
+def _teacache_worker(rank, root, world):
+    os.environ.update(WORLD_SIZE=str(world), RANK=str(rank), LOCAL_RANK=str(rank))
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{root}/rendezvous",
+        rank=rank,
+        world_size=world,
+        timeout=datetime.timedelta(seconds=120),
+    )
+    from difflet.backends.cuda.hunyuan_video_15 import guidance
+    from difflet.backends.cuda.ops_impl import parallel_mesh
+
+    gathers = []
+    gather = guidance.gather_from_tensor_model_parallel_region_with_dim
+    guidance.gather_from_tensor_model_parallel_region_with_dim = lambda *a, **k: (
+        gathers.append(1) or gather(*a, **k)
+    )
+    try:
+        results = {}
+        for name, layout in TEACACHE_LAYOUTS[world].items():
+            app, latents, calls, timesteps, _ = _teacache_generate(
+                Path(root), Path(root) / f"{name}-{rank}", cadence=2, **layout
+            )
+            # The layout really splits the request over every rank.
+            tp = layout.get("tp_degree", 1)
+            module = app.transformer.module
+            assert app.transformer.config.world_size == world, name
+            assert module.transformer_blocks[0].attn.heads == TINY["num_attention_heads"] // tp
+            assert module.sequence_parallel is layout.get("sp_enabled", False), name
+            assert app.config.cp_degree == layout.get("cp_degree", 1), name
+            results[name] = (calls, timesteps, latents, len(gathers))
+            gathers.clear()
+            parallel_mesh.destroy_parallel_mesh()
+        torch.save(results, Path(root) / f"rank-{rank}.pt")
+    finally:
+        parallel_mesh.destroy_parallel_mesh()
+        dist.destroy_process_group()
+
+
+@pytest.mark.multirank
+@pytest.mark.parametrize("world", sorted(TEACACHE_LAYOUTS))
+def test_hv15_teacache_cadence_skips_the_same_steps_on_every_rank(tmp_path, monkeypatch, world):
+    """Under CFG-parallel, tensor, sequence and context parallelism every rank runs the whole
+    HunyuanVideo15Pipeline loop and the DiT's collectives: the ranks must skip the same steps
+    (else one waits in a collective the other never joins), CFG-parallel must still gather the
+    two branches' predictions on every step, and every rank must end on one process's
+    latents."""
+    if not dist.is_available() or not dist.is_gloo_available():
+        pytest.skip("torch.distributed with gloo is unavailable in this torch build")
+    from diffusers import HunyuanVideo15Transformer3DModel
+    from difflet.backends.cuda.ops_impl import parallel_mesh
+
+    torch.manual_seed(42)
+    HunyuanVideo15Transformer3DModel(**TINY).save_pretrained(tmp_path / "transformer")
+    parallel_mesh.destroy_parallel_mesh()  # process-global; this process runs at cfg=1
+    _, expected, _, _, _ = _teacache_generate(tmp_path, tmp_path / "cache", cadence=2)
+
+    # The ranks bind difflet.ops to the CUDA backend's gloo-capable collectives on their fresh
+    # import, and unpickle _teacache_worker by this module's importlib name
+    # (``unit.models.hunyuan_video_15.test_cuda_application``): put tests/ on their sys.path.
+    monkeypatch.setenv("DIFFLET_BACKEND", "cuda")
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3]))
+    mp.spawn(_teacache_worker, args=(str(tmp_path), world), nprocs=world, join=True)
+    assert not dist.is_initialized()
+
+    ranks = [torch.load(tmp_path / f"rank-{rank}.pt") for rank in range(world)]
+    for name, layout in TEACACHE_LAYOUTS[world].items():
+        cfg_parallel = layout.get("cfg_parallel_enabled", False)
+        calls, timesteps, latents, gathers = ranks[0][name]
+        # Under CFG-parallel each rank runs one branch per step; otherwise both.
+        branches = 1 if cfg_parallel else 2
+        assert calls == _scheduled_calls(timesteps, skipped=SKIPPED, branches=branches), name
+        for rank_calls, _, rank_latents, rank_gathers in (r[name] for r in ranks[1:]):
+            assert rank_calls == calls, name
+            assert torch.equal(rank_latents, latents), name
+            assert rank_gathers == gathers, name
+        assert gathers == (TEACACHE_STEPS if cfg_parallel else 0), name
+        # TP and CP change the order of some sums: equal to rounding, not bit for bit.
+        torch.testing.assert_close(latents, expected, rtol=1e-5, atol=1e-5, msg=name)

@@ -350,6 +350,35 @@ compiled TP2 lands 23.5 and 23.9 dB from compiled one GPU, where one GPU's compi
 are themselves 24.9 and 15.1 dB apart, and under compile TP2 with SP is not bit-identical to TP2
 (Inductor generates kernels per shape).
 
+## Fixed-cadence TeaCache for HunyuanVideo 1.5
+
+`difflet run --teacache-cadence N` for HunyuanVideo 1.5 on four RTX PRO 6000 Server Edition cards
+in `--tp-degree 2 --cfg-parallel`, the layout Trainium recommends for this model: 320×512×61, 50
+steps, guidance 6, torch 2.11.0+cu128, eager unless noted. Each pair ran one after the other with
+the same prompt, seed and settings, `--teacache-cadence 2` against no cache. Inside
+`[5, steps − 5)` every N-th step reuses each guidance branch's last full prediction plus its
+residual instead of running the DiT, so cadence 2 runs 30 of 50 steps, as on Trainium.
+
+| 320×512×61, no cache → cadence 2 | Full / skipped | Denoise | Per full step | Peak allocated per card | Latents cosine, seeds 42 / 0 / 1 |
+|---|---|---|---|---|---|
+| Eager, seeds 42, 0, 1 | 30 / 20 | 17.67–17.84 → 10.60–10.79 s, 0.600–0.605× (0.600× expected) | 1.000× | 30.76 GiB both | 0.894 / 0.961 / 0.974 |
+| Eager, from Trainium native's initial noise | 30 / 20 | 0.599–0.602× | 0.999–1.000× | 30.76 GiB both | 0.935 / 0.981 / 0.983 |
+| `--torch-compile`, seed 42 | 30 / 20 | 17.64 → 10.60 s, 0.601× | 1.003× | 30.73 GiB both | 0.886 |
+
+Every GPU skipped steps 6–44 (even) in every request and printed the same `[teacache] stats`
+counts. The denoise loop shrinks with the steps that run, a full step costs what it did with no
+cache, and the cache adds less than 1 MiB of memory. On Trainium, cadence 2 skips the same 20
+steps (−41% denoise).
+
+The CUDA generator draws different initial noise from Trainium's CPU generator for the same seed,
+so the second row starts from Trainium native's own noise (the fp32 CPU draw rounded to bf16,
+byte-identical to that run's). From there seed 42, with the prompt of Trainium's TeaCache run,
+lands at cosine 0.935 from the no-cache latents, between Trainium's 0.932 (native) and 0.939
+(AOT) in the [HunyuanVideo 1.5 Trainium evidence](hv15-aot-evidence.md#support-matrix). The
+[HunyuanVideo 1.5 guide](hunyuanvideo15-cuda.md#fixed-cadence-teacache) compares the per-branch
+cache with Trainium's cache of the guided prediction on the same GPUs and lists what was not run
+on GPUs.
+
 ## Tensor parallelism: LTX-2
 
 `difflet run --tp-degree 2` (and 4, and `--tp-degree 2 --cfg-parallel`) on four RTX PRO 6000s over
