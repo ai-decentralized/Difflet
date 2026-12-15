@@ -3,6 +3,10 @@
 from difflet.backends.cuda.hunyuan_video.prompt import LLAMA_CROP_START, LLAMA_TEMPLATE, TEXT_SEQ_LEN
 from difflet.models.spec import ModelSpec, PromptBudget
 
+# The probe-free fixed cadence runs around the DiT adapter; the modes that need a calibration
+# file or a per-step signal do not run on the GPU flow.
+_TEACACHE = "(only --teacache-cadence runs here)"
+
 SPEC = ModelSpec(
     model_type="hunyuan_video",
     display_name="HunyuanVideo",
@@ -27,16 +31,16 @@ SPEC = ModelSpec(
     cp_modes=("gather_kv", "ring", "ulysses"),
     refused_cli_flags=(
         ("shapes", "--shapes"),
-        ("teacache_cadence", "--teacache-cadence"),
-        ("teacache_speedup", "--teacache-speedup"),
-        ("teacache_online_delta", "--teacache-online-delta"),
-        ("teacache_calibration", "--teacache-calibration"),
+        ("teacache_speedup", f"--teacache-speedup {_TEACACHE}"),
+        ("teacache_online_delta", f"--teacache-online-delta {_TEACACHE}"),
+        ("teacache_calibration", f"--teacache-calibration {_TEACACHE}"),
         ("host_vae", "--host-vae"),
         ("taef1", "--taef1"),
         ("taef1_path", "--taef1-path"),
     ),
+    forwarded_cli_flags=("torch_compile", "teacache_cadence"),
     refused_serving_options=(
-        ("teacache_speedup", "--teacache-speedup"),
+        ("teacache_speedup", "--teacache-speedup (adaptive TeaCache)"),
         ("host_vae", "--host-vae"),
     ),
     refused_video_fields=(
@@ -46,9 +50,22 @@ SPEC = ModelSpec(
         ("boundary_ratio", "there is one transformer"),
         ("flow_shift", "the scheduler configuration comes from the checkpoint"),
     ),
-    refused_application_kwargs=("shapes", "host_vae", "taef1", "taef1_path", "clip_placement"),
-    refused_application_kwarg_prefixes=("teacache_",),
-    refused_application_kwargs_reason="one resident shape with distilled guidance",
+    refused_application_kwargs=(
+        "shapes",
+        "host_vae",
+        "taef1",
+        "taef1_path",
+        "clip_placement",
+        "teacache_speedup",
+        "teacache_calibration",
+        "teacache_calibration_path",
+        "teacache_online_delta_alpha",
+        "teacache_fused",
+    ),
+    refused_application_kwargs_reason=(
+        "one resident shape with distilled guidance; of TeaCache, only the fixed "
+        "teacache_cadence runs"
+    ),
     prompt_budgets=(
         PromptBudget(
             tokenizer_subdir="tokenizer",

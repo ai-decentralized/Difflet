@@ -393,6 +393,52 @@ Diffusers adapter on a controlled common runtime. The modified compiled control 
 supplementary; an official compiled comparison remains unavailable. See the
 [HunyuanVideo CUDA guide](hunyuanvideo-cuda.md) for methodology and limits.
 
+## Fixed-cadence TeaCache for HunyuanVideo (original)
+
+`--teacache-cadence N` (`difflet run` and the Python API) on one RTX PRO 6000 Blackwell Server
+Edition 96 GB, torch 2.11.0 (CUDA 12.8), Diffusers 0.38.0, checkpoint revision
+`e8c2aaa66fe3742a32c11a6766aecbf07c56e773`, 320×512×61, 50 steps, guidance 6. Each pair ran one
+after the other on the same card with the same prompt, seed and settings, `--teacache-cadence 2`
+against no cache. Inside `[5, steps − 5)` every N-th step reuses the last full step's DiT output
+plus its last change instead of running the DiT, the schedule HunyuanVideo's Trainium loop runs.
+
+| 320×512×61, no cache → cadence 2 | Full / skipped | DiT time per request | Per full step | Peak memory |
+|---|---|---|---|---|
+| eager, seeds 0–3 and 42 | 30 / 20 | 67.4 → 40.4 s, 0.600× (0.600× expected) | 1347 ms, 1.000× | 47.49 GiB, +2 MiB |
+| `--torch-compile`, seed 42 | 30 / 20 | 62.4 → 37.4 s, 0.600× | 1247 ms, 1.000× | 47.49 GiB, +2 MiB |
+
+The DiT ran on exactly the scheduled steps in every request (6, 8, …, 44 skipped), and
+`[teacache] stats` printed 30 full / 20 skipped. A request takes 42.0 s instead of 69.0 s eager;
+a step costs what it did without the cache, and the two cached outputs add 2 MiB.
+
+| Seed | Final-latent cosine / rel-L1 | Video PSNR / mean abs per px |
+|---|---|---|
+| 0 | 0.99893 / 2.43e-2 | 31.3 dB / 0.0076 |
+| 1 | 0.99998 / 5.95e-3 | 45.2 dB / 0.0031 |
+| 2 | 0.99994 / 7.64e-3 | 46.1 dB / 0.0017 |
+| 3 | 0.99910 / 3.75e-2 | 34.6 dB / 0.0080 |
+| 42 (eager and compiled alike) | 0.99590 / 6.48e-2 | 28.8 dB / 0.0167 |
+| 42, from Trainium's initial noise | 0.99767 / 5.26e-2 | 27.8 dB / 0.0186 |
+
+Distances are against the no-cache run from the same seed, on frames in [0, 1]. How far the skipped
+steps move the video depends on the sample. On seed 0, with the tensor-parallel section's prompt, it
+lands 31.3 dB from the no-cache video, where diffusers against itself with its bf16 reduction flag
+flipped lands 37.0 dB apart (25.3–46.0 dB over seeds 0–7).
+
+Seed 42 uses the prompt of Trainium's report (`benchmark/trn2/hunyuan_video_neuron.md`), whose one
+cadence-2 row, on four NeuronCores, has final latents at cosine 0.99984 and rel-L1 1.51e-2 from its
+no-cache run. Started from the same initial noise (Trainium draws it on the CPU), CUDA lands at
+0.99767 and 5.26e-2, further from its no-cache run than Trainium on that sample. Both skip the same
+steps with the same extrapolation; the two chips' no-cache runs already differ in their bf16
+rounding, and Trainium reports only that one seed. On TPU, cadence 2 at 20 steps skipped 5 for
+0.75× at 36.9 dB and 0.0064 per px.
+
+`difflet run --teacache-cadence 2` printed the same counts and wrote its MP4. `--teacache-speedup`,
+`--teacache-calibration` and `--teacache-online-delta` are refused for HunyuanVideo on this backend
+with a message naming the flag, as are `--dp` with TeaCache and `serve --teacache-cadence` on GPUs.
+Not run on GPUs: `--tp-degree 2` (with or without `--sp`) and `--cp-degree 2` with the cache, which
+a two-process CPU test covers (every process skips the same steps and ends on equal latents).
+
 ## Data parallelism for HunyuanVideo 1.0/1.5, LTX-2 and MiniMax-H3
 
 `difflet run --dp 2 --dp-schedule round_robin --requests` ran four requests on two replicas,

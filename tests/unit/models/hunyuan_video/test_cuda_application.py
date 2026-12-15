@@ -1,12 +1,18 @@
-"""The CUDA adapter and application contracts, without encoder downloads."""
+"""The CUDA adapter and application contracts, without encoder downloads.
 
+The two-rank TeaCache test spawns gloo processes that bind ``difflet.ops`` to the CUDA backend's
+ops on the CPU device.
+"""
+
+import os
 from types import SimpleNamespace
 from contextlib import nullcontext
+from pathlib import Path
 
 import pytest
 import torch
 
-from tests.unit.backends.test_cuda_hunyuan_transformer import _component, _inputs
+from tests.unit.backends.test_cuda_hunyuan_transformer import _checkpoint, _component, _inputs
 
 
 def _application(tmp_path):
@@ -306,3 +312,149 @@ def test_the_parallel_config_reaches_the_dit_config(tmp_path):
     app = _build_with_config(tmp_path, DiffletParallelConfig(tp_degree=2, sp_enabled=True))
     assert (app.config.tp_degree, app.config.sp_enabled) == (2, True)
     assert app.transformer.config.tp == 2  # the component's mesh
+
+
+# ------------------------------------------------------------ TeaCache (fixed cadence)
+
+TEACACHE_STEPS = 14  # the controller's window is [5, 9): cadence 2 skips steps 6 and 8
+TEACACHE_SKIPPED = (6, 8)
+
+
+def _teacache_app(root, cache, parallel=None, **kwargs):
+    """The application on a tiny checkpoint, its DiT loaded, inside the real
+    ``HunyuanVideoPipeline``; fixed embeddings stand in for the Llama and CLIP encoders."""
+    from diffusers import FlowMatchEulerDiscreteScheduler, HunyuanVideoPipeline
+
+    from difflet.backends.cuda.hunyuan_video.application import CudaHunyuanVideoApplication
+    from difflet.pipeline.parallel_config import DiffletParallelConfig
+
+    app = CudaHunyuanVideoApplication(
+        model_path=str(root),
+        parallel=parallel or DiffletParallelConfig(tp_degree=1),
+        dtype="fp32",
+        shape=dict(height=32, width=32, num_frames=9),
+        device="cpu",
+        text_seq_len=5,
+        **kwargs,
+    )
+    app.compile(str(cache))
+    app.transformer.load(str(cache), skip_warmup=True)
+    app.pipe = HunyuanVideoPipeline(
+        transformer=app.adapter,
+        text_encoder=None,
+        tokenizer=Tokenizer(),
+        text_encoder_2=None,
+        tokenizer_2=None,
+        vae=None,
+        scheduler=FlowMatchEulerDiscreteScheduler(shift=7.0),
+    )
+    g = torch.Generator().manual_seed(3)
+    embeds = (
+        torch.randn(1, 5, 12, generator=g),
+        torch.randn(1, 8, generator=g),
+        torch.arange(5)[None] < 3,
+    )
+    app.pipe.encode_prompt = lambda **_: embeds
+    return app
+
+
+def _denoise(app):
+    """Generate latents; return the timesteps the DiT ran, the scheduler's, and the latents."""
+    calls = []
+    app.transformer.register_forward_pre_hook(lambda _m, args: calls.append(float(args[1][0])))
+    latents = app.generate(
+        "a cat", num_inference_steps=TEACACHE_STEPS, seed=0, output_type="latent"
+    )
+    return calls, app.pipe.scheduler.timesteps.tolist(), latents
+
+
+@pytest.mark.parametrize("cadence,skipped", [(None, ()), (2, TEACACHE_SKIPPED)])
+def test_teacache_cadence_skips_the_scheduled_dit_steps(tmp_path, capsys, cadence, skipped):
+    _checkpoint(tmp_path)
+    app = _teacache_app(tmp_path, tmp_path / "cache", teacache_cadence=cadence)
+    assert (app.adapter.teacache is None) is (cadence is None)
+    calls, timesteps, latents = _denoise(app)
+    assert len(timesteps) == TEACACHE_STEPS
+    assert calls == [t for i, t in enumerate(timesteps) if i not in skipped]
+    assert latents.shape == (1, 2, 3, 4, 4) and torch.isfinite(latents).all()
+    stats = "[teacache] stats: {'full_steps': 12, 'skipped_steps': 2}"
+    assert (stats in capsys.readouterr().out) is (cadence is not None)
+
+
+# The layouts HunyuanVideo runs on two GPUs: a tensor shard per rank, with and without SP, and
+# half of the video tokens per rank under each context-parallel mode.
+TWO_RANK_LAYOUTS = {
+    "tp": dict(tp_degree=2),
+    "tp-sp": dict(tp_degree=2, sp_enabled=True),
+    "cp-ulysses": dict(tp_degree=1, cp_degree=2, cp_mode="ulysses"),
+    "cp-gather_kv": dict(tp_degree=1, cp_degree=2, cp_mode="gather_kv"),
+}
+# Per rank, the first dual-stream block's attention heads and video tokens (12 in all).
+TWO_RANK_SHARDS = {"tp": (1, 12), "tp-sp": (1, 6), "cp-ulysses": (2, 6), "cp-gather_kv": (2, 6)}
+
+
+def _teacache_rank(rank: int, root: str, work_dir: str) -> None:
+    import datetime
+
+    import torch.distributed as dist
+
+    from difflet.backends.cuda.ops_impl import parallel_mesh as pm
+    from difflet.pipeline.parallel_config import DiffletParallelConfig
+
+    os.environ.update(WORLD_SIZE="2", RANK=str(rank), LOCAL_RANK=str(rank))
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{work_dir}/rendezvous",
+        rank=rank,
+        world_size=2,
+        timeout=datetime.timedelta(seconds=120),
+    )
+    try:
+        results = {}
+        for name, layout in TWO_RANK_LAYOUTS.items():
+            app = _teacache_app(
+                Path(root),
+                Path(work_dir) / f"{name}-{rank}",
+                DiffletParallelConfig(**layout),
+                teacache_cadence=2,
+            )
+            block, tokens = app.transformer.module.transformer_blocks[0], []
+            block.register_forward_pre_hook(lambda _m, args: tokens.append(args[0].shape[1]))
+            calls, timesteps, latents = _denoise(app)
+            results[name] = (calls, timesteps, latents, (block.attn.heads, tokens[0]))
+            pm.destroy_parallel_mesh()
+        torch.save(results, Path(work_dir) / f"rank-{rank}.pt")
+    finally:
+        pm.destroy_parallel_mesh()
+        dist.destroy_process_group()
+
+
+@pytest.mark.multirank
+def test_teacache_cadence_skips_the_same_steps_on_every_rank(tmp_path, monkeypatch):
+    """Under tensor, sequence and context parallelism each rank runs the whole pipeline loop and
+    the DiT's collectives: both ranks must skip the same steps (else one waits in a collective
+    the other never joins) and end on the same latents."""
+    import torch.distributed as dist
+    import torch.multiprocessing as mp
+
+    if not dist.is_available() or not dist.is_gloo_available():
+        pytest.skip("torch.distributed with gloo is unavailable in this torch build")
+    _checkpoint(tmp_path)
+    # The ranks bind difflet.ops to the CUDA backend's gloo-capable collectives on their fresh
+    # import, and unpickle _teacache_rank by this module's importlib name: put tests/ on their
+    # sys.path.
+    monkeypatch.setenv("DIFFLET_BACKEND", "cuda")
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3]))
+    mp.spawn(_teacache_rank, args=(str(tmp_path), str(tmp_path)), nprocs=2, join=True)
+    assert not dist.is_initialized()
+
+    ranks = [torch.load(tmp_path / f"rank-{rank}.pt") for rank in range(2)]
+    for name in TWO_RANK_LAYOUTS:
+        (calls, timesteps, latents, shard), (calls_1, _, latents_1, shard_1) = (
+            result[name] for result in ranks
+        )
+        assert shard == shard_1 == TWO_RANK_SHARDS[name], name
+        assert calls == calls_1, name
+        assert calls == [t for i, t in enumerate(timesteps) if i not in TEACACHE_SKIPPED], name
+        assert torch.equal(latents, latents_1), name

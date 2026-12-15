@@ -34,16 +34,22 @@ single-stream blocks; the token refiner remains eager. In the Python factory, se
 `pipe(prompt=..., num_inference_steps=50, guidance_scale=6, seed=0)` returns CPU FP32
 video in `(B,C,F,H,W)` layout, scaled to `[-1,1]`.
 
+Add `--teacache-cadence 2` (Python: `application_kwargs={"teacache_cadence": 2}`) to skip the
+transformer on a fixed schedule: inside `[5, steps − 5)` every second step reuses the last full
+step's output plus its last change, 20 of the default 50 steps, for 0.60× transformer time. How
+far that moves the video depends on the sample; see the
+[GPU backend results](gpu-backend-results.md#fixed-cadence-teacache-for-hunyuanvideo-original).
+
 Each loaded application has one shape and generates one prompt at a time. Height and
 width must be positive multiples of 16; frames must be positive and `4n+1`. Defaults
 are 320×512×61, 50 steps, guidance 6 and 24 fps. Llama retains up to 256 tokens after
 the reference template crop; longer prompts are refused. CLIP uses the reference
 77-token truncation. The CLI and server share one MP4 encoder.
 
-HunyuanVideo 1.5, image-to-video, negative prompts, CFG-parallel, TeaCache, host VAE, TAEF1 and
-shape buckets are unsupported. `difflet serve` keeps one GPU per replica and refuses
-`--tp-degree` above 1, `--sp` and `--cp-degree`. The resident video service uses one worker, and
-smaller GPUs have not been qualified. `difflet run --dp 2 --requests` ran four requests on two
+HunyuanVideo 1.5, image-to-video, negative prompts, CFG-parallel, adaptive TeaCache, host VAE,
+TAEF1 and shape buckets are unsupported. `difflet serve` keeps one GPU per replica and refuses
+`--tp-degree` above 1, `--sp`, `--cp-degree` and `--teacache-cadence`. The resident video
+service uses one worker, and smaller GPUs have not been qualified. `difflet run --dp 2 --requests` ran four requests on two
 H200 141 GB, each output identical to the same request on one card, with generation 1.98× faster
 than on one card.
 
