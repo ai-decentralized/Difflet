@@ -11,7 +11,9 @@ WAN21 = "Wan-AI/Wan2.1-T2V-14B-Diffusers"
 
 TEXT_SEQ_LEN = 512  # UMT5 tokens (WanPipeline's max_sequence_length)
 
-_TEACACHE = "(TeaCache for Wan)"
+# The probe-free fixed cadence runs on the orchestrator's host-side controller; the modes that
+# need a calibration file or a per-step signal do not run on the GPU flow.
+_TEACACHE = "(only --teacache-cadence runs here)"
 
 SPEC = ModelSpec(
     model_type="wan",
@@ -39,9 +41,9 @@ SPEC = ModelSpec(
     # divide by the degree.
     sequence_token_pixels=16,
     accepts_negative_prompt=True,
+    forwarded_cli_flags=("torch_compile", "teacache_cadence"),
     refused_cli_flags=(
         ("shapes", "--shapes (bucketed request shapes)"),
-        ("teacache_cadence", f"--teacache-cadence {_TEACACHE}"),
         ("teacache_speedup", f"--teacache-speedup {_TEACACHE}"),
         ("teacache_online_delta", f"--teacache-online-delta {_TEACACHE}"),
         ("teacache_calibration", f"--teacache-calibration {_TEACACHE}"),
@@ -50,7 +52,7 @@ SPEC = ModelSpec(
         ("host_vae", "--host-vae (the VAE already runs in-process on the GPU)"),
     ),
     refused_serving_options=(
-        ("teacache_speedup", f"--teacache-speedup {_TEACACHE}"),
+        ("teacache_speedup", "--teacache-speedup (adaptive TeaCache)"),
         ("host_vae", "--host-vae (the VAE already runs on the GPU)"),
     ),
     refused_video_fields=(
@@ -61,9 +63,17 @@ SPEC = ModelSpec(
             "Wan already runs true CFG; use guidance_scale (and guidance_scale_2 on Wan 2.2)",
         ),
     ),
-    refused_application_kwargs=("shapes",),
-    refused_application_kwarg_prefixes=("teacache_",),
-    refused_application_kwargs_reason="one request shape; no TeaCache",
+    refused_application_kwargs=(
+        "shapes",
+        "teacache_speedup",
+        "teacache_calibration",
+        "teacache_calibration_path",
+        "teacache_online_delta_alpha",
+        "teacache_fused",
+    ),
+    refused_application_kwargs_reason=(
+        "one request shape; of TeaCache, only the fixed teacache_cadence runs"
+    ),
     prompt_budgets=(
         PromptBudget(
             tokenizer_subdir="tokenizer",

@@ -29,7 +29,7 @@ Statuses: **PASS** (ran end to end) / **LIMIT** (works with a documented constra
 | CLI matrix (download, compile, generate) | PASS | PASS | PASS | PASS, tensor-equal to `difflet run` |
 | `difflet serve` | PASS; one request at a time, concurrent requests queue in arrival order (queue CPU-tested) | PASS, PNG byte-identical to `difflet run` | PASS, frames bit-identical to `difflet run` in-process; the MP4 writer is not byte-deterministic | PASS, served frames equal the Python path's (MP4 compared through the same encoder) |
 | `--torch-compile` | PASS | PASS | PASS | PASS |
-| `--teacache-cadence N` | PASS | N/A | N/A | N/A |
+| `--teacache-cadence N` | PASS | N/A | PASS, 26 of 40 steps run, 0.65× denoise, same per-step time and memory | PASS, 30 of 50 steps run, 0.60× denoise |
 | `--dp 2 --requests` | PASS, byte-identical | PASS on 2 × A100, byte-identical; NOT MEASURED on two PRO 6000s | PASS, bit-identical | PASS, bit-identical |
 | `serve --dp-degree 2` | PASS | PASS on 2 × A100 | PASS on 2 × H200, frames bit-identical, 1.97× | PASS on 2 × H200, frames bit-identical, 1.99× |
 | `--cfg-parallel` (2 GPUs) | N/A: one pass per step | N/A: guidance-distilled | PASS, bit-identical | PASS, bit-identical |
@@ -509,6 +509,48 @@ gather-KV, against 31.5 ms for one GPU's half of the queries with no exchange. P
 with Ulysses). The K/V hand-off is an all-to-all that sends the whole half to the other GPU: sent
 point to point, each layer's buffers stayed reserved until the communicator's stream reached them,
 about 19 GiB more per card for the same frames and time.
+
+## Fixed-cadence TeaCache for Wan
+
+`--teacache-cadence N` for Wan 2.2 T2V-A14B and Wan 2.1 T2V-14B (`difflet run` and the Python
+API) on one RTX PRO 6000 Server Edition card, torch 2.11.0+cu128, eager unless noted. Each pair ran
+one after the other on the same card with the same prompt, seed and settings, `--teacache-cadence 2`
+against no cache. Inside `[5, steps − 5)` every N-th step (every second at cadence 2) reuses the
+last full step's noise prediction plus its residual instead of running the DiT. On Wan 2.2 the
+switch to the low-noise expert drops the cached residual, so the first skip after it (step 14 of
+40) runs.
+
+| 480×832, no cache → cadence 2 | Full / skipped | Denoise | Per full step | Peak memory | PSNR / cosine / mean abs per px |
+|---|---|---|---|---|---|
+| Wan 2.2, 9 frames, 40 steps, guidance 4.0 / 3.0, seeds 0–2 | 26 / 14 | 0.643–0.651× (0.650× expected) | 0.999–1.001× | 68.44 GiB both | 21.64–25.94 dB / 0.9553–0.9855 / 0.031–0.049 |
+| Wan 2.1, 9 frames, 50 steps, guidance 5.0, seeds 0–2 | 30 / 20 | 0.600–0.602× (0.600×) | 0.998–1.002× | 41.74 GiB both | 19.89–22.37 dB / 0.9519–0.9736 / 0.044–0.063 |
+| Wan 2.2 high-noise expert alone, 9 frames, 20 steps, guidance 1.0, seed 42 | 15 / 5 | 0.751× (0.750×) | 1.000× | 41.74 GiB both | 29.91 dB / 0.9897 / 0.0170 |
+| Wan 2.2 `--torch-compile`, 9 frames, seed 0 | 26 / 14 | 0.649× | 0.998× | 68.44 GiB both | 26.33 dB / 0.9867 / 0.0296 |
+| Wan 2.2, 81 frames, seed 0 | 26 / 14 | 392.3 → 254.6 s, 0.649× | 0.997× | 68.59 GiB both | 26.95 dB / 0.9853 / 0.0220 |
+
+The steps that reach the DiT are exactly the controller's schedule in every request: 6, 8, 10, 12
+and 16–34 even are skipped for Wan 2.2 at 40 steps, 6–44 even for Wan 2.1 at 50 steps and 6–14 even
+at 20 steps. The denoise loop shrinks with the steps that run, a full step costs what it did without
+the cache, and peak memory does not move. Wan 2.2's `[teacache] stats` line counts the low-noise
+expert's steps only (17 full / 10 skipped at 40 steps), because the expert switch resets its
+counters.
+
+Distances are pixel frames in [0, 1] against the no-cache run from the same seed. The third row
+repeats the TPU v5e A/B's setting (the high-noise expert alone through `enable_transformer_2=False`,
+the same prompt, seed and steps). On TPU, cadence 2 skipped the same five steps for the same 0.75×,
+at 31.3 dB and 0.0126 per px. At the model cards' settings the cache skips 14 of 40 and 20 of 50
+steps under CFG. Wan's sampler carries that further, to 19.9–25.9 dB at 9 frames and 27.0 dB at
+81, on the order of Wan's own bf16 noise floor (23.8–28.6 dB for Wan 2.2's seeds 0–2 above,
+a mean of 21.3 dB over Wan 2.1's seeds 0–7 in the tensor-parallel section).
+
+On two cards, `difflet run --teacache-cadence 2` (Wan 2.2, 9 frames, 40 steps, seed 0) gives
+frames bit-identical to one card's with the cache under `--cfg-parallel` and under
+`--cp-degree 2 --cp-mode ulysses`, and every rank prints the same step counts. `--tp-degree 2` skips
+the same steps on both ranks; its frames differ from one card's by 0.026 per px on average, as TP2
+is not bit-identical to one card without the cache either. `--dp` with TeaCache and
+`serve --teacache-cadence` are refused on GPUs for every model; `--teacache-speedup`,
+`--teacache-calibration` and `--teacache-online-delta` are refused for Wan on this backend with a
+message naming the flag.
 
 ## Remaining qualification
 

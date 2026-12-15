@@ -124,8 +124,8 @@ per-model limits below.
 |---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
 | FLUX.1-dev | ✅ image | ✅ image | ✅ | ❌ | ✅ ² | — ¹ | TP, SP ✅ ¹⁴ | ❌ |
 | Qwen-Image | ✅ image | ✅ image ³ | ✅ | ✅ | ✅ | — ⁴ | TP, SP ✅ ¹⁴ | ❌ |
-| Wan 2.2 | ✅ video | ✅ video | ✅ | ❌ | ✅ ⁵ | ✅ ⁶ | TP, SP ✅ ¹⁴, CP ✅ ¹³ | ❌ |
-| Wan 2.1 ¹¹ | ✅ video | ✅ video | ✅ | ❌ | ✅ ⁵ | ✅ ⁶ | TP, SP ✅ ¹⁴, CP ✅ ¹³ | ❌ |
+| Wan 2.2 | ✅ video | ✅ video | ✅ | ✅ | ✅ ⁵ | ✅ ⁶ | TP, SP ✅ ¹⁴, CP ✅ ¹³ | ❌ |
+| Wan 2.1 ¹¹ | ✅ video | ✅ video | ✅ | ✅ | ✅ ⁵ | ✅ ⁶ | TP, SP ✅ ¹⁴, CP ✅ ¹³ | ❌ |
 | HunyuanVideo (original) | ✅ video ⁷ | ✅ video ⁷ | ✅ ⁷ | ❌ | ✅ ⁵ | — ¹ | TP, SP ✅ ¹⁵, CP ✅ ¹³ | ❌ |
 | LTX-2 | ✅ video ⁸ | ✅ video ⁸ | ✅ ⁸ | ❌ | ✅ ⁵ | ✅ ¹² | TP ✅ ¹⁷ | ❌ |
 | HunyuanVideo 1.5 | ✅ video ⁹ | ✅ video ⁹ | ✅ ⁹ | ❌ | ✅ ⁵ | ✅ ⁶ | CP ✅ ¹³, TP, SP ✅ ¹⁶ | ❌ |
