@@ -865,3 +865,10 @@ compiled on reduced and larger workloads. Upstream default native compilation fa
 and is not a qualified performance baseline. Larger warm medians are 20.795/15.026 seconds
 for Difflet and 20.445/15.204 seconds for native. See the [LTX-2 guide](ltx2-cuda.md) for matched
 settings, cold/compile cost, memory, limitations and frontend versus model coverage.
+
+`--teacache-cadence 2` on one RTX PRO 6000 skips exactly the scheduled steps in both profiles,
+eager and compiled: 15 of 40 at 512x768x121 (0.625× transformer time, 43.4 s instead of 69.1 s
+per request) and 5 of 20 at 480x704x49 (0.750×, as on TPU), with the same time per call and
+memory. At the TPU A/B's setting the video lands 38.2 dB from the no-cache one (TPU: 37.9 dB); at
+40 steps and guidance 4 it lands 18.0-28.8 dB away, further than BF16 rounding moves it. See
+the [LTX-2 guide](ltx2-cuda.md#fixed-cadence-teacache).

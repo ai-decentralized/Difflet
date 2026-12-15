@@ -1,7 +1,19 @@
-"""Stock LTX-2 audiovisual pipeline driven by the Difflet GPU transformer."""
+"""Stock LTX-2 audiovisual pipeline driven by the Difflet GPU transformer.
+
+**TeaCache.** ``teacache_cadence`` (``--teacache-cadence N``) is the probe-free fixed cadence of
+the Trainium and TPU loops: inside ``[warmup, steps - cooldown)`` every N-th step reuses the last
+full step's velocity plus its residual, for video and audio alike, instead of running the DiT.
+Both profiles' loops call the DiT through ``Ltx2DiTAdapter``, once per step with guidance's pair
+batched, so the adapter does the skipping (``difflet/backends/gpu/teacache.py``). Each loop
+combines the pair with fixed scales (this application sets no guidance rescale, STG or modality
+guidance), which is linear in the two predictions: extrapolating the pair gives the extrapolated
+guided velocity that the Trainium loop caches. The decision depends on the step index alone, so
+under CFG-parallel and tensor parallelism every rank skips the same steps.
+"""
 
 from __future__ import annotations
 
+import contextlib
 import math
 from dataclasses import dataclass
 from typing import Any
@@ -66,6 +78,17 @@ class CudaLtx2Application(GpuApplication):
         self.frame_rate = kwargs.get("frame_rate", SPEC.default_fps)
         if self.frame_rate != SPEC.default_fps:
             raise ValueError(f"LTX-2 GPU inference requires frame_rate={SPEC.default_fps}")
+        cadence = kwargs.get("teacache_cadence")
+        self.teacache = None
+        if cadence is not None:
+            from difflet.backends.gpu.teacache import CadenceTeaCache
+
+            shape = self.shape
+            self.teacache = CadenceTeaCache(
+                int(cadence),
+                model=self.spec.model_type,
+                shape_label=f"{shape['height']}x{shape['width']}x{shape['num_frames']}",
+            )
         self.pipe = None
         self.adapter = None
 
@@ -96,7 +119,9 @@ class CudaLtx2Application(GpuApplication):
 
         # The adapter requires the loaded component. Passing it to from_pretrained
         # would trigger diffusers' upstream-class check and a duplicate DiT load.
-        self.adapter = Ltx2DiTAdapter(self._require_transformer("load companions"))
+        self.adapter = Ltx2DiTAdapter(
+            self._require_transformer("load companions"), teacache=self.teacache
+        )
         skipped = {"transformer": None}
         if not self.load_text_encoders:
             skipped["text_encoder"] = None
@@ -226,11 +251,45 @@ class CudaLtx2Application(GpuApplication):
                 raise ValueError(f"LTX-2 {name} embeddings require their attention mask")
         self._validate_latents(latents, audio_latents)
         generator = None if seed is None else torch.Generator(device=self.device).manual_seed(seed)
+        # Both loops call the DiT once per inference step.
+        teacache = (
+            contextlib.nullcontext()
+            if self.teacache is None
+            else self.teacache.request(num_inference_steps)
+        )
         if official:
             from difflet.backends.cuda.ltx_2.official import generate
 
-            video, audio = generate(
-                self.pipe,
+            with teacache:
+                video, audio = generate(
+                    self.pipe,
+                    prompt=prompt,
+                    negative_prompt=negative_prompt,
+                    **self.shape,
+                    frame_rate=self.frame_rate,
+                    num_inference_steps=num_inference_steps,
+                    guidance_scale=float(guidance_scale),
+                    generator=generator,
+                    latents=latents,
+                    audio_latents=audio_latents,
+                    prompt_embeds=prompt_embeds,
+                    prompt_attention_mask=prompt_attention_mask,
+                    negative_prompt_embeds=negative_prompt_embeds,
+                    negative_prompt_attention_mask=negative_prompt_attention_mask,
+                    max_sequence_length=self.text_seq_len,
+                    output_type=output_type,
+                    device=self.device,
+                    sigmas=sigmas,
+                )
+            if output_type == "latent":
+                return Ltx2AudioVideoOutput(video_latents=video, audio_latents=audio)
+            return Ltx2AudioVideoOutput(
+                frames=video,
+                audio=audio,
+                sample_rate=int(self.pipe.vocoder.config.output_sampling_rate),
+            )
+        with teacache:
+            out = self.pipe(
                 prompt=prompt,
                 negative_prompt=negative_prompt,
                 **self.shape,
@@ -246,33 +305,7 @@ class CudaLtx2Application(GpuApplication):
                 negative_prompt_attention_mask=negative_prompt_attention_mask,
                 max_sequence_length=self.text_seq_len,
                 output_type=output_type,
-                device=self.device,
-                sigmas=sigmas,
             )
-            if output_type == "latent":
-                return Ltx2AudioVideoOutput(video_latents=video, audio_latents=audio)
-            return Ltx2AudioVideoOutput(
-                frames=video,
-                audio=audio,
-                sample_rate=int(self.pipe.vocoder.config.output_sampling_rate),
-            )
-        out = self.pipe(
-            prompt=prompt,
-            negative_prompt=negative_prompt,
-            **self.shape,
-            frame_rate=self.frame_rate,
-            num_inference_steps=num_inference_steps,
-            guidance_scale=float(guidance_scale),
-            generator=generator,
-            latents=latents,
-            audio_latents=audio_latents,
-            prompt_embeds=prompt_embeds,
-            prompt_attention_mask=prompt_attention_mask,
-            negative_prompt_embeds=negative_prompt_embeds,
-            negative_prompt_attention_mask=negative_prompt_attention_mask,
-            max_sequence_length=self.text_seq_len,
-            output_type=output_type,
-        )
         if output_type == "latent":
             return Ltx2AudioVideoOutput(video_latents=out.frames, audio_latents=out.audio)
         return Ltx2AudioVideoOutput(

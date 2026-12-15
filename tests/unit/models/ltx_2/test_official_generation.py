@@ -542,3 +542,22 @@ def test_cfg_off_keeps_native_video_layout_at_the_transformer_boundary():
     assert first.shape == (1, 2, 2)
     assert first.stride() == (4, 1, 2)
     assert not first.is_contiguous()
+
+
+def test_bf16_profile_skips_the_teacache_cadence_steps_through_the_adapter(tmp_path, capsys):
+    from difflet.backends.cuda.ltx_2.transformer import Ltx2DiTAdapter
+
+    app = _application(tmp_path, generation_profile="ltx_official_bf16", teacache_cadence=2)
+    transformer = app.pipe.transformer
+    module = SimpleNamespace(transformer=transformer, transformer_call=transformer)
+    app.pipe.transformer = Ltx2DiTAdapter(
+        SimpleNamespace(is_loaded=True, module=module), teacache=app.teacache
+    )
+    request = {**_public_request(), "num_inference_steps": 14, "sigmas": None}
+    output = app.generate_audio_video(**request, seed=12)
+    # One joint call per interval; the cadence skips steps 6 and 8 of 14.
+    sigmas = _api().official_sigmas(CONFIG, 14, device="cpu") * 1000
+    ran = [call["sigma"][0].item() for call in transformer.calls]
+    assert ran == [sigmas[i].item() for i in range(14) if i not in (6, 8)]
+    assert "[teacache] stats: {'full_steps': 12, 'skipped_steps': 2}" in capsys.readouterr().out
+    assert torch.isfinite(output.video_latents).all() and torch.isfinite(output.audio_latents).all()

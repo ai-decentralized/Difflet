@@ -8,6 +8,10 @@ from difflet.models.ltx_2.defaults import (
 )
 from difflet.models.spec import ModelSpec, PromptBudget
 
+# The probe-free fixed cadence runs around the DiT adapter; the modes that need a calibration
+# file or a per-step signal do not run on the GPU flow.
+_TEACACHE = "(only --teacache-cadence runs here)"
+
 SPEC = ModelSpec(
     model_type="ltx_2",
     display_name="LTX-2",
@@ -41,16 +45,16 @@ SPEC = ModelSpec(
         ("exec_mode", "--exec-mode (use --torch-compile for the GPU DiT)"),
         ("tp_reduce_dtype", "--tp-reduce-dtype (the GPU's tensor-parallel sums run in BF16)"),
         ("shapes", "--shapes (bucketed request shapes)"),
-        ("teacache_cadence", "--teacache-cadence (TeaCache for LTX-2)"),
-        ("teacache_speedup", "--teacache-speedup (TeaCache for LTX-2)"),
-        ("teacache_online_delta", "--teacache-online-delta (TeaCache for LTX-2)"),
-        ("teacache_calibration", "--teacache-calibration (TeaCache for LTX-2)"),
+        ("teacache_speedup", f"--teacache-speedup {_TEACACHE}"),
+        ("teacache_online_delta", f"--teacache-online-delta {_TEACACHE}"),
+        ("teacache_calibration", f"--teacache-calibration {_TEACACHE}"),
         ("taef1", "--taef1 / --taef1-path (tiny VAE decoder)"),
         ("taef1_path", "--taef1 / --taef1-path (tiny VAE decoder)"),
         ("host_vae", "--host-vae (the VAE already runs in-process on the GPU)"),
     ),
+    forwarded_cli_flags=("torch_compile", "teacache_cadence"),
     refused_serving_options=(
-        ("teacache_speedup", "--teacache-speedup (TeaCache for LTX-2)"),
+        ("teacache_speedup", "--teacache-speedup (adaptive TeaCache)"),
         ("host_vae", "--host-vae (the VAE already runs on the GPU)"),
     ),
     refused_video_fields=(
@@ -59,9 +63,22 @@ SPEC = ModelSpec(
         ("flow_shift", "the scheduler shift is the checkpoint's"),
         ("true_cfg_scale", "LTX-2 already uses true CFG; use guidance_scale"),
     ),
-    refused_application_kwargs=("shapes", "taef1", "taef1_path", "host_vae", "sp_enabled"),
-    refused_application_kwarg_prefixes=("teacache_",),
-    refused_application_kwargs_reason="one resident shape; no TeaCache, TAEF1, host VAE or SP",
+    refused_application_kwargs=(
+        "shapes",
+        "taef1",
+        "taef1_path",
+        "host_vae",
+        "sp_enabled",
+        "teacache_speedup",
+        "teacache_calibration",
+        "teacache_calibration_path",
+        "teacache_online_delta_alpha",
+        "teacache_fused",
+    ),
+    refused_application_kwargs_reason=(
+        "one resident shape; of TeaCache, only the fixed teacache_cadence runs; no TAEF1, host "
+        "VAE or SP"
+    ),
     prompt_budgets=(
         PromptBudget(
             tokenizer_subdir="tokenizer",

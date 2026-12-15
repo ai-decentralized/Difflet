@@ -226,7 +226,7 @@ def test_application_installs_connector_policy_only_for_opt_in_profile(
             return cls(connectors=connector, transformer=None)
 
     monkeypatch.setattr(diffusers, "LTX2Pipeline", Pipeline)
-    monkeypatch.setattr(transformer, "Ltx2DiTAdapter", lambda value: torch.nn.Identity())
+    monkeypatch.setattr(transformer, "Ltx2DiTAdapter", lambda value, teacache: torch.nn.Identity())
     monkeypatch.setattr(m, "configure_official_connectors", lambda value: seen.append(value))
     app = CudaLtx2Application.__new__(CudaLtx2Application)
     torch.nn.Module.__init__(app)
@@ -237,6 +237,7 @@ def test_application_installs_connector_policy_only_for_opt_in_profile(
     app.local_files_only = True
     app.load_text_encoders = False
     app.load_vae = False
+    app.teacache = None
     app._require_transformer = lambda stage: object()
     app.load_companions()
     assert seen == [connector] * expected

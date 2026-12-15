@@ -128,7 +128,7 @@ per-model limits below.
 | Wan 2.2 | ✅ video | ✅ video | ✅ | ✅ | ✅ ⁵ | ✅ ⁶ | TP, SP ✅ ¹⁴, CP ✅ ¹³ | ❌ |
 | Wan 2.1 ¹¹ | ✅ video | ✅ video | ✅ | ✅ | ✅ ⁵ | ✅ ⁶ | TP, SP ✅ ¹⁴, CP ✅ ¹³ | ❌ |
 | HunyuanVideo (original) | ✅ video ⁷ | ✅ video ⁷ | ✅ ⁷ | ✅ | ✅ ⁵ | — ¹ | TP, SP ✅ ¹⁵, CP ✅ ¹³ | ❌ |
-| LTX-2 | ✅ video ⁸ | ✅ video ⁸ | ✅ ⁸ | ❌ | ✅ ⁵ | ✅ ¹² | TP ✅ ¹⁷ | ❌ |
+| LTX-2 | ✅ video ⁸ | ✅ video ⁸ | ✅ ⁸ | ✅ ⁸ | ✅ ⁵ | ✅ ¹² | TP ✅ ¹⁷ | ❌ |
 | HunyuanVideo 1.5 | ✅ video ⁹ | ✅ video ⁹ | ✅ ⁹ | ✅ | ✅ ⁵ | ✅ ⁶ | CP ✅ ¹³, TP, SP ✅ ¹⁶ | ❌ |
 | MiniMax-H3 | ✅ video + audio ¹⁰ | ✅ video + audio ¹⁰ | ✅ | ❌ | ✅ ⁵ | — ¹⁰ | TP ✅ ¹⁸ | ❌ |
 
@@ -159,7 +159,9 @@ TeaCache (adaptive), TAEF1, and `--host-vae` are refused on GPUs for these model
    track; in eager mode on an RTX PRO 6000 their MP4s matched the Python video at 27.2 dB and
    31.7 dB PSNR, and with `--torch-compile` their output is identical to compiled Python's.
    The opt-in profile requires explicit TP=1 and a pre-CUDA startup setting; see
-   the [LTX-2 CUDA guide](docs/verification/ltx2-cuda.md).
+   the [LTX-2 CUDA guide](docs/verification/ltx2-cuda.md). `--teacache-cadence 2` skips 15
+   of the default 40 steps (0.63× transformer time); at guidance 4 the video moves further
+   than BF16 rounding moves it.
 9. Single-GPU BF16 text-to-video for
    `hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v`, separate from the Trainium
    HunyuanVideo 1.5 path. Classifier-free guidance runs both branches in sequence on one GPU,
