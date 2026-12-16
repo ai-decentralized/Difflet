@@ -194,8 +194,10 @@ TeaCache (adaptive), TAEF1, and `--host-vae` are refused on GPUs for these model
    Qwen-Image 1.27× faster at 1024×1024 and 1.42× at 928×1664, and FLUX.1-dev 1.24× faster at
    1024×1024 (`gather_kv`, the faster mode for both image models). Ring runs Wan 2.2 1.89×,
    HunyuanVideo 1.5 1.78×, HunyuanVideo 2.28×, Qwen-Image 1.32× and FLUX.1-dev 1.35× faster (the
-   image models at 1024×1024); its frames and images differ from one GPU's by about as much as one
-   GPU's do when it swaps its SDPA attention kernel for another.
+   image models at 1024×1024). Ring is not bit-identical to one GPU: most seeds differ from one
+   GPU's output by about as much as one GPU's do when it swaps its SDPA attention kernel, and some
+   seeds fall below that, by up to 3.5 dB on HunyuanVideo; the
+   [GPU results](docs/verification/gpu-backend-results.md) and each model's guide list them per seed.
 14. Tensor parallelism: `--tp-degree 2` (or 4, 8) shards FLUX.1-dev's DiT across GPUs under
    `torchrun`, and `--sp` adds Megatron sequence parallelism inside the TP group; `difflet run`
    only. On RTX PRO 6000s over PCIe, output passes the gate relative to diffusers' own bf16 noise

@@ -199,7 +199,8 @@ shape whose image tokens the
 degree does not divide, TP together with `--cp-degree > 1`, or with `--cfg-parallel` for a model
 whose spec does not set `tp_beside_cfg_parallel`, context parallelism for a model whose spec lists
 no `cp_modes` or in a mode it does not list, CP together with `--cfg-parallel`, bucketed
-`--shapes`, TeaCache except Qwen-Image's probe-free `--teacache-cadence`, TAEF1, `--host-vae`.
+`--shapes`, TeaCache other than the probe-free `--teacache-cadence` (which every model but
+MiniMax-H3 runs), TAEF1, `--host-vae`.
 Adding TP for another model means listing its degrees in its `ModelSpec.tp_degrees` (and
 `accepts_sequence_parallel` for SP) and loading its checkpoint through
 `GpuComponent.get_state_dict`, which keeps each rank's shards (Wan's experts and MiniMax-H3's
