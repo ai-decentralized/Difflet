@@ -281,8 +281,7 @@ def _add_cache_flags(p: argparse.ArgumentParser) -> None:
         "--taef1-path",
         default=None,
         metavar="REPO_ID",
-        help="HuggingFace repo id of the tiny VAE (e.g. madebyollin/taef1). "
-        "Implies --taef1.",
+        help="HuggingFace repo id of the tiny VAE (e.g. madebyollin/taef1). " "Implies --taef1.",
     )
 
 
@@ -562,16 +561,18 @@ ATTENTION_CHOICES = ("cte", "const-max", "mx_attention")
 #: The env var the neuron attention and the models read for --attention const-max.
 CONSTMAX_ENV = "DIFFLET_EXP_ATTN_CONSTMAX"
 #: Models with committed const-max tables (one per DiT; Wan: one per expert).
-CONSTMAX_MODELS = frozenset({
-    "black-forest-labs/FLUX.1-dev",
-    "Qwen/Qwen-Image",
-    "Lightricks/LTX-2",
-    "Wan-AI/Wan2.1-T2V-14B-Diffusers",
-    "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
-    "hunyuanvideo-community/HunyuanVideo",
-    "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v",
-    "MiniMaxAI/MiniMax-H3",
-})
+CONSTMAX_MODELS = frozenset(
+    {
+        "black-forest-labs/FLUX.1-dev",
+        "Qwen/Qwen-Image",
+        "Lightricks/LTX-2",
+        "Wan-AI/Wan2.1-T2V-14B-Diffusers",
+        "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+        "hunyuanvideo-community/HunyuanVideo",
+        "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v",
+        "MiniMaxAI/MiniMax-H3",
+    }
+)
 
 
 def _add_backend_flags(p: argparse.ArgumentParser) -> None:
@@ -683,18 +684,27 @@ def _apply_backend_flags(args: argparse.Namespace) -> None:
     attention = getattr(args, "attention", None)
     if attention == "const-max":
         if (backend or os.environ.get("DIFFLET_BACKEND")) != "neuron":
-            print("Error: --attention const-max runs on the neuron backend only "
-                  "(pass --backend neuron).", file=sys.stderr)
+            print(
+                "Error: --attention const-max runs on the neuron backend only "
+                "(pass --backend neuron).",
+                file=sys.stderr,
+            )
             raise SystemExit(2)
         if model_id not in CONSTMAX_MODELS:
-            print(f"Error: --attention const-max has no const-max table for {model_id!r}; "
-                  f"models with one: {', '.join(sorted(CONSTMAX_MODELS))}.", file=sys.stderr)
+            print(
+                f"Error: --attention const-max has no const-max table for {model_id!r}; "
+                f"models with one: {', '.join(sorted(CONSTMAX_MODELS))}.",
+                file=sys.stderr,
+            )
             raise SystemExit(2)
     if attention == "mx_attention" and (backend or os.environ.get("DIFFLET_BACKEND")) != "neuron":
         # Its other refusals (trn3 and compile mode, a model with MXFP8 target layers, no ring or
         # Ulysses CP) are validate_quant's, beside --quant's.
-        print("Error: --attention mx_attention runs on the neuron backend only "
-              "(pass --backend neuron).", file=sys.stderr)
+        print(
+            "Error: --attention mx_attention runs on the neuron backend only "
+            "(pass --backend neuron).",
+            file=sys.stderr,
+        )
         raise SystemExit(2)
     if backend is not None:
         os.environ["DIFFLET_BACKEND"] = backend
@@ -724,8 +734,10 @@ def _apply_cp_kernel(args: argparse.Namespace) -> None:
     if kernel is None:
         return
     if (getattr(args, "backend", None) or os.environ.get("DIFFLET_BACKEND")) != "neuron":
-        print("Error: --cp-kernel runs on the neuron backend only (pass --backend neuron).",
-              file=sys.stderr)
+        print(
+            "Error: --cp-kernel runs on the neuron backend only (pass --backend neuron).",
+            file=sys.stderr,
+        )
         raise SystemExit(2)
     try:
         switches = cp_kernel_switches(
@@ -756,16 +768,20 @@ _TPU_CLI_UNSUPPORTED = (
 )
 
 
-def _refuse_tpu_cli(args: argparse.Namespace) -> None:
-    """Exit 2 with an explanation when compile/generate/run is asked of the tpu backend.
+_FURIOSA_CLI_UNSUPPORTED = (
+    "Error: 'difflet {command}' is not supported on the furiosa backend.\n"
+    "  Use resident serving instead:\n"
+    "    DIFFLET_BACKEND=furiosa difflet serve --model-id {model_id}"
+)
 
-    Only the tpu backend is refused; every other backend keeps its path.
-    """
-    if _lookup_backend(None).name != "tpu":
-        return
-    print(_TPU_CLI_UNSUPPORTED.format(command=args.command, model_id=args.model_id),
-          file=sys.stderr)
-    raise SystemExit(2)
+
+def _refuse_cli(args: argparse.Namespace) -> None:
+    """Exit 2 when compile/generate/run is asked of a backend that only runs ``difflet serve``."""
+    messages = {"tpu": _TPU_CLI_UNSUPPORTED, "furiosa": _FURIOSA_CLI_UNSUPPORTED}
+    template = messages.get(_lookup_backend(None).name)
+    if template is not None:
+        print(template.format(command=args.command, model_id=args.model_id), file=sys.stderr)
+        raise SystemExit(2)
 
 
 def _lookup_backend(name: str | None):
@@ -831,8 +847,8 @@ def _add_serve_flags(p: argparse.ArgumentParser) -> None:
         default=1,
         metavar="N",
         help=(
-            "Resident replicas of the model, one GPU each; requests go to the least loaded "
-            "(CUDA backend only; default: 1)"
+            "Resident replicas of the model, one device/group each; requests go to the least "
+            "loaded (CUDA and Furiosa backends; default: 1)"
         ),
     )
     p.add_argument(
@@ -1211,7 +1227,9 @@ def _validate_keyframes(args: argparse.Namespace) -> None:
     """--first-frame / --last-frame only for models whose serving metadata declares
     ``input_keyframes`` (the flag the Videos API reads too); every other model refuses the
     flags rather than ignoring them."""
-    frames = [f for f in (getattr(args, "first_frame", None), getattr(args, "last_frame", None)) if f]
+    frames = [
+        f for f in (getattr(args, "first_frame", None), getattr(args, "last_frame", None)) if f
+    ]
     if not frames:
         return
     from difflet.serving.model_registry import model_accepts_keyframes
@@ -1234,7 +1252,9 @@ def _validate_cfg_parallel(args: argparse.Namespace) -> None:
         return
     from difflet.pipeline.parallel_config import cfg_cp_composable
 
-    if (getattr(args, "cp_degree", 1) or 1) > 1 and not cfg_cp_composable(getattr(args, "backend", None)):
+    if (getattr(args, "cp_degree", 1) or 1) > 1 and not cfg_cp_composable(
+        getattr(args, "backend", None)
+    ):
         print(
             "Error: --cfg-parallel and --cp-degree>1 are mutually exclusive on this backend "
             "(both consume the data-parallel lanes; they compose on --backend neuron).",
@@ -1593,7 +1613,7 @@ def check_command_args(args: argparse.Namespace) -> None:
 
     if args.command in ("compile", "generate", "run"):
         _apply_backend_flags(args)
-        _refuse_tpu_cli(args)
+        _refuse_cli(args)
         _validate_cfg_parallel(args)
         _validate_sp(args)
         _validate_taef1(args)
@@ -1659,8 +1679,11 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     check_command_args(args)
-    if (args.command in ("compile", "generate", "run") and envs.DIFFLET_BACKEND
-            and _lookup_backend(None).name == "neuron"):
+    if (
+        args.command in ("compile", "generate", "run")
+        and envs.DIFFLET_BACKEND
+        and _lookup_backend(None).name == "neuron"
+    ):
         # Autoload imports torch_neuronx (seconds) into every process that imports torch: this
         # driver and the torchrun agents never touch the device, and each rank imports it in
         # NeuronBackend.prepare_runtime. Set before this process first imports torch.

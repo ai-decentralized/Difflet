@@ -42,14 +42,12 @@ def resolve_serving_model(options: ServeOptions) -> ResolvedServingModel:
     if current_backend() == "tpu":
         entry.require_backend("tpu")
     from difflet.platforms import current_platform
+    from difflet.serving.errors import feature_not_supported
 
     tp_degree = options.tp_degree
     platform = current_platform()
     on_gpu = platform.capabilities.flow == "gpu"
     normalized = options.model_id.rstrip("/")
-    # The GPU flow's refusals are DiffletServingErrors, so `difflet serve` exits with the
-    # message.
-    from difflet.serving.errors import feature_not_supported
 
     if on_gpu:
         # A GPU-flow model's serving metadata comes from its GPU spec.
@@ -67,6 +65,18 @@ def resolve_serving_model(options: ServeOptions) -> ResolvedServingModel:
                 "--teacache-calibration without --teacache-speedup is ignored by resident "
                 f"serving; on the {platform.display_name} backend TeaCache is a `difflet run` "
                 "option (Qwen-Image's fixed cadence) and not served — drop the flag"
+            )
+    elif (platform_metadata := platform.serving_metadata(entry.name, options.model_id)) is not None:
+        metadata = platform_metadata
+        if normalized not in metadata.checkpoint_ids:
+            allowed = ", ".join(metadata.checkpoint_ids)
+            raise feature_not_supported(
+                f"checkpoint {options.model_id!r} is not served on the "
+                f"{platform.display_name} backend yet; served for {entry.name}: {allowed}"
+            )
+        if options.teacache_calibration and options.teacache_speedup is None:
+            raise feature_not_supported(
+                "--teacache-calibration requires --teacache-speedup for adaptive TeaCache"
             )
     else:
         try:
@@ -119,6 +129,7 @@ def resolve_serving_model(options: ServeOptions) -> ResolvedServingModel:
         teacache_online_delta=options.teacache_online_delta,
         teacache_speedup=options.teacache_speedup,
         teacache_calibration=options.teacache_calibration,
+        teacache_modes=metadata.teacache_modes,
         torch_compile=bool(getattr(options, "torch_compile", False)),
         attention=getattr(options, "attention", None),
         cp_kernel=getattr(options, "cp_kernel", None),
@@ -155,24 +166,26 @@ def _visible_gpu_count(platform) -> int:
 
 
 def _refuse_unsupported_replicas(dp_degree: int, platform) -> None:
-    """``--dp-degree N > 1`` is the GPU flow's one-worker-per-GPU replica set, refused
-    before any snapshot resolution elsewhere, and on a GPU platform when N exceeds the visible
-    GPUs."""
+    """``--dp-degree N > 1``: one resident replica per visible device or device group on platforms
+    that expose ``visible_devices_var``; refused before any snapshot resolution elsewhere."""
     if dp_degree <= 1:
         return
     from difflet.serving.errors import feature_not_supported
 
-    if platform.capabilities.flow != "gpu":
+    if "dp" not in platform.capabilities.parallel_modes or platform.visible_devices_var is None:
         raise feature_not_supported(
             f"--dp-degree {dp_degree}: data-parallel serving replicas (one resident worker "
             f"per GPU) exist on GPU backends only; the {platform.name} "
             "backend serves one resident worker"
         )
-    count = _visible_gpu_count(platform)
+    try:
+        count = _visible_gpu_count(platform)
+    except ValueError as exc:
+        raise feature_not_supported(str(exc)) from exc
     if dp_degree > count:
         raise feature_not_supported(
-            f"--dp-degree {dp_degree} exceeds the {count} visible GPU(s) "
-            f"({platform.visible_devices_var}); one resident replica needs one GPU"
+            f"--dp-degree {dp_degree} exceeds the {count} visible "
+            f"{platform.capabilities.device_unit} ({platform.visible_devices_var})"
         )
 
 

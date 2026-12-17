@@ -25,7 +25,8 @@ class PlatformCapabilities:
     single_process_multi_core: bool
     supports_torchrun_mpmd: bool
     #: Which application, CLI and serving path the platform runs: ``"neuron"`` (staged NEFFs),
-    #: ``"tpu"``, ``"gpu"`` (the generic eager flow in ``difflet.backends.gpu``) or ``"cpu"``.
+    #: ``"tpu"``, ``"gpu"`` (the generic eager flow in ``difflet.backends.gpu``), ``"cpu"``
+    #: or ``"furiosa"``.
     flow: str = "neuron"
     #: The parallel modes this platform implements.
     parallel_modes: frozenset[str] = PARALLEL_MODES
@@ -42,6 +43,8 @@ class Platform:
     #: The name users see in messages ("CUDA", "Trainium").
     display_name: str = ""
     capabilities: PlatformCapabilities
+    #: The environment variable that restricts a process to some of the host's devices.
+    visible_devices_var: str | None = None
 
     @classmethod
     def detect(cls) -> bool:
@@ -51,6 +54,15 @@ class Platform:
 
     def prepare_runtime(self, parallel) -> None:
         """Initialize runtime state before application construction."""
+
+    def device_count(self) -> int | None:
+        """Number of allocatable devices or device groups visible to this process, if known."""
+        return None
+
+    def serving_metadata(self, entry_name: str, model_id: str) -> Any | None:
+        """Platform-specific ``ServingModelMetadata``, or ``None`` for default lookup."""
+        del entry_name, model_id
+        return None
 
     def resolve_load_rank_range(
         self,

@@ -10,6 +10,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from difflet.common.registry.base import TeaCacheMode
 from difflet.pipeline.parallel_config import DiffletParallelConfig, cp_kernel_switches
 from difflet.registry import ModelEntry
 from difflet.serving.errors import invalid_extra_body
@@ -243,6 +244,7 @@ def build_serving_profile(
     teacache_online_delta: float | None,
     teacache_speedup: float | None,
     teacache_calibration: str | None,
+    teacache_modes: frozenset[TeaCacheMode] = frozenset(),
     torch_compile: bool = False,
     attention: str | None = None,
     cp_kernel: str | None = None,
@@ -281,8 +283,13 @@ def build_serving_profile(
         teacache_cadence=teacache_cadence,
         teacache_online_delta=teacache_online_delta,
         teacache_speedup=teacache_speedup,
+        teacache_modes=teacache_modes,
     )
-    if output_modality == "video" and teacache_speedup is not None:
+    if (
+        output_modality == "video"
+        and teacache_speedup is not None
+        and "adaptive" not in teacache_modes
+    ):
         raise invalid_extra_body("resident video serving does not yet expose adaptive TeaCache.")
     canonical_shapes = None
     if shapes:
@@ -523,6 +530,7 @@ def _validate_probe_free_teacache(
     teacache_cadence: int | None,
     teacache_online_delta: float | None,
     teacache_speedup: float | None,
+    teacache_modes: frozenset[TeaCacheMode] = frozenset(),
 ) -> None:
     """Check the probe-free TeaCache flags (`--teacache-cadence` / `--teacache-online-delta`).
 
@@ -538,8 +546,13 @@ def _validate_probe_free_teacache(
     """
     from difflet.backends.registry import current_backend
 
-    if (teacache_cadence is not None or teacache_online_delta is not None) and (
-        current_backend() not in _PROBE_FREE_TEACACHE_SERVING_BACKENDS
+    metadata_allows = (teacache_cadence is not None and "cadence" in teacache_modes) or (
+        teacache_online_delta is not None and "online" in teacache_modes
+    )
+    if (
+        (teacache_cadence is not None or teacache_online_delta is not None)
+        and not metadata_allows
+        and current_backend() not in _PROBE_FREE_TEACACHE_SERVING_BACKENDS
     ):
         raise invalid_extra_body(
             "resident serving does not yet implement --teacache-cadence or "
@@ -560,9 +573,8 @@ def _validate_probe_free_teacache(
         raise invalid_extra_body(f"{active[0]} and {active[1]} are mutually exclusive.")
     if teacache_cadence is None and teacache_online_delta is None:
         return
-    supported_models = _PROBE_FREE_TEACACHE_SERVING_MODELS
-    if model_type not in supported_models:
-        supported = ", ".join(sorted(supported_models))
+    if not metadata_allows and model_type not in _PROBE_FREE_TEACACHE_SERVING_MODELS:
+        supported = ", ".join(sorted(_PROBE_FREE_TEACACHE_SERVING_MODELS))
         raise invalid_extra_body(
             "--teacache-cadence / --teacache-online-delta are implemented for "
             f"{supported} serving only (got model type {model_type!r}); use adaptive "

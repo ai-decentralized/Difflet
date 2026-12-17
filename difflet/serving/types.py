@@ -20,7 +20,7 @@ OutputModality = Literal["image", "video"]
 ServingPlacement = Literal["host", "neuron"]
 StageRole = Literal["prompt_encoder", "denoiser", "decoder", "pipeline"]
 StageKind = Literal["extracted", "opaque_pipeline"]
-StagePlacement = Literal["host", "neuron", "hybrid", "tpu", "cuda", "neuron_native"]
+StagePlacement = Literal["host", "neuron", "hybrid", "tpu", "cuda", "neuron_native", "furiosa"]
 
 
 @dataclass(frozen=True)
@@ -118,13 +118,14 @@ class StageRuntimeSpec:
                     "allocation, topology, or compiled artifact"
                 )
             return
-        if self.placement in {"tpu", "cuda", "neuron_native"}:
+        if self.placement in {"tpu", "cuda", "neuron_native", "furiosa"}:
             # On an accelerator like a neuron stage, but without a compiled
             # artifact: the TPU and CUDA backends execute the graph eagerly, and the
             # torch-native neuron backend compiles into its own NEFF cache at load.
             # Requiring one here would be requiring a file that is never
             # produced, and loosening the neuron rule instead would drop a
-            # real invariant.
+            # real invariant. Furiosa runs its own compiled engine runtime without
+            # a Difflet compile artifact.
             if self.allocation_id is None or self.topology is None:
                 raise ValueError(
                     f"{self.placement} stage {self.stage_id!r} requires allocation and topology"
