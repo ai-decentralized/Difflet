@@ -9,7 +9,8 @@ slice of a sharded tensor (at tp=1 every rank's slice is the whole tensor). Unde
 ``torchrun`` with ``--tp-degree N`` the modeling's Megatron layers split every block's
 attention heads and MLP columns across the TP group and sum the row-parallel projections over
 it; ``--sp`` also splits both streams' tokens across the group between the projections
-(``modeling_qwen``'s SP fork).
+(``modeling_qwen``'s SP fork). In eager mode on one CUDA device a bf16 DiT's blocks then run
+``fused_block.py``'s forward (``apply_load_time_swaps``).
 """
 
 from __future__ import annotations
@@ -137,6 +138,23 @@ class CudaQwenImageTransformerApplication(GpuComponent):
             dtype=self.dit_config.torch_dtype,
             strict=True,
         )
+
+    def apply_load_time_swaps(self, module: torch.nn.Module) -> None:
+        # Eager bf16 on one CUDA device: each block's q/k norms, rotary, modulations and gated
+        # residuals as fused Triton kernels, bit-identical to the modeling (``fused_block.py``).
+        # Under compile inductor fuses them itself; TP, SP and CP keep the modeling's forward.
+        mesh = self.config
+        if (
+            self.torch_compile
+            or self.device.type != "cuda"
+            or self.dtype != torch.bfloat16
+            or mesh.tp != 1
+            or mesh.cp != 1
+        ):
+            return
+        from difflet.backends.cuda.qwen_image.fused_block import fuse_blocks
+
+        fuse_blocks(module.transformer)
 
     def repeated_blocks(self, module: torch.nn.Module) -> list[torch.nn.ModuleList]:
         # Each block is compiled on its own: one graph reused 60x, and the prompt trim's host
