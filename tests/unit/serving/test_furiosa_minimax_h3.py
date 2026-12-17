@@ -317,3 +317,43 @@ def _video_request(
         output_format="mp4",
         video=video,
     )
+
+
+@pytest.mark.parametrize(
+    ("limits", "expected_soft", "expected_set", "logged"),
+    [
+        ((1024, 1048576), 65536, (65536, 1048576), False),  # raised to the target
+        ((1024, -1), 65536, (65536, -1), False),  # unlimited hard limit
+        ((1024, 4096), 4096, (4096, 4096), True),  # capped by the hard limit, reported
+        ((65536, 1048576), 65536, None, False),  # already enough
+        ((-1, -1), -1, None, False),  # unlimited
+    ],
+)
+def test_raise_open_file_limit(monkeypatch, limits, expected_soft, expected_set, logged):
+    import resource
+
+    calls: list[tuple[int, int]] = []
+    messages: list[str] = []
+    monkeypatch.setattr(resource, "RLIM_INFINITY", -1)
+    monkeypatch.setattr(resource, "getrlimit", lambda _which: limits)
+    monkeypatch.setattr(resource, "setrlimit", lambda _which, value: calls.append(value))
+
+    assert furiosa.raise_open_file_limit(messages.append) == expected_soft
+    assert calls == ([expected_set] if expected_set else [])
+    assert bool(messages) is logged
+    if logged:
+        assert "open-file limit is 4096" in messages[0] and "65536" in messages[0]
+
+
+def test_raise_open_file_limit_survives_a_refused_change(monkeypatch):
+    import resource
+
+    def refuse(_which, _value):
+        raise ValueError("not allowed")
+
+    messages: list[str] = []
+    monkeypatch.setattr(resource, "getrlimit", lambda _which: (1024, 1048576))
+    monkeypatch.setattr(resource, "setrlimit", refuse)
+
+    assert furiosa.raise_open_file_limit(messages.append) == 1024
+    assert len(messages) == 1

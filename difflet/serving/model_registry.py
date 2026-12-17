@@ -175,8 +175,8 @@ def _refuse_unsupported_replicas(dp_degree: int, platform) -> None:
     if "dp" not in platform.capabilities.parallel_modes or platform.visible_devices_var is None:
         raise feature_not_supported(
             f"--dp-degree {dp_degree}: data-parallel serving replicas (one resident worker "
-            f"per GPU) exist on GPU backends only; the {platform.name} "
-            "backend serves one resident worker"
+            f"per device or device group) exist on the GPU and Furiosa backends only; the "
+            f"{platform.name} backend serves one resident worker"
         )
     try:
         count = _visible_gpu_count(platform)
