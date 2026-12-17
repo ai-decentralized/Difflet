@@ -68,7 +68,7 @@ def _cli_main():
 def test_registry_available_backends_sorted():
     from difflet.backends.registry import available_backends
 
-    assert available_backends() == ("cpu", "cuda", "neuron", "rocm", "tpu", "trainium")
+    assert available_backends() == ("cpu", "cuda", "furiosa", "neuron", "rocm", "tpu", "trainium")
 
 
 # ------------------------------------------------------------ DiffletPipeline
@@ -888,7 +888,7 @@ def test_main_unknown_ambient_backend_exits_2(monkeypatch, capsys, tmp_path, exe
     assert exc.value.code == 2
     assert capsys.readouterr().err.strip() == (
         "Error: unknown Difflet backend 'no-such-backend'; known backends: "
-        "cpu, cuda, neuron, rocm, tpu, trainium (DIFFLET_BACKEND)."
+        "cpu, cuda, furiosa, neuron, rocm, tpu, trainium (DIFFLET_BACKEND)."
     )
     assert built == []
     assert "DIFFLET_EXEC_MODE" not in os.environ

@@ -64,6 +64,7 @@ Three entry points share one engine:
 | AWS Trainium2 (AOT) | `trainium` | ✅ Supported | All [supported models](#supported-models) | TP, CP, SP, CFG-parallel, DP | [Trainium features](#trainium) |
 | AWS Trainium2 / Trainium3 (native PyTorch) | `neuron` | ✅ Supported | FLUX.1-dev, Qwen-Image, Wan 2.1/2.2, HunyuanVideo 1.0/1.5, LTX-2 | TP, CP, SP, CFG-parallel, DP; FP8 (`--quant mxfp8`) on Trainium3 | [Native backend results](docs/verification/neuron-backend-results.md) |
 | Cloud TPU | `tpu` | 🧪 Experimental | FLUX.1-dev, Qwen-Image, Wan, HunyuanVideo, LTX-2 (`difflet serve` and the benchmark runners) | TP | [v5e benchmarks](benchmark/v5e/RESULTS.md) |
+| Furiosa RNGD | `furiosa` | 🧪 Experimental | MiniMax-H3 text-to-video | TP, DP | [RNGD features](#furiosa-rngd) |
 | AMD ROCm | `rocm` | Planned | — | — | — |
 
 Without `DIFFLET_BACKEND` (or `--backend`), Difflet picks the backend it detects on the host. It
@@ -366,6 +367,25 @@ reference for all seven models).
 18. Native backend (`DIFFLET_BACKEND=neuron`) only. `difflet serve` runs the CLI's encode, transformer and vae stages in one resident process per rank: the Qwen2.5-VL/ByT5 encoders on rank 0's host, the DiT on every rank, the VAE's tiles decoded across all the ranks (bit-identical to one core; on a cold cache rank 0 first builds the decoder's kernels on its own core). Default `--tp-degree 2 --cfg-parallel` at 480×848×121 on one trn3 device; `--attention const-max` and `--teacache-cadence 2` are served, `--quant mxfp8` is not (no default MXFP8 target table).
 
 Context parallelism (`--cp-degree > 1`) and CFG-parallel both consume the data-parallel lanes, so they are mutually exclusive, except for HunyuanVideo-1.5 on the native `--backend neuron` path, which runs `--tp-degree 2 --cfg-parallel --cp-degree 2` on 8 cores; each is mutually exclusive with `--sp`. `world_size = dp × (2 if cfg-parallel else 1) × cp_degree × tp_degree`; `--sp` leaves it unchanged. `difflet plan --model-id <id>` lists the combinations your host can run.
+
+### Furiosa RNGD
+
+`DIFFLET_BACKEND=furiosa` runs resident `difflet serve` workers over `furiosa-opt-engine` from
+[furiosa-opt-models](https://github.com/furiosa-ai/furiosa-opt-models) (four chips per replica,
+scaled with `--dp-degree` across `FURIOSA_VISIBLE_CHIPS`, with adaptive and probe-free TeaCache).
+
+```bash
+CARGO=cargo-furiosa-opt uv pip install --torch-backend cpu -e '.[furiosa]'
+DIFFLET_BACKEND=furiosa FURIOSA_VISIBLE_CHIPS=0,1,2,3 difflet serve \
+  --model-id MiniMaxAI/MiniMax-H3 --tp-degree 4 --request-timeout 1800
+```
+
+Raise `--request-timeout` above the 300 s default for uncached or long-prompt requests. Adaptive
+TeaCache (`--teacache-speedup` with `--teacache-calibration`) takes a
+`difflet-m9-teacache-calibration-v1` JSON (`model: "minimax_h3"`, `shape_label: "768x1344"`,
+`accumulate: true`) whose `num_steps` matches the request's DiT call count
+(`num_inference_steps - 1`, e.g. `50` for 51 scheduler grid points). Requests with another DiT
+call count run uncached.
 
 ## Quick start
 
@@ -727,12 +747,12 @@ paths, and stage core counts are in [docs/cli-staged-commands.md](docs/cli-stage
 | `--sp` | compile, generate, run, serve | Megatron-style sequence parallelism over the TP group (Flux, Qwen-Image, Wan, HunyuanVideo, HunyuanVideo 1.5) |
 | `--dp N` | compile, generate, run | Data-parallel replicas; a router spreads requests across them |
 | `--dp-schedule {round_robin,least_loaded}` | compile, generate, run | Request-to-replica schedule for `--dp > 1` |
-| `--dp-degree N` | serve | CUDA backend only: resident replicas, one GPU each; requests go to the least loaded |
+| `--dp-degree N` | serve | CUDA and Furiosa backends: resident replicas, one device or four-chip group each; requests go to the least loaded |
 | `--mode {latency,throughput,mixed}` | compile, generate, run | Preset that picks `dp`, `cfg`, and `cp` for the model class |
 | `--total-cores N` | compile, generate, run | Core budget for validation (default: `NEURON_RT_NUM_CORES`) |
 | `--height/--width/--num-frames` | compile, generate, run, serve | Output shape (default: the model's registry shape) |
 | `--shapes HxWxF[,...]` | compile, generate, run, serve | Compile or serve several shapes from one bucketed artifact |
-| `--teacache-cadence N` | generate, run, serve | Skip every N-th denoise step, N >= 2 (serve: TPU and the native neuron backend) |
+| `--teacache-cadence N` | generate, run, serve | Skip every N-th denoise step, N >= 2 (serve: TPU, native neuron, and Furiosa backends) |
 | `--teacache-speedup F`, `--teacache-calibration PATH` | generate, run, serve | Adaptive TeaCache target and calibration file |
 | `--teacache-online-delta ALPHA` | generate, run, serve | Probe-free online-delta TeaCache (serve: as `--teacache-cadence`) |
 | `--torch-compile` | generate, run, serve | CUDA backend only: `torch.compile` the DiT blocks (eager is the default) |

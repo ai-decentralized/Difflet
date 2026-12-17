@@ -76,6 +76,13 @@ ltx2-cuda = [
     "transformers==5.20.1",
     "hf_transfer",
 ]
+# Furiosa RNGD serving runtime; furiosa-opt-engine is pre-release and not yet
+# published to PyPI, so pin it to a known-good commit until a wheel release exists.
+furiosa = [
+    "furiosa-opt-engine @ git+https://github.com/furiosa-ai/furiosa-opt-models.git@e0adbe930f19bacda916f06a6871117e02c4c341#subdirectory=crates/furiosa-opt-engine",
+    "numpy>=1.26",
+    "torch>=2.4",
+]
 dev = [
     "difflet-diffusion[test]",
     "black==26.1.0",

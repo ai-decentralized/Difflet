@@ -442,7 +442,8 @@ def _register_builtin_minimax_h3() -> None:
         # (difflet/serving/models/minimax_h3.py over backends/neuron/minimax_h3/resident.py);
         # neither goes through application_factory, which builds the Trainium application.
         # cuda: the generic GPU flow (difflet/backends/cuda/minimax_h3/spec.py).
-        backends=("trainium", "neuron", "cuda"),
+        # furiosa: resident serving (difflet/backends/furiosa/serving.py).
+        backends=("trainium", "neuron", "cuda", "furiosa"),
         # The repository also contains the Ref2VA transformer and the original
         # FL2VA/Ref2VA checkpoints.  The first Difflet path is the root-level
         # diffusers T2VA partition, so avoid downloading those duplicate weights.

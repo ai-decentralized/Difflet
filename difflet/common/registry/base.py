@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Literal, get_args
 
 from difflet.serving.types import OutputModality, PipelineDefinition
+
+TeaCacheMode = Literal["adaptive", "cadence", "online"]
+_TEACACHE_MODES: frozenset[str] = frozenset(get_args(TeaCacheMode))
 
 
 @dataclass(frozen=True)
@@ -29,6 +33,9 @@ class ServingModelMetadata:
     #: The Videos API accepts ``first_frame`` / ``last_frame`` image uploads for this model
     #: (MiniMax-H3 FL2VA). Every other model keeps refusing file uploads.
     input_keyframes: bool = False
+    #: TeaCache modes enabled on this serving path: any subset of ``"adaptive"``, ``"cadence"``,
+    #: ``"online"``.
+    teacache_modes: frozenset[TeaCacheMode] = frozenset()
 
     def __post_init__(self) -> None:
         if self.output_modality not in {"image", "video"}:
@@ -37,6 +44,9 @@ class ServingModelMetadata:
             raise ValueError("serving metadata default_steps must be positive")
         if not math.isfinite(self.default_guidance_scale):
             raise ValueError("serving metadata default_guidance_scale must be finite")
+        invalid_teacache = self.teacache_modes - _TEACACHE_MODES
+        if invalid_teacache:
+            raise ValueError(f"unsupported teacache_modes {sorted(invalid_teacache)!r}")
         if self.pipeline_definition is None:
             raise ValueError("serving metadata requires pipeline_definition")
         if self.pipeline_definition.model_type != self.model_type:

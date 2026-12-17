@@ -25,6 +25,7 @@ PLATFORM_FACTORIES = {
     "tpu": "difflet.platforms.tpu:create_platform",
     "cuda": "difflet.platforms.cuda:create_platform",
     "rocm": "difflet.platforms.rocm:create_platform",
+    "furiosa": "difflet.platforms.furiosa:create_platform",
 }
 
 #: Auto-detection order. Trainium stays first: Neuron venvs also ship torch_xla, and a host with
