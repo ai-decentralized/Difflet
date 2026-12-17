@@ -376,9 +376,15 @@ scaled with `--dp-degree` across `FURIOSA_VISIBLE_CHIPS`, with adaptive and prob
 
 ```bash
 CARGO=cargo-furiosa-opt uv pip install --torch-backend cpu -e '.[furiosa]'
+ulimit -n 65536
 DIFFLET_BACKEND=furiosa FURIOSA_VISIBLE_CHIPS=0,1,2,3 difflet serve \
   --model-id MiniMaxAI/MiniMax-H3 --tp-degree 4 --request-timeout 1800
 ```
+
+`ulimit -n 65536` is required in the shell that starts the server: the engine holds one open file
+per 20 MB piece of page-locked host memory, and under a low limit (1024 is a common default) the
+load stops with `the system cannot page-lock another 20971520 bytes`. Measured results are in
+[docs/verification/furiosa-backend-results.md](docs/verification/furiosa-backend-results.md).
 
 Raise `--request-timeout` above the 300 s default for uncached or long-prompt requests. Adaptive
 TeaCache (`--teacache-speedup` with `--teacache-calibration`) takes a

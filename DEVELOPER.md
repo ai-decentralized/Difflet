@@ -94,6 +94,7 @@ difflet/
 │   ├── gpu/         The generic GPU flow (application, CLI, serving), shared by CUDA and ROCm
 │   ├── cuda/        CUDA ops_impl and per-model differences (transformer, application)
 │   ├── tpu/         TPU ops_impl (no compile/load lifecycle yet)
+│   ├── furiosa/     Furiosa RNGD serving over furiosa-opt-engine (no ops_impl: the model runs in the engine)
 │   └── rocm/        Reserved
 ├── utils/           Hardware-neutral utilities (HF / diffusers adapters)
 ├── layers/          Diffusion-specific layers; import only via difflet.ops
@@ -122,7 +123,9 @@ Rules:
 - Each op has a Trainium implementation under `difflet/backends/trainium/ops_impl/`, a CPU
   reference under `difflet/backends/cpu/ops_impl/` (the numerical oracle), a TPU
   implementation under `difflet/backends/tpu/ops_impl/`, and a CUDA implementation under
-  `difflet/backends/cuda/ops_impl/`. `rocm/` is reserved.
+  `difflet/backends/cuda/ops_impl/`. `rocm/` is reserved. The Furiosa RNGD backend implements no op: its
+  models are compiled in `furiosa-opt-engine`, and `difflet/backends/furiosa/` holds the serving
+  flow that calls it.
 - The Megatron-style parallel layers, the shard-at-load helpers and the safetensors loader are
   shared by the torch backends in `difflet/backends/_torch_megatron/`; TPU and CUDA each bind
   them to their own collectives (`build_parallel_layers(collectives)`).
@@ -144,7 +147,8 @@ same device. There is no ahead-of-time compile step: `compile()` writes `cuda_ma
 
 How the code is laid out:
 
-- `difflet/platforms/` — one `Platform` per backend (`trainium`, `tpu`, `cuda`, `rocm`, `cpu`)
+- `difflet/platforms/` — one `Platform` per backend (`trainium`, `tpu`, `cuda`, `rocm`, `furiosa`,
+  `cpu`)
   with its `capabilities` (flow, parallel modes, `torch.compile`, device unit) and methods
   (device count and memory, worker environment, toolchain versions, layer markers). Code
   outside `platforms/` and `backends/` asks the platform instead of comparing backend names.
