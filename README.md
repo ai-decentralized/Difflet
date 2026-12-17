@@ -123,7 +123,7 @@ per-model limits below.
 
 | Model | CLI generation | Serving | `--torch-compile` | TeaCache (fixed cadence) | DP | CFG-parallel | TP / CP / SP | Multi-shape |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| FLUX.1-dev | ✅ image | ✅ image | ✅ | ❌ | ✅ ² | — ¹ | TP, SP ✅ ¹⁴ | ❌ |
+| FLUX.1-dev | ✅ image | ✅ image | ✅ | ✅ | ✅ ² | — ¹ | TP, SP ✅ ¹⁴ | ❌ |
 | Qwen-Image | ✅ image | ✅ image ³ | ✅ | ✅ | ✅ | — ⁴ | TP, SP ✅ ¹⁴, CP ✅ ¹³ | ❌ |
 | Wan 2.2 | ✅ video | ✅ video | ✅ | ❌ | ✅ ⁵ | ✅ ⁶ | TP, SP ✅ ¹⁴, CP ✅ ¹³ | ❌ |
 | Wan 2.1 ¹¹ | ✅ video | ✅ video | ✅ | ❌ | ✅ ⁵ | ✅ ⁶ | TP, SP ✅ ¹⁴, CP ✅ ¹³ | ❌ |
