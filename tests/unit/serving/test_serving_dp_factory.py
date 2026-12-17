@@ -48,7 +48,7 @@ def test_dp_degree_is_refused_off_cuda_before_the_download(no_download):
     # conftest pins DIFFLET_BACKEND=cpu
     with pytest.raises(DiffletServingError) as exc:
         factory_mod.build_serving_stack(_options(replicas=2))
-    assert exc.value.code == "feature_not_supported" and "GPU backends only" in exc.value.message
+    assert exc.value.code == "feature_not_supported" and "GPU and Furiosa backends only" in exc.value.message
     assert no_download == []
 
 

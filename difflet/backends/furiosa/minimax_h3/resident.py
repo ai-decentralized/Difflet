@@ -18,7 +18,7 @@ from difflet.models.minimax_h3.contracts import (
     VAE_SPATIAL_COMPRESSION,
     build_padded_t2va_layout,
 )
-from difflet.platforms.furiosa import RNGD_CHIP_COUNT, RNGD_PE_COUNT
+from difflet.platforms.furiosa import RNGD_CHIP_COUNT, RNGD_PE_COUNT, raise_open_file_limit
 
 if TYPE_CHECKING:
     import torch
@@ -89,6 +89,7 @@ class Resident:
         from difflet.models.minimax_h3.pipeline import load_minimax_h3_schedulers
 
         started = time.perf_counter()
+        raise_open_file_limit(self._log)
         profile = getattr(getattr(engine, "minimax_h3", None), "Pipeline", None)
         if profile is None:
             raise RuntimeError("furiosa-opt-engine lacks MiniMax-H3 pipeline support")
