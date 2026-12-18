@@ -357,3 +357,18 @@ def test_raise_open_file_limit_survives_a_refused_change(monkeypatch):
 
     assert furiosa.raise_open_file_limit(messages.append) == 1024
     assert len(messages) == 1
+
+
+def test_bundled_minimax_h3_calibration():
+    """The shipped adaptive calibration loads, fits the Furiosa profile, and keeps vLLM-Omni's
+    polynomial (stored lowest degree first)."""
+    path = Path(teacache.__file__).with_name("teacache_768x1344.json")
+    cal = TeaCacheCalibration.from_json(path)
+
+    assert (cal.model, cal.shape_label, cal.num_steps) == ("minimax_h3", "768x1344", 50)
+    assert cal.accumulate and cal.threshold == 0.17
+    assert (cal.warmup_steps, cal.cooldown_steps) == (1, 0)
+    highest_first = [2283.704065852778, -777.5977277886368, 94.0841474135949]
+    highest_first += [-4.232669906169421, 0.2173782527946167]
+    for x in (0.0, 0.05, 0.2):
+        assert cal.predict_delta(x) == pytest.approx(float(np.polyval(highest_first, x)))

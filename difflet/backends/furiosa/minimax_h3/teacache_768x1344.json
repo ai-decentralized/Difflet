@@ -1,0 +1,18 @@
+{
+  "schema": "difflet-m9-teacache-calibration-v1",
+  "model": "minimax_h3",
+  "shape_label": "768x1344",
+  "num_steps": 50,
+  "poly_coef": [
+    0.2173782527946167,
+    -4.232669906169421,
+    94.0841474135949,
+    -777.5977277886368,
+    2283.704065852778
+  ],
+  "threshold": 0.17,
+  "warmup_steps": 1,
+  "cooldown_steps": 0,
+  "accumulate": true,
+  "mod_input_source": "block0_modulated_input"
+}
