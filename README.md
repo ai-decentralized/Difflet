@@ -391,7 +391,8 @@ TeaCache (`--teacache-speedup` with `--teacache-calibration`) takes a
 `difflet-m9-teacache-calibration-v1` JSON (`model: "minimax_h3"`, `shape_label: "768x1344"`,
 `accumulate: true`) whose `num_steps` matches the request's DiT call count
 (`num_inference_steps - 1`, e.g. `50` for 51 scheduler grid points). Requests with another DiT
-call count run uncached.
+call count run uncached. `difflet/backends/furiosa/minimax_h3/teacache_768x1344.json` is such a
+file for 50 DiT calls, built from vLLM-Omni's MiniMax-H3 coefficients (threshold 0.17).
 
 ## Quick start
 

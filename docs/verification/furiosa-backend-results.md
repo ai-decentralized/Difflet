@@ -28,9 +28,9 @@ prompts and seed in every case.
   off and the client's wall time for the cached modes; the two agree to 0.1 s.
 - Stage times are the worker's own `request:` log line.
 - Each figure is the median of $n$ requests: $n = 5$ with TeaCache off, $n = 3$ with a cached mode.
-- Adaptive TeaCache uses a calibration file that holds vLLM-Omni's MiniMax-H3 coefficients in
-  Difflet's format (threshold 0.17, accumulate mode, `num_steps` 50, one warm-up step). It was
-  not fitted on RNGD and is not in the repository.
+- Adaptive TeaCache uses `difflet/backends/furiosa/minimax_h3/teacache_768x1344.json`: vLLM-Omni's
+  MiniMax-H3 coefficients in Difflet's format (threshold 0.17, accumulate mode, `num_steps` 50,
+  one warm-up step). It was not fitted on RNGD.
 
 ## Results
 
@@ -85,7 +85,8 @@ ulimit -n 65536
 DIFFLET_BACKEND=furiosa FURIOSA_VISIBLE_CHIPS=4,5,6,7 difflet serve \
   --model-id MiniMaxAI/MiniMax-H3 --tp-degree 4 --request-timeout 1800 --port 8091
 # add --teacache-cadence 2 or --teacache-online-delta 0.6 for the cached rows, or
-# --teacache-speedup 1.2 --teacache-calibration <file> for the adaptive row
+# --teacache-speedup 1.2 --teacache-calibration \
+#   difflet/backends/furiosa/minimax_h3/teacache_768x1344.json for the adaptive row
 
 curl -sS -X POST http://127.0.0.1:8091/v1/videos/sync \
   -F model=MiniMaxAI/MiniMax-H3 --form-string "prompt=$(cat prompt.txt)" \
