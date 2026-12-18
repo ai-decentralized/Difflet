@@ -7,7 +7,8 @@ meta device, materialized in the requested dtype, and filled from the diffusers
 base class keeps each rank's tensor-parallel shards (at tp=1 the full tensors load as they
 are). Under ``torchrun`` with ``--tp-degree N`` the modeling's Megatron layers run their
 collectives over the TP group, and ``--sp`` shards the image stream of the double-stream blocks
-across it.
+across it. In eager mode on one CUDA device a bf16 DiT's blocks then run ``fused_block.py``'s
+forwards (``apply_load_time_swaps``).
 
 ``FluxDiTAdapter`` gives the application the call signature ``FluxPipeline`` uses for
 its transformer (ids instead of a rope tensor, optional guidance, ``return_dict``),
@@ -86,14 +87,28 @@ class CudaFluxTransformerApplication(GpuComponent):
         )
 
     def apply_load_time_swaps(self, module: torch.nn.Module) -> None:
-        if not self.fuse_proj_out:
-            return
-        # Opt-in (see ``proj_out.py``); the base class runs swaps before any compile, so the
-        # graph sees the fused layer.
-        from difflet.backends.cuda.flux.proj_out import fuse_proj_out
+        if self.fuse_proj_out:
+            # Opt-in (see ``proj_out.py``); the base class runs swaps before any compile, so
+            # the graph sees the fused layer.
+            from difflet.backends.cuda.flux.proj_out import fuse_proj_out
 
-        for block in module.single_transformer_blocks:
-            fuse_proj_out(block)
+            for block in module.single_transformer_blocks:
+                fuse_proj_out(block)
+        # Eager bf16 on one CUDA device: each block's q/k norms, rotary, modulations and
+        # bias + gate + residual updates as fused Triton kernels, bit-identical to the modeling
+        # (``fused_block.py``). Under compile inductor fuses them itself; TP, SP, CP and CFG
+        # parallelism keep the modeling's forward.
+        mesh = self.config
+        if (
+            self.torch_compile
+            or self.device.type != "cuda"
+            or self.dtype != torch.bfloat16
+            or (mesh.tp, mesh.cp, mesh.cfg) != (1, 1, 1)
+        ):
+            return
+        from difflet.backends.cuda.flux.fused_block import fuse_blocks
+
+        fuse_blocks(module)
 
     def repeated_blocks(self, module: torch.nn.Module) -> list[torch.nn.ModuleList]:
         # One static shape per process, so the compile is static (dynamic=False).
