@@ -6,7 +6,7 @@ the modeling does (the same outputs, bit for bit), that a masked call takes the 
 forward, and which blocks ``_fits`` takes. The kernel tests need ``DIFFLET_BACKEND=cuda``,
 Triton and a CUDA device (the kernels' inline PTX does not run in Triton's interpreter): each
 kernel and a block at Qwen-Image's width equal the modeling's ops bit for bit, and the CUDA
-component runs the fused path in eager bf16 only, with the modeling's output.
+component runs the fused path in bf16 on one device only, with the modeling's output.
 """
 
 from __future__ import annotations
@@ -148,6 +148,78 @@ def test_fits_takes_one_device_blocks_of_whole_128_wide_heads(fused):
     assert not any(fused._fits(b) for b in (cp, constmax, zeroed))
 
 
+def test_pack_qkv_leaves_the_projections_as_views_of_one_weight(fused):
+    block = _block(256, 2, "cpu")
+    attn = block.attn
+    groups = (
+        (attn.to_q, attn.to_k, attn.to_v),
+        (attn.add_q_proj, attn.add_k_proj, attn.add_v_proj),
+    )
+    before = [(p.weight.clone(), p.bias.clone()) for g in groups for p in g]
+    inputs = _block_inputs(256, 1, 24, 7, "cpu")
+    want = _run(block, *inputs)
+    assert fused.pack_qkv(attn)
+    for (weight, bias), group in zip(attn._difflet_packed_qkv, groups):
+        assert weight.shape == (3 * 256, 256) and bias.shape == (3 * 256,)
+        for i, proj in enumerate(group):
+            assert proj.weight.untyped_storage().data_ptr() == weight.untyped_storage().data_ptr()
+            assert torch.equal(proj.weight, weight[i * 256 : (i + 1) * 256])
+            assert torch.equal(proj.bias, bias[i * 256 : (i + 1) * 256])
+    after = [(p.weight, p.bias) for g in groups for p in g]
+    assert all(torch.equal(a, b) for pair in zip(before, after) for a, b in zip(*pair))
+    # The modeling's forward (a masked call takes it) reads the same weights through the views.
+    assert all(torch.equal(g, w) for g, w in zip(_run(block, *inputs), want))
+    no_bias = _block(256, 2, "cpu")
+    no_bias.attn.add_k_proj.bias = None
+    assert not fused.pack_qkv(no_bias.attn)
+    assert not hasattr(no_bias.attn, "_difflet_packed_qkv")
+
+
+def test_the_modulation_cache_reuses_a_timestep_and_drops_the_oldest(fused):
+    block = _block(256, 2, "cpu")
+    cache = fused.ModulationCache(max_steps=2)
+    cache.install(block.img_mod, (0, "img"))
+    temb = torch.randn(1, 256, dtype=BF16)
+    want = torch.nn.Sequential.forward(block.img_mod, temb)
+    first = block.img_mod(temb)
+    assert torch.equal(first, want)
+    assert block.img_mod(temb) is not first  # no key: nothing kept
+
+    def keyed(t):
+        with cache.step(torch.tensor([t]), BF16):
+            return block.img_mod(temb)
+
+    a = keyed(0.5)
+    assert torch.equal(a, want) and keyed(0.5) is a
+    assert keyed(0.5001) is a  # the same bf16 timestep
+    b = keyed(0.25)
+    assert b is not a
+    keyed(0.125)  # a third timestep: 0.5, the least recently used, goes
+    assert keyed(0.25) is b
+    assert keyed(0.5) is not a
+    assert cache.key is None
+
+
+def test_the_modulation_cache_needs_a_timestep_only_embedding(fused):
+    from diffusers import QwenImageTransformer2DModel
+
+    def dit(**kw):
+        return QwenImageTransformer2DModel(
+            patch_size=2, in_channels=16, out_channels=4, num_layers=2, attention_head_dim=32,
+            num_attention_heads=2, joint_attention_dim=24, axes_dims_rope=(8, 12, 12), **kw,
+        )  # fmt: skip
+
+    plain = dit()
+    cache = fused.install_modulation_cache(plain)
+    assert cache is plain._difflet_modulation
+    assert all("forward" in vars(b.img_mod) and "forward" in vars(b.txt_mod)
+               for b in plain.transformer_blocks)  # fmt: skip
+    assert fused.install_modulation_cache(dit(), max_steps=0) is None
+    guided = dit(guidance_embeds=True)
+    assert fused.install_modulation_cache(guided) is None
+    assert not hasattr(guided, "_difflet_modulation")
+
+
 @on_cuda
 @pytest.mark.parametrize(("batch", "text"), [(1, 1), (1, 15), (2, 77)])
 def test_the_kernels_equal_the_modeling_ops(fused, batch, text):
@@ -169,17 +241,41 @@ def test_the_kernels_equal_the_modeling_ops(fused, batch, text):
 
 
 @on_cuda
+def test_a_compiled_fused_block_calls_the_kernels_in_one_graph(fused, monkeypatch):
+    import types
+
+    block = _block(3072, 24, "cuda")
+    inputs = _block_inputs(3072, 1, 1024, 15, "cuda")
+    assert fused.pack_qkv(block.attn)
+    block.forward = types.MethodType(fused.fused_block_forward, block)
+    want = _run(block, *inputs)
+    calls = []
+    for name in ("modulate", "joint_qk_norm_rope"):
+        real = getattr(fused, name)
+        monkeypatch.setattr(fused, name, lambda *a, r=real, n=name: calls.append(n) or r(*a))
+    torch._dynamo.reset()
+    # fullgraph: the fused forward traces whole, its kernels as the custom ops.
+    got = _run(torch.compile(block, dynamic=True, fullgraph=True), *inputs)
+    assert calls.count("modulate") == 4 and calls.count("joint_qk_norm_rope") == 1
+    for g, w in zip(got, want):
+        assert torch.equal(g, w)
+
+
+@on_cuda
 @pytest.mark.parametrize("batch", [1, 2])
-def test_a_block_at_qwen_image_width_equals_the_modeling(fused, batch):
+@pytest.mark.parametrize("packed", [False, True])
+def test_a_block_at_qwen_image_width_equals_the_modeling(fused, batch, packed):
     block = _block(3072, 24, "cuda")
     inputs = _block_inputs(3072, batch, 1024, 15, "cuda")
     want = _run(block, *inputs)
+    if packed:
+        assert fused.pack_qkv(block.attn)
     got = _run(block, *inputs, forward=fused.fused_block_forward)
     assert all(torch.equal(g, w) for g, w in zip(got, want))
 
 
 @on_cuda
-def test_the_cuda_dit_runs_the_fused_blocks_in_eager_bf16_only(fused, tmp_path, monkeypatch):
+def test_the_cuda_dit_runs_the_fused_blocks_on_one_device_only(fused, tmp_path, monkeypatch):
     from diffusers import QwenImageTransformer2DModel
 
     from difflet.backends.cuda.ops_impl import parallel_mesh as pm
@@ -222,16 +318,23 @@ def test_the_cuda_dit_runs_the_fused_blocks_in_eager_bf16_only(fused, tmp_path, 
         with torch.no_grad():
             got = app(*inputs)
             assert len(calls) == len(blocks)
+            assert all(hasattr(b.attn, "_difflet_packed_qkv") for b in blocks)
+            cache = app.module.transformer._difflet_modulation
+            assert len(cache._steps) == 1 and cache.key is None
+            mods = dict(next(iter(cache._steps.values())))
+            assert len(mods) == 2 * len(blocks)
+            assert torch.equal(app(*inputs), got)  # the second call reads the cached modulation
+            again = next(iter(cache._steps.values()))
+            assert len(cache._steps) == 1 and all(again[k] is v for k, v in mods.items())
             for b in blocks:
                 del b.forward  # back to the modeling's forward
             want = app(*inputs)
         assert want.abs().max() > 0.1
         assert torch.equal(got, want)
 
-        # Compile, TP and CP keep the modeling's forward.
+        # TP and CP keep the modeling's forward.
         module = app.module
         for change in (
-            dict(torch_compile=True),
             dict(config=MeshSpec(tp=2)),
             dict(config=MeshSpec(cp=2)),
         ):  # fmt: skip

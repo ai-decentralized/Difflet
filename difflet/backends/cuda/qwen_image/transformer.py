@@ -140,21 +140,26 @@ class CudaQwenImageTransformerApplication(GpuComponent):
         )
 
     def apply_load_time_swaps(self, module: torch.nn.Module) -> None:
-        # Eager bf16 on one CUDA device: each block's q/k norms, rotary, modulations and gated
-        # residuals as fused Triton kernels, bit-identical to the modeling (``fused_block.py``).
-        # Under compile inductor fuses them itself; TP, SP and CP keep the modeling's forward.
+        # bf16 on one CUDA device: each block's q/k norms, rotary, modulations and gated
+        # residuals as fused Triton kernels, its q/k/v projections packed into one GEMM per
+        # stream and its GEMMs' epilogues fused (``linear.py``), and its modulation kept per
+        # timestep, all bit-identical to the modeling (``fused_block.py``). Under compile the
+        # kernels are opaque ops in each block's graph. TP, SP and CP keep the modeling's forward.
         mesh = self.config
         if (
-            self.torch_compile
-            or self.device.type != "cuda"
+            self.device.type != "cuda"
             or self.dtype != torch.bfloat16
             or mesh.tp != 1
             or mesh.cp != 1
         ):
             return
-        from difflet.backends.cuda.qwen_image.fused_block import fuse_blocks
+        from difflet.backends.cuda.qwen_image.fused_block import (
+            fuse_blocks,
+            install_modulation_cache,
+        )
 
         fuse_blocks(module.transformer)
+        install_modulation_cache(module.transformer)
 
     def repeated_blocks(self, module: torch.nn.Module) -> list[torch.nn.ModuleList]:
         # Each block is compiled on its own: one graph reused 60x, and the prompt trim's host
@@ -194,9 +199,19 @@ class CudaQwenImageTransformerApplication(GpuComponent):
             encoder_hidden_states, encoder_hidden_states_mask = trim_text_to_shards(
                 encoder_hidden_states, encoder_hidden_states_mask, shards
             )
-        return self.module(
-            hidden_states, timestep, encoder_hidden_states, encoder_hidden_states_mask, guidance
+        args = (
+            hidden_states,
+            timestep,
+            encoder_hidden_states,
+            encoder_hidden_states_mask,
+            guidance,
         )
+        cache = getattr(self.module.transformer, "_difflet_modulation", None)
+        if cache is None:
+            return self.module(*args)
+        # Each block's modulation is kept under this forward's timestep (``fused_block``).
+        with cache.step(timestep, self.dtype):
+            return self.module(*args)
 
 
 def trim_text_to_shards(
