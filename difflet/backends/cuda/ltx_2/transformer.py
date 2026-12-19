@@ -134,6 +134,11 @@ class CudaLtx2TransformerApplication(GpuComponent):
             from .compile_policy import preserve_native_rms_norm
 
             preserve_native_rms_norm(module)
+        elif self.device.type == "cuda":
+            # Compiled blocks reach the one-pass block norm through compile_policy's operator.
+            from .block_norm import install_block_norms
+
+            install_block_norms(module)
 
     def repeated_blocks(self, module: torch.nn.Module) -> list[torch.nn.ModuleList]:
         return [module.transformer.transformer_blocks]
