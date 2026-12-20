@@ -1,13 +1,15 @@
-"""Flux's fused eager Triton kernels against the modeling's ops, bit for bit.
+"""Flux's fused Triton kernels and blocks against the modeling's ops, bit for bit.
 
 The wiring tests run on any host: they put the modeling's own ops in place of the three kernels
 and check that ``fused_double_forward`` and ``fused_single_forward`` build each block from them
-as the modeling does (the same outputs, bit for bit), that a call with context parallelism's
-split rotary tables takes the modeling's forward, and which blocks ``_fits`` takes. The kernel
-tests need ``DIFFLET_BACKEND=cuda``, Triton and a CUDA device (the kernels' inline PTX does not
-run in Triton's interpreter): each kernel and both blocks at Flux's width equal the modeling's
-ops bit for bit, and the CUDA component runs the fused path in eager bf16 on one device only,
-with the modeling's output.
+and its packed projections as the modeling does (the same outputs, bit for bit), that a call
+with context parallelism's split rotary tables takes the modeling's forward, and which blocks
+``_fits`` takes. The kernel tests need ``DIFFLET_BACKEND=cuda``, Triton and a CUDA device (the
+kernels' inline PTX does not run in Triton's interpreter): each kernel, each listed Triton GEMM
+and both blocks at Flux's width equal the modeling's ops bit for bit (the blocks with the
+modeling's attention and GELU; with cuDNN's and cuBLASLt's, within bf16 rounding), and the CUDA
+component runs the fused path in bf16 on one device only, eager or compiled, with the
+modeling's output.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ import os
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 # With no backend set, bind difflet.ops to the CPU ops for the modules imported below (a
 # Trainium host would bind the Neuron ops).
@@ -24,6 +27,7 @@ _PINNED = "DIFFLET_BACKEND" not in os.environ
 os.environ.setdefault("DIFFLET_BACKEND", "cpu")
 
 from difflet.backends.cuda.flux import fused_block as fused  # noqa: E402
+from difflet.backends.cuda.flux import linear as flinear  # noqa: E402
 from difflet.backends.cuda.ops_impl.linear import RowParallelLinear as CudaRowLinear  # noqa: E402
 from difflet.backends.cuda.ops_impl.norm import RMSNorm as CudaRMSNorm  # noqa: E402
 from difflet.models.flux import modeling_flux  # noqa: E402
@@ -189,12 +193,43 @@ def test_the_fused_forwards_build_the_blocks_like_the_modeling(monkeypatch, batc
     torch.manual_seed(0)
     double, single = _double(256, 2, "cpu"), _single(256, 2, "cpu")
     inputs = _inputs(256, batch, 24, 7, "cpu")
-    want = _run_double(double, inputs)
-    assert want[1].abs().max() > 0.1
-    assert _equal(_run_double(double, inputs, forward=fused.fused_double_forward), want)
-    want = _run_single(single, inputs)
-    assert want.abs().max() > 0.1
-    assert _equal(_run_single(single, inputs, forward=fused.fused_single_forward), want)
+    want_double, want_single = _run_double(double, inputs), _run_single(single, inputs)
+    assert want_double[1].abs().max() > 0.1 and want_single.abs().max() > 0.1
+    keys = (set(double.state_dict()), set(single.state_dict()))
+    fused.prepare_block(double)
+    fused.prepare_block(single)
+
+    # Each stream's q, k and v are packed once, as row views of one weight; the checkpoint keys
+    # and the modeling's forward are unchanged.
+    assert (set(double.state_dict()), set(single.state_dict())) == keys
+    attn, sattn = double.attn, single.attn
+    packs = (
+        (attn._difflet_qkv_weight, (attn.to_q, attn.to_k, attn.to_v)),
+        (attn._difflet_added_qkv_weight, (attn.add_q_proj, attn.add_k_proj, attn.add_v_proj)),
+        (sattn._difflet_qkv_weight, (sattn.to_q, sattn.to_k, sattn.to_v)),
+    )
+    for packed, layers in packs:
+        assert packed.shape == (3 * 256, 256)
+        assert torch.equal(torch.cat([layer.weight for layer in layers]), packed)
+        storage = packed.untyped_storage().data_ptr()
+        assert all(layer.weight.untyped_storage().data_ptr() == storage for layer in layers)
+    assert _equal(_run_double(double, inputs), want_double)
+
+    assert _equal(_run_double(double, inputs, forward=fused.fused_double_forward), want_double)
+    assert _equal(_run_single(single, inputs, forward=fused.fused_single_forward), want_single)
+
+
+def test_config_for_reads_the_measured_row_ranges():
+    configs = {(64, 0, 32): ((10, 20, (1,)), (40, 80, (2,)))}
+    picks = [flinear.config_for(rows, 64, 0, 32, configs)
+             for rows in (9, 10, 20, 21, 39, 40, 80, 81)]  # fmt: skip
+    assert picks == [None, (1,), (1,), None, None, (2,), (2,), None]
+    assert flinear.config_for(10, 64, 64, 32, configs) is None
+    assert flinear.configs_for("cpu") == {}
+    for (k, k2, _n), spans in flinear.CONFIGS.items():
+        assert all(first <= last for first, last, _ in spans)
+        assert all(a[1] < b[0] for a, b in zip(spans, spans[1:]))  # ordered, disjoint
+        assert all(k % c[2] == 0 and k2 % c[2] == 0 for _, _, c in spans)  # whole BLOCK_K
 
 
 def test_split_rotary_tables_take_the_modeling_forward(monkeypatch):
@@ -290,23 +325,76 @@ def test_the_kernels_equal_the_modeling_ops(batch, sizes):
     )
 
 
+def _exact(monkeypatch, *blocks):
+    """The modeling's attention and GELU projections in place of cuDNN's SDPA and cuBLASLt's GELU
+    epilogue, the two choices that round differently from the modeling."""
+    monkeypatch.setattr(fused, "LT_GELU_ROWS", 1 << 62)
+    for block in blocks:
+        block._difflet_cudnn = False
+
+
 @on_cuda
 @pytest.mark.parametrize("batch", [1, 2])
-def test_blocks_at_flux_width_equal_the_modeling(batch):
+def test_blocks_at_flux_width_equal_the_modeling(monkeypatch, batch):
     torch.manual_seed(0)
     inputs = _inputs(3072, batch, 1024, 512, "cuda")
-    double = _double(3072, 24, "cuda")
-    assert fused._fits(double)
-    want = _run_double(double, inputs)
-    assert _equal(_run_double(double, inputs, forward=fused.fused_double_forward), want)
-    single = _single(3072, 24, "cuda")
-    assert fused._fits(single)
-    want = _run_single(single, inputs)
-    assert _equal(_run_single(single, inputs, forward=fused.fused_single_forward), want)
+    double, single = _double(3072, 24, "cuda"), _single(3072, 24, "cuda")
+    assert fused._fits(double) and fused._fits(single)
+    want = _run_double(double, inputs) + (_run_single(single, inputs),)
+    fused.prepare_block(double)  # with the Triton GEMMs listed for this device, if any
+    fused.prepare_block(single)
+    assert double._difflet_cudnn and single._difflet_cudnn
+
+    def run():
+        return _run_double(double, inputs, forward=fused.fused_double_forward) + (
+            _run_single(single, inputs, forward=fused.fused_single_forward),
+        )
+
+    fast = run()
+    _exact(monkeypatch, double, single)
+    assert _equal(run(), want)
+    # cuDNN's attention (and from 2048 rows the GELU epilogue) ran: other bits, a few bf16
+    # roundings of the residual stream away (4e-3 relative at Flux's width).
+    for got, ref in zip(fast, want):
+        assert not torch.equal(got, ref)
+        assert (got.float() - ref.float()).norm() < 1e-2 * ref.float().norm()
+
+
+def _gemm_operands(rows, k, k2, n):
+    def rand(*shape, scale=1.0):
+        return torch.randn(*shape, device="cuda", dtype=BF16) * scale
+
+    return dict(
+        x=rand(1, rows, k), weight=rand(n, k, scale=k**-0.5), bias=rand(n, scale=0.05),
+        x2=rand(1, rows, k2, scale=0.3) if k2 else None,
+        weight2=rand(n, k2, scale=k2**-0.5) if k2 else None,
+        residual=rand(1, rows, n, scale=4.0), gate=rand(1, n, scale=0.5),
+    )  # fmt: skip
 
 
 @on_cuda
-def test_the_cuda_dit_runs_the_fused_blocks_in_eager_bf16_only(tmp_path, monkeypatch):
+def test_the_listed_triton_gemms_equal_cublas_and_the_op_after_it():
+    gemms = flinear.configs_for("cuda")
+    if not gemms:
+        pytest.skip("the Triton GEMMs are listed for another device or cuBLAS")
+    torch.manual_seed(0)
+    for (k, k2, n), spans in gemms.items():
+        for first, last, config in spans:
+            for rows in (first, (first + last) // 2, last):
+                o = _gemm_operands(rows, k, k2, n)
+                mlp = F.linear(o["x2"], o["weight2"]) if k2 else None
+                want = fused.bias_gate_residual(
+                    o["residual"], F.linear(o["x"], o["weight"]), o["bias"], o["gate"], mlp=mlp
+                )
+                got = flinear.gated_linear(
+                    o["x"], o["weight"], o["bias"], o["residual"], o["gate"], config, o["x2"],
+                    o["weight2"],
+                )  # fmt: skip
+                assert torch.equal(got, want), (k, k2, n, rows)
+
+
+@on_cuda
+def test_the_cuda_dit_runs_the_fused_blocks_in_bf16_on_one_device(tmp_path, monkeypatch):
     from diffusers import FluxPipeline, FluxTransformer2DModel
     from safetensors.torch import save_file
 
@@ -358,6 +446,7 @@ def test_the_cuda_dit_runs_the_fused_blocks_in_eager_bf16_only(tmp_path, monkeyp
             guidance=torch.tensor([3.5], device="cuda"),
             return_dict=False,
         )
+        _exact(monkeypatch, *double, *single)
         with torch.no_grad():
             (got,) = adapter(**inputs)
             assert len(calls) == len(double) + len(single)
@@ -367,9 +456,16 @@ def test_the_cuda_dit_runs_the_fused_blocks_in_eager_bf16_only(tmp_path, monkeyp
         assert want.abs().max() > 0.1
         assert torch.equal(got, want)
 
-        # Compile, TP, CP and CFG parallelism keep the modeling's forward.
+        # --torch-compile keeps the fused forwards (the kernels as opaque custom ops); TP, CP and
+        # CFG parallelism keep the modeling's.
+        app.torch_compile = True
+        app.apply_load_time_swaps(module)
+        app.torch_compile = False
+        assert all(b.forward.__func__ in (fused.fused_double_forward, fused.fused_single_forward)
+                   for b in list(double) + list(single))  # fmt: skip
+        for b in list(double) + list(single):
+            del b.forward
         for change in (
-            dict(torch_compile=True),
             dict(config=MeshSpec(tp=2)),
             dict(config=MeshSpec(cp=2)),
             dict(config=MeshSpec(cfg=2)),

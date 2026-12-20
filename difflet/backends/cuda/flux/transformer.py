@@ -94,14 +94,14 @@ class CudaFluxTransformerApplication(GpuComponent):
 
             for block in module.single_transformer_blocks:
                 fuse_proj_out(block)
-        # Eager bf16 on one CUDA device: each block's q/k norms, rotary, modulations and
-        # bias + gate + residual updates as fused Triton kernels, bit-identical to the modeling
-        # (``fused_block.py``). Under compile inductor fuses them itself; TP, SP, CP and CFG
-        # parallelism keep the modeling's forward.
+        # bf16 on one CUDA device: each block's q/k norms, rotary, modulations and bias + gate
+        # + residual updates as fused Triton kernels, its projections of one input packed into
+        # one GEMM, the GEMMs listed for this device on Triton with the op after them fused in,
+        # cuDNN attention and cuBLASLt's GELU epilogue (``fused_block.py``, ``linear.py``),
+        # eager or compiled. TP, SP, CP and CFG parallelism keep the modeling's forward.
         mesh = self.config
         if (
-            self.torch_compile
-            or self.device.type != "cuda"
+            self.device.type != "cuda"
             or self.dtype != torch.bfloat16
             or (mesh.tp, mesh.cp, mesh.cfg) != (1, 1, 1)
         ):
@@ -170,6 +170,10 @@ class FluxDiTAdapter(torch.nn.Module):
         self.pos_embed = FluxPosEmbed(theta=ROPE_THETA, axes_dim=self.config.axes_dims_rope)
         # (key, txt_ids, img_ids, rope): the denoising loop passes the same ids every step.
         self._rope_cache = None
+        # The id tensors of the last call as passed, with their versions: FluxPipeline passes
+        # the same two tensors at every step of a request, so a call with these objects
+        # unchanged reuses the rope without comparing values (a device-to-host sync per step).
+        self._rope_args = None
 
     @property
     def device(self) -> torch.device:
@@ -184,7 +188,25 @@ class FluxDiTAdapter(torch.nn.Module):
         yield
 
     def rotary_embedding(self, txt_ids: torch.Tensor, img_ids: torch.Tensor) -> torch.Tensor:
-        """The DiT's ``image_rotary_emb`` for these ids, cached per ids shape."""
+        """The DiT's ``image_rotary_emb`` for these ids, cached per ids shape.
+
+        The same two id tensors as the previous call, not modified since, return the cached
+        rope at once; other tensors are compared by value with the cached ids (on the device
+        that waits for the queued work, once per request)."""
+        args = self._rope_args
+        if (
+            args is not None
+            and self._rope_cache is not None
+            and args[0] is txt_ids
+            and args[1] is img_ids
+            and args[2] == (txt_ids._version, img_ids._version)
+        ):
+            return self._rope_cache[3]
+        rope = self._rotary_embedding(txt_ids, img_ids)
+        self._rope_args = (txt_ids, img_ids, (txt_ids._version, img_ids._version))
+        return rope
+
+    def _rotary_embedding(self, txt_ids: torch.Tensor, img_ids: torch.Tensor) -> torch.Tensor:
         if txt_ids.ndim == 3:
             txt_ids = txt_ids[0]
         if img_ids.ndim == 3:
