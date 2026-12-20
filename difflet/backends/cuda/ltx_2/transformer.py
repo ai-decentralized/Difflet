@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 import torch
 
@@ -53,6 +53,8 @@ class CudaLtx2TransformerApplication(GpuComponent):
         self.model_path = model_path
         self.dit_config = config
         self.load_report = None
+        #: Whether load installed Difflet's transformer forward (``fused_forward.install``).
+        self.difflet_forward = False
 
     def _refuse_load_without_its_world(self) -> None:
         """A cfg=2 or tp>1 transformer holds one CFG branch or one weight shard per process:
@@ -139,6 +141,33 @@ class CudaLtx2TransformerApplication(GpuComponent):
             from .block_norm import install_block_norms
 
             install_block_norms(module)
+        if (
+            self.generation_profile == "diffusers"
+            and self.config.tp == 1
+            and self.device.type == "cuda"
+        ):
+            # Prompt keys and values once per request and no all-zero text bias. Tensor
+            # parallelism and the official profile keep their forward.
+            from .fused_forward import install
+
+            self.difflet_forward = install(module.transformer)
+
+    def prompt_cache(self):
+        """Context for one request: with Difflet's forward installed, the prompt's keys and
+        values are computed at its first transformer call and reused while the same prompt
+        tensors come back (``fused_forward``); ``release_prompt_cache`` frees them before the
+        request ends."""
+        if not self.difflet_forward:
+            return nullcontext()
+        from .fused_forward import prompt_cache
+
+        return prompt_cache(self.module.transformer)
+
+    def release_prompt_cache(self) -> None:
+        if self.difflet_forward:
+            from .fused_forward import release_prompt_cache
+
+            release_prompt_cache(self.module.transformer)
 
     def repeated_blocks(self, module: torch.nn.Module) -> list[torch.nn.ModuleList]:
         return [module.transformer.transformer_blocks]

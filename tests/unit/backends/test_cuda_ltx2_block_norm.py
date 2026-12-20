@@ -101,7 +101,7 @@ def test_eager_component_routes_block_norms_on_cuda_only(compiled):
     assert ("forward" in vars(norm)) == compiled
     app.device = torch.device("cuda")
     norm = RMSNorm(4096, eps=1e-6, elementwise_affine=False)
-    app.apply_load_time_swaps(norm)
+    app.apply_load_time_swaps(torch.nn.ModuleDict({"transformer": norm}))
     assert "forward" in vars(norm)
     if not compiled:
         assert norm.forward.__func__ is block_norm._forward

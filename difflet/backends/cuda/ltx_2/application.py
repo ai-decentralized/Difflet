@@ -256,23 +256,33 @@ class CudaLtx2Application(GpuApplication):
                 audio=audio,
                 sample_rate=int(self.pipe.vocoder.config.output_sampling_rate),
             )
-        out = self.pipe(
-            prompt=prompt,
-            negative_prompt=negative_prompt,
-            **self.shape,
-            frame_rate=self.frame_rate,
-            num_inference_steps=num_inference_steps,
-            guidance_scale=float(guidance_scale),
-            generator=generator,
-            latents=latents,
-            audio_latents=audio_latents,
-            prompt_embeds=prompt_embeds,
-            prompt_attention_mask=prompt_attention_mask,
-            negative_prompt_embeds=negative_prompt_embeds,
-            negative_prompt_attention_mask=negative_prompt_attention_mask,
-            max_sequence_length=self.text_seq_len,
-            output_type=output_type,
-        )
+        transformer = self._require_transformer("generation")
+
+        def release_after_last_step(pipe, step, timestep, callback_kwargs):
+            # The prompt's cached keys and values are not needed by the decoders.
+            if step == pipe.num_timesteps - 1:
+                transformer.release_prompt_cache()
+            return {}
+
+        with transformer.prompt_cache():
+            out = self.pipe(
+                prompt=prompt,
+                negative_prompt=negative_prompt,
+                **self.shape,
+                frame_rate=self.frame_rate,
+                num_inference_steps=num_inference_steps,
+                guidance_scale=float(guidance_scale),
+                generator=generator,
+                latents=latents,
+                audio_latents=audio_latents,
+                prompt_embeds=prompt_embeds,
+                prompt_attention_mask=prompt_attention_mask,
+                negative_prompt_embeds=negative_prompt_embeds,
+                negative_prompt_attention_mask=negative_prompt_attention_mask,
+                max_sequence_length=self.text_seq_len,
+                output_type=output_type,
+                callback_on_step_end=release_after_last_step,
+            )
         if output_type == "latent":
             return Ltx2AudioVideoOutput(video_latents=out.frames, audio_latents=out.audio)
         return Ltx2AudioVideoOutput(
