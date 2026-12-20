@@ -140,11 +140,12 @@ class CudaQwenImageTransformerApplication(GpuComponent):
         )
 
     def apply_load_time_swaps(self, module: torch.nn.Module) -> None:
-        # bf16 on one CUDA device: each block's q/k norms, rotary, modulations and gated
+        # bf16 on one CUDA device: each block's q/k norms, rotary, norms, modulations and gated
         # residuals as fused Triton kernels, its q/k/v projections packed into one GEMM per
-        # stream and its GEMMs' epilogues fused (``linear.py``), and its modulation kept per
-        # timestep, all bit-identical to the modeling (``fused_block.py``). Under compile the
-        # kernels are opaque ops in each block's graph. TP, SP and CP keep the modeling's forward.
+        # stream and its GEMMs' epilogues fused (``linear.py``), its text stream on a second
+        # CUDA stream, and its modulation kept per timestep (``fused_block.py``). Compile leaves
+        # the fused blocks as they are (``repeated_blocks``). TP, SP and CP keep the modeling's
+        # forward.
         mesh = self.config
         if (
             self.device.type != "cuda"
@@ -163,8 +164,16 @@ class CudaQwenImageTransformerApplication(GpuComponent):
 
     def repeated_blocks(self, module: torch.nn.Module) -> list[torch.nn.ModuleList]:
         # Each block is compiled on its own: one graph reused 60x, and the prompt trim's host
-        # sync stays outside the graph, so ``self.module`` is still the trace module.
-        return [module.transformer.transformer_blocks]
+        # sync stays outside the graph, so ``self.module`` is still the trace module. Fused
+        # blocks are left as they are (``fused_block.COMPILE_CORES``): their kernels are
+        # Triton already, and their eager forward runs the text stream on a second CUDA stream,
+        # which a compiled graph does not.
+        from difflet.backends.cuda.qwen_image import fused_block
+
+        cores = fused_block.core_list(module.transformer)
+        if cores is None:
+            return [module.transformer.transformer_blocks]
+        return [cores] if fused_block.COMPILE_CORES else []
 
     def get_example_inputs(self) -> tuple:
         cfg = self.dit_config
@@ -183,6 +192,18 @@ class CudaQwenImageTransformerApplication(GpuComponent):
             mask,
             None,
         )
+
+    def prefill_modulation(self, timesteps: torch.Tensor, batch: int = 1) -> int:
+        """Keep every block's modulation for a request's whole schedule before its first step
+        (``ModulationCache.prefill``): ``timesteps`` are the scheduler's, which the Qwen-Image
+        orchestrator hands the DiT as ``bf16(t) / 1000`` in the DiT's dtype, the values each
+        step's lookup is keyed by. Returns the steps added (0 without the cache)."""
+        cache = getattr(getattr(self.module, "transformer", None), "_difflet_modulation", None)
+        if cache is None:
+            return 0
+        values = (timesteps.to(device=self.device, dtype=self.dtype) / 1000.0).to(self.dtype)
+        with torch.no_grad():
+            return cache.prefill(self.module.transformer, values, int(batch))
 
     def forward(
         self,

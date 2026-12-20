@@ -8,8 +8,8 @@ attention (the ``[text ‖ image]`` concatenation, then a head-major copy), and 
 modulation and gated residual as two kernels. The kernels below do each chain in one pass, and
 attention reads the joint q, k and v in place.
 
-Each kernel computes what the modeling computes, with its fp32 arithmetic and its bf16 rounding
-points, so a block's outputs are bit-identical to the modeling's:
+Each kernel but one computes what the modeling computes, with its fp32 arithmetic and its bf16
+rounding points:
 
 - ``joint_qk_norm_rope``: per token and head the RMS statistic sums the 128 squares in the
   order of PyTorch's CUDA ``mean`` over a contiguous row (32 lanes each add four adjacent
@@ -23,23 +23,31 @@ points, so a block's outputs are bit-identical to the modeling's:
   copied into the same layout.
 - ``modulate``: ``bf16(bf16(x * bf16(1 + scale)) + shift)``, Diffusers' ``_modulate``.
 - ``gated_residual``: ``bf16(residual + bf16(gate * update))``.
+- ``norm_modulate``: the LayerNorm before each modulation and the modulation in one pass. Its
+  FP32 mean and variance reduce in another order than PyTorch's LayerNorm, so a few of its bf16
+  outputs differ from the two ops' by one step; it is as close to the exact result.
 
-The image stream's q/k/v projection and MLP run on ``linear.py``'s Triton GEMM, which writes
-the bias, the tanh GELU or the gated residual in its epilogue with the same rounding points, on
-the device and row counts where it was measured equal to cuBLAS (``linear.CONFIGS``); every
-other GEMM stays on cuBLAS. ``pack_qkv`` concatenates the image q, k and v weights into one
-tensor at load and leaves the three projections as views of it, so one GEMM produces q, k and v
-with no second copy of the weights. ``ModulationCache`` keeps each block's adaLN modulation per
-timestep: it depends on the timestep alone, and a request repeats the previous request's
-schedule when the step count and resolution match.
+The GEMMs run on ``linear.py``'s Triton GEMM, which writes the bias, the tanh GELU or the gated
+residual in its epilogue with the same rounding points, where ``linear.CONFIGS`` lists them for
+the device and row count, and on cuBLAS elsewhere. Its split tail and the text stream's configs
+add in another order than cuBLAS, so the block is not bit for bit the modeling's; it is as close
+to the block in FP32 (``tests/unit/backends/test_cuda_qwen_image_fused_block.py``).
+``pack_qkv`` concatenates each stream's q, k and v weights into one tensor at load and leaves the
+three projections as views of it, so one GEMM produces q, k and v with no second copy of the
+weights. ``ModulationCache`` keeps each block's adaLN modulation per timestep: it depends on the
+timestep alone, so the CUDA transformer fills it for a request's whole schedule before the first
+step (``ModulationCache.prefill``), and a request repeats the previous request's schedule when
+the step count and resolution match.
 
-``fuse_blocks`` replaces each block's ``forward`` with ``fused_block_forward`` at load. The CUDA
-transformer does this for a bf16 model on a one-device mesh, eager or compiled; tensor,
-sequence and context parallelism keep the modeling's forward. Under ``--torch-compile`` the
+In eager mode the text stream's work runs on a second CUDA stream beside the image stream's
+(``fused_block_body``). ``fuse_blocks`` replaces each block's ``forward`` with
+``fused_block_forward`` at load. The CUDA transformer does this for a bf16 model on a one-device
+mesh, eager or compiled; tensor, sequence and context parallelism keep the modeling's forward.
+Under ``--torch-compile`` the fused blocks stay as they are (``COMPILE_CORES``); with it on, the
 kernels are registered as custom operators (``torch.ops.difflet_qwen_image``), so each compiled
-block calls them as opaque nodes and inductor compiles what lies between them. A call the fused
-forward does not cover (a text mask, per-row text lengths, a ``modulate_index``) is handed back
-to the modeling's forward.
+block core calls them as opaque nodes and inductor compiles what lies between them. A call the
+fused forward does not cover (a text mask, per-row text lengths, a ``modulate_index``) is handed
+back to the modeling's forward.
 """
 
 from __future__ import annotations
@@ -99,45 +107,54 @@ if HAS_TRITON:
         )  # fmt: skip
 
     @triton.jit
-    def _norm_rope_heads(
-        src, weight, cos_row, sin_row, dst, mask, eps, HEAD: tl.constexpr, BLOCK_H: tl.constexpr
-    ):
-        """One token's heads: ``src`` and ``dst`` are ``[BLOCK_H, HEAD]`` pointer tiles."""
-        x = tl.load(src, mask=mask, other=0.0).to(tl.float32)
-        # PyTorch's mean over 128 contiguous values, in its order (module docstring).
-        e02, e13 = tl.split(tl.reshape(_square(x), [BLOCK_H, 32, 2, 2]))
+    def _rms_rows(x, R: tl.constexpr, HEAD: tl.constexpr):
+        """The sum of squares of each row of an FP32 ``[R, HEAD]`` tile in the order of PyTorch's
+        CUDA ``mean`` over a contiguous row (the module docstring)."""
+        e02, e13 = tl.split(tl.reshape(_square(x), [R, 32, 2, 2]))
         e0, e2 = tl.split(e02)
         e1, e3 = tl.split(e13)
         acc = ((e0 + e1) + e2) + e3
-        lo, hi = tl.split(tl.permute(tl.reshape(acc, [BLOCK_H, 2, 16]), (0, 2, 1)))
+        lo, hi = tl.split(tl.permute(tl.reshape(acc, [R, 2, 16]), (0, 2, 1)))
         acc = lo + hi
-        lo, hi = tl.split(tl.permute(tl.reshape(acc, [BLOCK_H, 2, 8]), (0, 2, 1)))
+        lo, hi = tl.split(tl.permute(tl.reshape(acc, [R, 2, 8]), (0, 2, 1)))
         acc = lo + hi
-        lo, hi = tl.split(tl.permute(tl.reshape(acc, [BLOCK_H, 2, 4]), (0, 2, 1)))
+        lo, hi = tl.split(tl.permute(tl.reshape(acc, [R, 2, 4]), (0, 2, 1)))
         acc = lo + hi
-        lo, hi = tl.split(tl.permute(tl.reshape(acc, [BLOCK_H, 2, 2]), (0, 2, 1)))
+        lo, hi = tl.split(tl.permute(tl.reshape(acc, [R, 2, 2]), (0, 2, 1)))
         acc = lo + hi
         lo, hi = tl.split(acc)
-        rstd = tl.rsqrt((lo + hi) * (1.0 / HEAD) + eps)
+        return lo + hi
+
+    @triton.jit
+    def _norm_rope(x, w, c, s, eps, R: tl.constexpr, HEAD: tl.constexpr):
+        """RMS norm with weight ``w`` and the rotary of each row of an FP32 ``[R, HEAD]`` tile of
+        bf16 values: ``bf16(x * rstd)``, ``bf16(that * w)``, then ``bf16(round(n * cos) +
+        round(rotate(n) * sin))`` with ``rotate(n) = (-odd, even)`` and the row's ``cos``/``sin``
+        (``[R, HEAD]`` or ``[1, HEAD]``)."""
+        rstd = tl.rsqrt(_rms_rows(x, R, HEAD) * (1.0 / HEAD) + eps)
         n = (x * rstd[:, None]).to(tl.bfloat16, fp_downcast_rounding="rtne").to(tl.float32)
-        w = tl.load(weight + tl.arange(0, HEAD)).to(tl.float32)
         n = (n * w[None, :]).to(tl.bfloat16, fp_downcast_rounding="rtne").to(tl.float32)
-        # n * cos + rotate(n) * sin with rotate(n) = (-odd, even): round(-o * s) = -round(o * s).
-        even, odd = tl.split(tl.reshape(n, [BLOCK_H, HEAD // 2, 2]))
-        c_even, c_odd = tl.split(tl.reshape(tl.load(cos_row + tl.arange(0, HEAD)), [HEAD // 2, 2]))
-        s_even, s_odd = tl.split(tl.reshape(tl.load(sin_row + tl.arange(0, HEAD)), [HEAD // 2, 2]))
-        pair: tl.constexpr = [BLOCK_H, HEAD // 2]
-        out_even = _mul_sub(
-            even,
-            tl.broadcast_to(c_even[None, :], pair),
-            odd,
-            tl.broadcast_to(s_even[None, :], pair),
+        even, odd = tl.split(tl.reshape(n, [R, HEAD // 2, 2]))
+        c_even, c_odd = tl.split(tl.reshape(tl.broadcast_to(c, [R, HEAD]), [R, HEAD // 2, 2]))
+        s_even, s_odd = tl.split(tl.reshape(tl.broadcast_to(s, [R, HEAD]), [R, HEAD // 2, 2]))
+        out_even = _mul_sub(even, c_even, odd, s_even)
+        out_odd = _mul_add(odd, c_odd, even, s_odd)
+        return tl.reshape(tl.join(out_even, out_odd), [R, HEAD]).to(
+            tl.bfloat16, fp_downcast_rounding="rtne"
         )
-        out_odd = _mul_add(
-            odd, tl.broadcast_to(c_odd[None, :], pair), even, tl.broadcast_to(s_odd[None, :], pair)
-        )
-        out = tl.reshape(tl.join(out_even, out_odd), [BLOCK_H, HEAD])
-        tl.store(dst, out.to(tl.bfloat16, fp_downcast_rounding="rtne"), mask=mask)
+
+    @triton.jit
+    def _norm_rope_heads(
+        src, weight, cos_row, sin_row, dst, mask, eps, HEAD: tl.constexpr, BLOCK_H: tl.constexpr
+    ):
+        """One token's heads: ``src`` and ``dst`` are ``[BLOCK_H, HEAD]`` pointer tiles
+        (``_norm_rope``: the RMS norm, its weight and the rotary)."""
+        x = tl.load(src, mask=mask, other=0.0).to(tl.float32)
+        d = tl.arange(0, HEAD)
+        w = tl.load(weight + d).to(tl.float32)
+        c = tl.load(cos_row + d)[None, :]
+        s = tl.load(sin_row + d)[None, :]
+        tl.store(dst, _norm_rope(x, w, c, s, eps, BLOCK_H, HEAD), mask=mask)
 
     @triton.jit
     def _joint_qk_norm_rope_kernel(
@@ -147,8 +164,8 @@ if HAS_TRITON:
         HEAD: tl.constexpr, BLOCK_H: tl.constexpr,
     ):  # fmt: skip
         """Axis 0: one joint row (``[text ‖ image]`` per sample); axis 1: q, k or v."""
-        row = tl.program_id(0).to(tl.int64)
         which = tl.program_id(1)
+        row = tl.program_id(0).to(tl.int64)
         sample = row // (s_txt + s_img)
         token = row % (s_txt + s_img)
         head = tl.arange(0, BLOCK_H).to(tl.int64)[:, None]
@@ -198,6 +215,29 @@ if HAS_TRITON:
         )
 
     @triton.jit
+    def _norm_modulate_kernel(
+        x, shift, scale, out, rows_per_sample, n, mod_stride, eps, BLOCK: tl.constexpr
+    ):
+        """One row: the LayerNorm without affine in FP32 (mean, then the mean square of the
+        centred row), rounded to bf16, then ``_modulate_kernel``'s modulation."""
+        row = tl.program_id(0).to(tl.int64)
+        cols = tl.arange(0, BLOCK)
+        mask = cols < n
+        sample = row // rows_per_sample
+        v = tl.load(x + row * n + cols, mask=mask, other=0.0).to(tl.float32)
+        mean = tl.sum(v, axis=0) / n
+        d = tl.where(mask, v - mean, 0.0)
+        rstd = tl.rsqrt(tl.sum(d * d, axis=0) / n + eps)
+        y = (d * rstd).to(tl.bfloat16, fp_downcast_rounding="rtne").to(tl.float32)
+        s = tl.load(scale + sample * mod_stride + cols, mask=mask, other=0.0).to(tl.float32)
+        b = tl.load(shift + sample * mod_stride + cols, mask=mask, other=0.0).to(tl.float32)
+        one_plus = (1.0 + s).to(tl.bfloat16, fp_downcast_rounding="rtne").to(tl.float32)
+        m = (y * one_plus).to(tl.bfloat16, fp_downcast_rounding="rtne").to(tl.float32)
+        tl.store(
+            out + row * n + cols, (m + b).to(tl.bfloat16, fp_downcast_rounding="rtne"), mask=mask
+        )
+
+    @triton.jit
     def _gated_residual_kernel(
         res, upd, gate, out, rows_per_sample, n, gate_stride, BLOCK: tl.constexpr
     ):
@@ -230,6 +270,37 @@ def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch
         BLOCK=_ROW_BLOCK, num_warps=4, enable_fp_fusion=False,
     )  # fmt: skip
     return out
+
+
+def norm_modulate(
+    x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor, eps: float
+) -> torch.Tensor:
+    """``modulate(layer_norm(x), shift, scale)`` in one pass, for a LayerNorm without affine:
+    the norm's statistics in FP32 over each row, its output rounded to bf16, then the
+    modulation's rounding points (``modulate``)."""
+    batch, tokens, channels = x.shape
+    x = x.contiguous()
+    out = torch.empty_like(x)
+    if out.numel() == 0:
+        return out
+    if not (shift.stride(-1) == scale.stride(-1) == 1 and shift.stride(0) == scale.stride(0)):
+        shift, scale = shift.contiguous(), scale.contiguous()
+    _norm_modulate_kernel[(batch * tokens,)](
+        x, shift, scale, out, tokens, channels, shift.stride(0), float(eps),
+        BLOCK=triton.next_power_of_2(channels), num_warps=8, enable_fp_fusion=False,
+    )  # fmt: skip
+    return out
+
+
+NORM_MODULATE = True  # each LayerNorm and its modulation as one kernel (``norm_modulate``, eager)
+
+
+def _norm_mod(norm, x, shift, scale):
+    """``modulate(norm(x), shift, scale)``: one kernel in eager mode (``norm_modulate``), else
+    the norm and the modulation kernel."""
+    if NORM_MODULATE and not torch.compiler.is_compiling() and x.is_cuda:
+        return norm_modulate(x, shift, scale, norm.eps)
+    return _op("modulate")(norm(x), shift, scale)
 
 
 def gated_residual(
@@ -287,29 +358,10 @@ def joint_qk_norm_rope(txt_qkv, img_qkv, norms, txt_rope, img_rope, eps: float, 
     return q_out, k_out, v_out
 
 
-def _attention(attn, hidden_states, encoder_hidden_states, image_rotary_emb, gemms):
-    """``_QwenImageTrainiumAttnProcessor``'s joint attention on one device without a mask: the
-    q/k norms, rotary and joint layout in one kernel, SDPA on ``(B, H, S, D)`` views of it."""
-    packed = getattr(attn, "_difflet_packed_qkv", None)
-    config = None
-    if packed is not None:
-        weight, bias = packed
-        rows = hidden_states.numel() // weight.shape[1]
-        config = qlinear.config_for(rows, weight.shape[1], weight.shape[0], qlinear.EPI_BIAS, gemms)
-    if config is not None:
-        # One GEMM for the image stream (``pack_qkv``): its columns are the three projections'.
-        qkv = _op("linear")(
-            hidden_states, weight, bias, epilogue=qlinear.EPI_BIAS, residual=None, gate=None,
-            config=config,
-        )  # fmt: skip
-        img = qkv.split(attn.to_q.out_features, dim=-1)
-    else:
-        img = (attn.to_q(hidden_states), attn.to_k(hidden_states), attn.to_v(hidden_states))
-    txt = (
-        attn.add_q_proj(encoder_hidden_states),
-        attn.add_k_proj(encoder_hidden_states),
-        attn.add_v_proj(encoder_hidden_states),
-    )
+def _joint_attention(attn, img, txt, image_rotary_emb):
+    """``_QwenImageTrainiumAttnProcessor``'s joint attention on one device without a mask, from
+    each stream's ``(q, k, v)``: the q/k norms, rotary and joint layout in one kernel, SDPA on
+    ``(B, H, S, D)`` views of it. Returns the image and text rows of its output."""
     img_freqs, txt_freqs = image_rotary_emb
     norms = (
         attn.norm_added_q.weight,
@@ -321,13 +373,39 @@ def _attention(attn, hidden_states, encoder_hidden_states, image_rotary_emb, gem
     q, k, v = _op("joint_qk_norm_rope")(
         [*txt, *img], list(norms), [tcos, tsin, icos, isin], attn.norm_q.eps, attn.heads
     )
+    return _sdpa_joint(q, k, v, txt[0].shape[1])
+
+
+def _sdpa_joint(q, k, v, s_txt: int):
+    """SDPA on ``(B, H, S, D)`` views of the joint ``(B, S, H, D)`` q, k and v; the image and
+    text rows of its output."""
     out = attention(
         q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
         scale=1.0 / math.sqrt(HEAD_DIM), causal=False,
     )  # fmt: skip
     out = out.transpose(1, 2).flatten(2, 3)
-    s_txt = encoder_hidden_states.shape[1]
     return out[:, s_txt:], out[:, :s_txt]
+
+
+def _qkv(x, packed, projections, gemms):
+    """One stream's q, k and v: one GEMM on the packed weight (``pack_qkv``) where ``gemms``
+    lists it at this many rows (Triton, or cuBLAS for ``linear.CUBLAS``), read as column slices;
+    else the three projections."""
+    config = None
+    if packed is not None:
+        weight, bias = packed
+        config = qlinear.config_for(
+            x.numel() // weight.shape[1], weight.shape[1], weight.shape[0], qlinear.EPI_BIAS, gemms
+        )
+    if config is None:
+        return tuple(proj(x) for proj in projections)
+    if config == qlinear.CUBLAS:
+        qkv = F.linear(x if x.is_contiguous() else x.contiguous(), weight, bias)
+    else:
+        qkv = _op("linear")(
+            x, weight, bias, epilogue=qlinear.EPI_BIAS, residual=None, gate=None, config=config
+        )
+    return qkv.split(projections[0].out_features, dim=-1)
 
 
 def _project(x, weight, bias, epilogue, gemms, residual=None, gate=None):
@@ -336,7 +414,7 @@ def _project(x, weight, bias, epilogue, gemms, residual=None, gate=None):
     and the separate kernel."""
     k, n = weight.shape[1], weight.shape[0]
     config = qlinear.config_for(x.numel() // k, k, n, epilogue, gemms)
-    if config is not None:
+    if config is not None and config != qlinear.CUBLAS:
         return _op("linear")(
             x, weight, bias, epilogue=epilogue, residual=residual, gate=gate, config=config
         )
@@ -382,37 +460,125 @@ def fused_block_forward(
             block, hidden_states, encoder_hidden_states, encoder_hidden_states_mask, temb,
             image_rotary_emb, joint_attention_kwargs, modulate_index,
         )  # fmt: skip
-    img_mod1, img_mod2 = block.img_mod(temb).chunk(2, dim=-1)
-    txt_mod1, txt_mod2 = block.txt_mod(temb).chunk(2, dim=-1)
+    img_mod, txt_mod = block.img_mod(temb), block.txt_mod(temb)
+    slot = block.__dict__.get("_difflet_core")
+    if slot is not None:
+        core = slot[0][slot[1]]
+        if not isinstance(core, BlockCore):  # its compiled wrapper (``BlockCore``)
+            return core(hidden_states, encoder_hidden_states, img_mod, txt_mod, image_rotary_emb)
+    return fused_block_body(
+        block, hidden_states, encoder_hidden_states, img_mod, txt_mod, image_rotary_emb
+    )
+
+
+def fused_block_body(
+    block, hidden_states, encoder_hidden_states, img_mod, txt_mod, image_rotary_emb
+):
+    """``fused_block_forward`` after the modulations: ``img_mod`` and ``txt_mod`` are the block's
+    ``img_mod(temb)`` and ``txt_mod(temb)``.
+
+    In eager mode on CUDA the text stream's work (its norms, modulations, q/k/v, output
+    projection and MLP: a few hundred rows against the same weights as the image stream's
+    thousands, so bound by reading the weights) runs on a second CUDA stream
+    (``text_stream``) beside the image stream's compute-bound GEMMs, joining for the joint
+    attention and at the end of the block. Each kernel computes what it computes on one stream."""
+    side = text_stream(hidden_states)
+    main = torch.cuda.current_stream(hidden_states.device) if side is not None else None
+    img_mod1, img_mod2 = img_mod.chunk(2, dim=-1)
+    txt_mod1, txt_mod2 = txt_mod.chunk(2, dim=-1)
     i_shift1, i_scale1, i_gate1 = img_mod1.chunk(3, dim=-1)
     t_shift1, t_scale1, t_gate1 = txt_mod1.chunk(3, dim=-1)
-    modulate_ = _op("modulate")
-    img_in = modulate_(block.img_norm1(hidden_states), i_shift1, i_scale1)
-    txt_in = modulate_(block.txt_norm1(encoder_hidden_states), t_shift1, t_scale1)
     attn = block.attn
     gemms = getattr(block, "_difflet_gemms", None) or {}
-    img_attn, txt_attn = _attention(attn, img_in, txt_in, image_rotary_emb, gemms)
     gated = qlinear.EPI_GATED
+
+    _fork(side, main, encoder_hidden_states, txt_mod)
+    with _on(side):
+        txt_in = _norm_mod(block.txt_norm1, encoder_hidden_states, t_shift1, t_scale1)
+        txt = _qkv(
+            txt_in, getattr(attn, "_difflet_packed_txt_qkv", None),
+            (attn.add_q_proj, attn.add_k_proj, attn.add_v_proj), gemms,
+        )  # fmt: skip
+    img_in = _norm_mod(block.img_norm1, hidden_states, i_shift1, i_scale1)
+    img = _qkv(
+        img_in, getattr(attn, "_difflet_packed_qkv", None), (attn.to_q, attn.to_k, attn.to_v),
+        gemms,
+    )  # fmt: skip
+    _join(side, main, *txt)
+    img_attn, txt_attn = _joint_attention(attn, img, txt, image_rotary_emb)
+
+    _fork(side, main, txt_attn)
+    with _on(side):
+        encoder_hidden_states = _project(
+            txt_attn, attn.to_add_out.weight, attn.to_add_out.bias, gated, gemms,
+            encoder_hidden_states, t_gate1,
+        )  # fmt: skip
+        t_shift2, t_scale2, t_gate2 = txt_mod2.chunk(3, dim=-1)
+        encoder_hidden_states = _mlp(
+            block.txt_mlp, _norm_mod(block.txt_norm2, encoder_hidden_states, t_shift2, t_scale2),
+            encoder_hidden_states, t_gate2, gemms,
+        )  # fmt: skip
     hidden_states = _project(
         img_attn, attn.to_out[0].weight, attn.to_out[0].bias, gated, gemms, hidden_states,
         i_gate1,
     )  # fmt: skip
-    encoder_hidden_states = _project(
-        txt_attn, attn.to_add_out.weight, attn.to_add_out.bias, gated, gemms,
-        encoder_hidden_states, t_gate1,
-    )  # fmt: skip
-
     i_shift2, i_scale2, i_gate2 = img_mod2.chunk(3, dim=-1)
     hidden_states = _mlp(
-        block.img_mlp, modulate_(block.img_norm2(hidden_states), i_shift2, i_scale2),
+        block.img_mlp, _norm_mod(block.img_norm2, hidden_states, i_shift2, i_scale2),
         hidden_states, i_gate2, gemms,
     )  # fmt: skip
-    t_shift2, t_scale2, t_gate2 = txt_mod2.chunk(3, dim=-1)
-    encoder_hidden_states = _mlp(
-        block.txt_mlp, modulate_(block.txt_norm2(encoder_hidden_states), t_shift2, t_scale2),
-        encoder_hidden_states, t_gate2, gemms,
-    )  # fmt: skip
+    _join(side, main, encoder_hidden_states)
     return encoder_hidden_states, hidden_states
+
+
+TEXT_STREAM = True  # run the text stream on its own CUDA stream in eager mode (``text_stream``)
+# Compile the cores under ``--torch-compile``. Off: Inductor's graph of a core runs the same
+# opaque kernels on one stream, with its own LayerNorm, and measured slower than the eager
+# forward (which overlaps the text stream) on the one-GPU 1024x1024 DiT forward.
+COMPILE_CORES = False
+_TEXT_STREAMS: dict[torch.device, torch.cuda.Stream] = {}
+
+
+def text_stream(x: torch.Tensor):
+    """The CUDA stream the text stream's kernels run on beside the image stream's, one per
+    device: in eager mode on CUDA while ``TEXT_STREAM`` is on, else None (one stream; under
+    ``torch.compile`` the block's graph keeps its order)."""
+    if not TEXT_STREAM or x.device.type != "cuda" or torch.compiler.is_compiling():
+        return None
+    stream = _TEXT_STREAMS.get(x.device)
+    if stream is None:
+        stream = _TEXT_STREAMS[x.device] = torch.cuda.Stream(x.device)
+    return stream
+
+
+@contextmanager
+def _on(stream):
+    """``torch.cuda.stream(stream)``, or nothing for None."""
+    if stream is None:
+        yield
+        return
+    with torch.cuda.stream(stream):
+        yield
+
+
+def _fork(side, main, *used):
+    """``side`` waits for the work queued on ``main`` so far; ``used`` (tensors from ``main``
+    that ``side`` reads) stay allocated until ``side``'s work on them is done."""
+    if side is None:
+        return
+    side.wait_stream(main)
+    for t in used:
+        t.record_stream(side)
+
+
+def _join(side, main, *made):
+    """``main`` waits for the work queued on ``side``; ``made`` (tensors from ``side`` that
+    ``main`` reads) stay allocated until ``main``'s work on them is done."""
+    if side is None:
+        return
+    main.wait_stream(side)
+    for t in made:
+        t.record_stream(main)
 
 
 def _mlp(mlp, x, residual, gate, gemms):
@@ -465,26 +631,28 @@ def _is_tanh_gelu_mlp(mlp) -> bool:
 
 
 def pack_qkv(attn) -> bool:
-    """Pack the image stream's q, k and v projections into one ``(3 * inner, dim)`` weight and
-    bias; the three projections' parameters become views of it (no second copy).
+    """Pack each stream's q, k and v projections into one ``(3 * inner, dim)`` weight and bias
+    (``attn._difflet_packed_qkv`` for the image stream, ``attn._difflet_packed_txt_qkv`` for the
+    text stream); the projections' parameters become views of it (no second copy).
 
-    The fused forward then runs the image q, k and v as one Triton GEMM where ``linear`` lists it
-    (``linear.CONFIGS``), reading q, k and v as column slices of its output; each column is the
-    dot product the separate cuBLAS GEMM computes, K in the same order, so the result is
-    bit-identical. Anywhere else (other row counts, another device, the modeling's forward) the
-    three projections run as before on their views. The text stream is not packed: at some text
-    lengths cuBLAS runs the 3072-wide GEMM with a kernel that splits K and the 9216-wide one
-    without, so the two differ. Returns False, packing nothing, when a projection has no bias."""
-    group = (attn.to_q, attn.to_k, attn.to_v)
-    if any(proj.bias is None for proj in group):
+    The fused forward then runs a stream's q, k and v as one GEMM where ``linear`` lists it
+    (``linear.CONFIGS``), reading q, k and v as column slices of its output. Anywhere else (other
+    row counts, another device, the modeling's forward) the three projections run as before on
+    their views. Returns False, packing nothing, when a projection has no bias."""
+    streams = (
+        ("_difflet_packed_qkv", (attn.to_q, attn.to_k, attn.to_v)),
+        ("_difflet_packed_txt_qkv", (attn.add_q_proj, attn.add_k_proj, attn.add_v_proj)),
+    )
+    if any(proj.bias is None for _, group in streams for proj in group):
         return False
-    weight = torch.cat([proj.weight.detach() for proj in group])
-    bias = torch.cat([proj.bias.detach() for proj in group])
-    for i, proj in enumerate(group):
-        rows = slice(i * proj.out_features, (i + 1) * proj.out_features)
-        proj.weight = torch.nn.Parameter(weight[rows], requires_grad=False)
-        proj.bias = torch.nn.Parameter(bias[rows], requires_grad=False)
-    attn._difflet_packed_qkv = (weight, bias)
+    for name, group in streams:
+        weight = torch.cat([proj.weight.detach() for proj in group])
+        bias = torch.cat([proj.bias.detach() for proj in group])
+        for i, proj in enumerate(group):
+            rows = slice(i * proj.out_features, (i + 1) * proj.out_features)
+            proj.weight = torch.nn.Parameter(weight[rows], requires_grad=False)
+            proj.bias = torch.nn.Parameter(bias[rows], requires_grad=False)
+        setattr(attn, name, (weight, bias))
     return True
 
 
@@ -494,11 +662,14 @@ class ModulationCache:
     A Qwen-Image block's modulation is a function of the timestep alone (``temb`` is the
     timestep's embedding; no guidance embedding), yet each denoise step recomputes it: 120
     GEMVs that read 13.6 GB of weights. The CUDA transformer sets ``key`` (the bf16 timestep
-    values the DiT embeds) around each forward; the first forward at a timestep computes the
-    modulations as the modeling does and keeps them, and a later forward at the same timestep
-    (the next request on the same schedule) reuses those tensors, so its output is bit-identical.
-    At most ``max_steps`` timesteps are kept, least recently used first out (about 4.4 MB each
-    for one image at Qwen-Image's width). Without a key nothing is cached."""
+    values the DiT embeds) around each forward and reuses what is kept under it. Before a
+    request's first step the CUDA application fills in its whole schedule (``prefill``): per
+    block and stream one GEMM over the steps not kept yet, so each weight is read once a
+    request instead of once a step (the same products, summed by a GEMM kernel rather than a
+    GEMV, so the last bits can differ from a step's own). A forward at a timestep that is not
+    kept computes the modulations as the modeling does and keeps them. At most ``max_steps``
+    timesteps are kept, least recently used first out (about 4.4 MB each for one image at
+    Qwen-Image's width). Without a key nothing is cached."""
 
     def __init__(self, max_steps: int = 64):
         self.max_steps = int(max_steps)
@@ -525,13 +696,47 @@ class ModulationCache:
     def clear(self) -> None:
         self._steps.clear()
 
+    @staticmethod
+    def _key(values: torch.Tensor, dtype: torch.dtype) -> tuple:
+        values = values.detach().to(dtype).reshape(-1)
+        return (str(dtype), tuple(values.view(_BITS[values.element_size()]).tolist()))
+
+    def prefill(self, transformer, timesteps: torch.Tensor, batch: int = 1) -> int:
+        """Keep every block's modulation for the timestep values ``timesteps`` (one per step,
+        the DiT's input values in its dtype), each step's for ``batch`` images, before the steps
+        run: one timestep embedding for the steps not kept yet and, per block, one GEMM over
+        them for ``img_mod`` and one for ``txt_mod``, so each weight is read once rather than
+        once per step. Returns the number of steps added; 0 (nothing changed) when the schedule
+        would not fit in ``max_steps``."""
+        values = timesteps.detach().reshape(-1)
+        bits = values.view(_BITS[values.element_size()]).tolist()
+        steps = {}  # each step's key, first occurrence, in schedule order
+        for i, b in enumerate(bits):
+            steps.setdefault((str(values.dtype), (b,) * batch), i)
+        if len(steps) > self.max_steps:
+            return 0
+        new = [(key, i) for key, i in steps.items() if key not in self._steps]
+        if not new:
+            return 0
+        rows = values[[i for _, i in new]]
+        temb = transformer.time_text_embed(rows, rows)  # (its hidden_states argument: the dtype)
+        for index, block in enumerate(transformer.transformer_blocks):
+            for name in ("img", "txt"):
+                modulation = getattr(block, f"{name}_mod")
+                out = type(modulation).forward(modulation, temb)
+                for row, (key, _) in enumerate(new):
+                    self.key = key
+                    value = out[row : row + 1]
+                    self.put((index, name), value if batch == 1 else value.repeat(batch, 1))
+        self.key = None
+        return len(new)
+
     @contextmanager
     def step(self, timestep: torch.Tensor, dtype: torch.dtype):
         """Key the blocks' lookups to this forward's timestep: its values in the DiT's dtype
         (the diffusers forward casts the timestep to it before embedding it). Reads the
         timestep on the host: the forward's prompt trim syncs at the same point."""
-        values = timestep.detach().to(dtype).reshape(-1)
-        self.key = (str(dtype), tuple(values.view(_BITS[values.element_size()]).tolist()))
+        self.key = self._key(timestep, dtype)
         try:
             yield
         finally:
@@ -574,16 +779,46 @@ def install_modulation_cache(transformer, *, max_steps: int = 64) -> ModulationC
     return cache
 
 
+class BlockCore(torch.nn.Module):
+    """A fused block's work after its modulations (``fused_block_body``), as a module: what
+    ``torch.compile`` wraps. The block's forward looks its modulations up eagerly (the
+    ``ModulationCache`` reads host-side keys) and then calls its core, so the compiled graph
+    has no break in it. Cores are kept in ``transformer._difflet_cores``, a list outside the
+    transformer's module tree (``core_list``), and each block finds its own there by index, so
+    the compiled wrapper that replaces a core in the list is what the block calls."""
+
+    def __init__(self, block):
+        super().__init__()
+        self.block = block
+
+    def forward(self, hidden_states, encoder_hidden_states, img_mod, txt_mod, image_rotary_emb):
+        return fused_block_body(
+            self.block, hidden_states, encoder_hidden_states, img_mod, txt_mod, image_rotary_emb
+        )
+
+
+def core_list(transformer) -> torch.nn.ModuleList | None:
+    """The fused blocks' ``BlockCore`` list when every block is fused (what the CUDA transformer
+    compiles instead of the blocks), else None."""
+    cores = transformer.__dict__.get("_difflet_cores")
+    if cores is None or len(cores) != len(transformer.transformer_blocks):
+        return None
+    return cores
+
+
 def fuse_blocks(transformer, *, pack: bool = True) -> int:
-    """Give every block of a loaded bf16 Qwen-Image DiT that ``_fits`` the fused forward and its
-    packed q/k/v projections (``pack_qkv``); other blocks keep the modeling's. Returns the
-    number of blocks changed (0 without Triton)."""
+    """Give every block of a loaded bf16 Qwen-Image DiT that ``_fits`` the fused forward, its
+    core (``BlockCore``) and its packed q/k/v projections (``pack_qkv``); other blocks keep the
+    modeling's. Returns the number of blocks changed (0 without Triton)."""
     if not HAS_TRITON:
         return 0
     fused = [b for b in transformer.transformer_blocks if _fits(b)]
-    for block in fused:
+    cores = torch.nn.ModuleList([BlockCore(block) for block in fused])
+    transformer.__dict__["_difflet_cores"] = cores  # not a submodule: no second copy of keys
+    for index, block in enumerate(fused):
         block.forward = types.MethodType(fused_block_forward, block)
         block._difflet_gemms = qlinear.configs_for(next(block.parameters()).device)
+        block.__dict__["_difflet_core"] = (cores, index)
         if pack:
             pack_qkv(block.attn)
     return len(fused)
