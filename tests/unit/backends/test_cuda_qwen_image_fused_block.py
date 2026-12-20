@@ -148,29 +148,29 @@ def test_fits_takes_one_device_blocks_of_whole_128_wide_heads(fused):
     assert not any(fused._fits(b) for b in (cp, constmax, zeroed))
 
 
-def test_pack_qkv_leaves_the_projections_as_views_of_one_weight(fused):
+def test_pack_qkv_leaves_the_image_projections_as_views_of_one_weight(fused):
     block = _block(256, 2, "cpu")
     attn = block.attn
-    groups = (
-        (attn.to_q, attn.to_k, attn.to_v),
-        (attn.add_q_proj, attn.add_k_proj, attn.add_v_proj),
-    )
-    before = [(p.weight.clone(), p.bias.clone()) for g in groups for p in g]
+    image = (attn.to_q, attn.to_k, attn.to_v)
+    text = (attn.add_q_proj, attn.add_k_proj, attn.add_v_proj)
+    before = [(p.weight.clone(), p.bias.clone()) for p in image + text]
+    text_weights = [p.weight for p in text]
     inputs = _block_inputs(256, 1, 24, 7, "cpu")
     want = _run(block, *inputs)
     assert fused.pack_qkv(attn)
-    for (weight, bias), group in zip(attn._difflet_packed_qkv, groups):
-        assert weight.shape == (3 * 256, 256) and bias.shape == (3 * 256,)
-        for i, proj in enumerate(group):
-            assert proj.weight.untyped_storage().data_ptr() == weight.untyped_storage().data_ptr()
-            assert torch.equal(proj.weight, weight[i * 256 : (i + 1) * 256])
-            assert torch.equal(proj.bias, bias[i * 256 : (i + 1) * 256])
-    after = [(p.weight, p.bias) for g in groups for p in g]
+    weight, bias = attn._difflet_packed_qkv
+    assert weight.shape == (3 * 256, 256) and bias.shape == (3 * 256,)
+    for i, proj in enumerate(image):
+        assert proj.weight.untyped_storage().data_ptr() == weight.untyped_storage().data_ptr()
+        assert torch.equal(proj.weight, weight[i * 256 : (i + 1) * 256])
+        assert torch.equal(proj.bias, bias[i * 256 : (i + 1) * 256])
+    assert all(p.weight is w for p, w in zip(text, text_weights))  # the text stream is not packed
+    after = [(p.weight, p.bias) for p in image + text]
     assert all(torch.equal(a, b) for pair in zip(before, after) for a, b in zip(*pair))
     # The modeling's forward (a masked call takes it) reads the same weights through the views.
     assert all(torch.equal(g, w) for g, w in zip(_run(block, *inputs), want))
     no_bias = _block(256, 2, "cpu")
-    no_bias.attn.add_k_proj.bias = None
+    no_bias.attn.to_k.bias = None
     assert not fused.pack_qkv(no_bias.attn)
     assert not hasattr(no_bias.attn, "_difflet_packed_qkv")
 
@@ -244,32 +244,45 @@ def test_the_kernels_equal_the_modeling_ops(fused, batch, text):
 def test_a_compiled_fused_block_calls_the_kernels_in_one_graph(fused, monkeypatch):
     import types
 
+    from difflet.backends.cuda.qwen_image import linear as qlinear
+
     block = _block(3072, 24, "cuda")
     inputs = _block_inputs(3072, 1, 1024, 15, "cuda")
     assert fused.pack_qkv(block.attn)
+    block._difflet_gemms = qlinear.configs_for(torch.device("cuda"))
     block.forward = types.MethodType(fused.fused_block_forward, block)
     want = _run(block, *inputs)
     calls = []
     for name in ("modulate", "joint_qk_norm_rope"):
         real = getattr(fused, name)
         monkeypatch.setattr(fused, name, lambda *a, r=real, n=name: calls.append(n) or r(*a))
+    real_linear = qlinear.linear
+    monkeypatch.setattr(
+        qlinear, "linear", lambda *a, **k: calls.append("linear") or real_linear(*a, **k)
+    )
     torch._dynamo.reset()
     # fullgraph: the fused forward traces whole, its kernels as the custom ops.
     got = _run(torch.compile(block, dynamic=True, fullgraph=True), *inputs)
     assert calls.count("modulate") == 4 and calls.count("joint_qk_norm_rope") == 1
+    # The image q/k/v and MLP GEMMs, on the device their configs were measured on.
+    assert calls.count("linear") == (3 if block._difflet_gemms else 0)
+    # Inductor compiles the LayerNorms between the kernels in its own order: close, not equal.
     for g, w in zip(got, want):
-        assert torch.equal(g, w)
+        assert (g.float() - w.float()).norm() <= 1e-2 * w.float().norm()
 
 
 @on_cuda
 @pytest.mark.parametrize("batch", [1, 2])
-@pytest.mark.parametrize("packed", [False, True])
-def test_a_block_at_qwen_image_width_equals_the_modeling(fused, batch, packed):
+@pytest.mark.parametrize("gemms", [False, True])
+def test_a_block_at_qwen_image_width_equals_the_modeling(fused, batch, gemms):
+    from difflet.backends.cuda.qwen_image import linear as qlinear
+
     block = _block(3072, 24, "cuda")
     inputs = _block_inputs(3072, batch, 1024, 15, "cuda")
     want = _run(block, *inputs)
-    if packed:
+    if gemms:  # packed image q/k/v, and the Triton GEMMs where the device has configs
         assert fused.pack_qkv(block.attn)
+        block._difflet_gemms = qlinear.configs_for(torch.device("cuda"))
     got = _run(block, *inputs, forward=fused.fused_block_forward)
     assert all(torch.equal(g, w) for g, w in zip(got, want))
 

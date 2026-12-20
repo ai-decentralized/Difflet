@@ -2,8 +2,8 @@
 
 The routing test runs on any host. The kernel tests need ``DIFFLET_BACKEND=cuda``, Triton and a
 CUDA device (the epilogue's inline PTX does not run in Triton's interpreter): each epilogue on
-each listed config, and the tanh GELU on every bf16 value, equal ``F.linear`` and PyTorch's
-ops.
+each listed config, each listed GEMM over its row range on the device it was measured on, and
+the tanh GELU on every bf16 value, equal ``F.linear`` and PyTorch's ops.
 """
 
 from __future__ import annotations
@@ -33,17 +33,21 @@ def qlinear():
     return linear
 
 
-def test_one_row_and_unlisted_gemms_stay_on_cublas(qlinear, monkeypatch):
+def test_a_gemm_runs_here_only_when_listed_at_its_row_count_on_the_device(qlinear, monkeypatch):
     config = (128, 128, 64, 8, 8, 3)
-    monkeypatch.setattr(
-        qlinear, "CONFIGS", {("image", 64, 32, 0): config, ("text", 64, 32, 0): config}
-    )
-    assert qlinear.config_for(4096, 64, 32, 0) == config
-    assert qlinear.config_for(256, 64, 32, 0) == config
-    assert qlinear.config_for(255, 64, 32, 0) == config  # the text entry
-    assert qlinear.config_for(1, 64, 32, 0) is None
-    assert qlinear.config_for(4096, 64, 32, 1) is None
-    assert qlinear.config_for(4096, 128, 32, 0) is None
+    configs = {(64, 32, 0): (769, config)}
+    assert qlinear.config_for(769, 64, 32, 0, configs) == config
+    assert qlinear.config_for(qlinear.MAX_ROWS, 64, 32, 0, configs) == config
+    assert qlinear.config_for(768, 64, 32, 0, configs) is None  # where cuBLAS may split K
+    assert qlinear.config_for(qlinear.MAX_ROWS + 1, 64, 32, 0, configs) is None
+    assert qlinear.config_for(4096, 64, 32, 1, configs) is None
+    assert qlinear.config_for(4096, 128, 32, 0, configs) is None
+    assert qlinear.configs_for(torch.device("cpu")) == {}
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device=None: "another GPU")
+    assert qlinear.configs_for(torch.device("cuda")) == {}
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device=None: qlinear.DEVICE)
+    want = qlinear.CONFIGS if qlinear.HAS_TRITON else {}
+    assert qlinear.configs_for(torch.device("cuda")) == want
 
 
 def _reference(x, weight, bias, epilogue, residual=None, gate=None):
@@ -56,7 +60,7 @@ def _reference(x, weight, bias, epilogue, residual=None, gate=None):
 
 
 def _configs(qlinear):
-    listed = sorted(set(qlinear.CONFIGS.values()))
+    listed = sorted({config for _, config in qlinear.CONFIGS.values()})
     return listed or [(128, 128, 64, 8, 8, 3)]
 
 
@@ -80,19 +84,21 @@ def test_each_epilogue_equals_cublas_and_the_op_after_it(qlinear, epilogue, batc
 
 
 @on_cuda
-def test_the_listed_configs_equal_cublas_at_qwen_image_shapes(qlinear):
-    for (rows, k, n, epilogue), config in qlinear.CONFIGS.items():
-        m = 4096 if rows == "image" else 77
-        x = torch.randn(1, m, k, dtype=BF16, device="cuda")
+def test_the_listed_gemms_equal_cublas_over_their_rows_on_the_device(qlinear):
+    if torch.cuda.get_device_name() != qlinear.DEVICE:
+        pytest.skip(f"CONFIGS was measured on {qlinear.DEVICE}")
+    for (k, n, epilogue), (fewest, config) in qlinear.CONFIGS.items():
         weight = torch.randn(n, k, dtype=BF16, device="cuda") / k**0.5
         bias = torch.randn(n, dtype=BF16, device="cuda")
-        residual = torch.randn(1, m, n, dtype=BF16, device="cuda")
         gate = torch.randn(1, n, dtype=BF16, device="cuda")
-        want = _reference(x, weight, bias, epilogue, residual, gate)
-        got = qlinear.linear(
-            x, weight, bias, epilogue=epilogue, residual=residual, gate=gate, config=config
-        )
-        assert torch.equal(got, want), (rows, k, n, epilogue)
+        for m in (fewest, fewest + 1, 1000, 4096, qlinear.MAX_ROWS):
+            x = torch.randn(1, m, k, dtype=BF16, device="cuda")
+            residual = torch.randn(1, m, n, dtype=BF16, device="cuda")
+            want = _reference(x, weight, bias, epilogue, residual, gate)
+            got = qlinear.linear(
+                x, weight, bias, epilogue=epilogue, residual=residual, gate=gate, config=config
+            )
+            assert torch.equal(got, want), (k, n, epilogue, m)
 
 
 @on_cuda

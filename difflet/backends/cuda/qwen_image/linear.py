@@ -2,11 +2,11 @@
 
 A bf16 ``F.linear`` with bias on a CUDA device runs a cuBLASLt kernel that multiplies on the
 tensor cores with ``mma.sync.m16n8k16`` and keeps one FP32 accumulator per output element, adding
-the 16-wide slices of K to it in order, then adds the bias in FP32 and rounds once to bf16 (no
-split-K for the shapes below). ``linear`` does the same arithmetic in the same order: the
-products and the accumulation run on the same instruction over the same K slices, so its output
-equals cuBLAS's bit for bit whatever the tile shape. That leaves the tile shape free (cuBLAS 12.8
-runs the 12288-wide MLP projection on 128x128 tiles, 4.1 waves on 188 SMs) and lets the next
+the 16-wide slices of K to it in order, then adds the bias in FP32 and rounds once to bf16, unless its
+heuristics split K over several thread blocks (small row counts: ``CONFIGS``). ``linear`` does
+the same arithmetic in the same order: the products and the accumulation run on the same
+instruction over the same K slices, so where cuBLAS does not split K its output equals cuBLAS's
+bit for bit whatever the tile shape. That leaves the tile shape free and lets the next
 elementwise op run on the tile before it is stored:
 
 - ``EPI_BIAS``: ``bf16(acc + bias)``, the plain linear.
@@ -28,18 +28,39 @@ except ImportError:  # CPU-only installs: nothing here runs without a CUDA devic
 HAS_TRITON = triton is not None
 EPI_BIAS, EPI_GELU, EPI_GATED = 0, 1, 2
 
-#: The tile config each Qwen-Image GEMM runs with, keyed by ``(rows, K, N, epilogue)``: rows is
-#: "image" for 256 rows or more, "text" for fewer. A GEMM not listed runs cuBLAS and its epilogue
-#: as separate kernels. Picked on an RTX PRO 6000 Blackwell (188 SMs) at 1024x1024.
-CONFIGS: dict[tuple[str, int, int, int], tuple[int, int, int, int, int, int]] = {}
+#: The device ``CONFIGS`` was measured on. cuBLAS's choice of kernel, and so where it splits K,
+#: depends on the device; every GEMM on another device stays on cuBLAS.
+DEVICE = "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"
+#: The most rows each listed GEMM was checked at.
+MAX_ROWS = 8448
+#: The Qwen-Image GEMMs that run here, ``(K, N, epilogue) -> (fewest rows, tile config)``; the
+#: config is ``(BLOCK_M, BLOCK_N, BLOCK_K, GROUP_M, num_warps, num_stages)``. Each equals cuBLAS
+#: and the op after it bit for bit at every row count from its fewest rows to ``MAX_ROWS``, and
+#: is the fastest such config at 1024x1024 (4096 image rows). Below the fewest rows cuBLAS splits
+#: K for some row counts (the 12288-deep MLP projection from 17 to 768 rows), so those GEMMs,
+#: the text stream's among them, stay on cuBLAS, as do the GEMMs not listed: the attention's
+#: output projection and the text stream's GEMMs, where this kernel is not faster or not equal.
+CONFIGS: dict[tuple[int, int, int], tuple[int, tuple[int, int, int, int, int, int]]] = {
+    (3072, 9216, EPI_BIAS): (256, (128, 256, 32, 8, 8, 3)),  # the image stream's packed q/k/v
+    (3072, 12288, EPI_GELU): (256, (128, 256, 64, 8, 8, 2)),  # the MLP's input projection
+    (12288, 3072, EPI_GATED): (769, (64, 128, 64, 8, 4, 2)),  # the MLP's output projection
+}
 
 
-def config_for(rows: int, k: int, n: int, epilogue: int):
-    """The listed config for a GEMM of ``rows`` rows, or None. One row stays on cuBLAS, which
-    runs it as a GEMV that sums K in another order."""
-    if rows < 2:
+def configs_for(device: torch.device) -> dict:
+    """``CONFIGS`` on ``DEVICE``, else nothing (every GEMM on cuBLAS). Called once at load."""
+    device = torch.device(device)
+    if not HAS_TRITON or device.type != "cuda" or torch.cuda.get_device_name(device) != DEVICE:
+        return {}
+    return dict(CONFIGS)
+
+
+def config_for(rows: int, k: int, n: int, epilogue: int, configs: dict):
+    """The tile config for a GEMM of ``rows`` rows in ``configs`` (``configs_for``), or None."""
+    entry = configs.get((k, n, epilogue))
+    if entry is None or not entry[0] <= rows <= MAX_ROWS:
         return None
-    return CONFIGS.get(("image" if rows >= 256 else "text", k, n, epilogue))
+    return entry[1]
 
 
 if HAS_TRITON:

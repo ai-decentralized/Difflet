@@ -24,14 +24,14 @@ points, so a block's outputs are bit-identical to the modeling's:
 - ``modulate``: ``bf16(bf16(x * bf16(1 + scale)) + shift)``, Diffusers' ``_modulate``.
 - ``gated_residual``: ``bf16(residual + bf16(gate * update))``.
 
-The block's GEMMs stay cuBLAS or move to ``linear.py``, whose Triton GEMM writes the bias, the
-tanh GELU or the gated residual in its epilogue with the same rounding points; a GEMM shape
-without a measured, bit-identical tile configuration stays on cuBLAS. ``pack_qkv`` concatenates
-each stream's q, k and v weights into one tensor at load and leaves the three projections as
-views of it, so one GEMM produces q, k and v (each output column is the same dot product) and
-no second copy of the weights is kept. ``ModulationCache`` keeps each block's adaLN
-modulation per timestep: it depends on the timestep alone, and a request repeats the previous
-request's schedule when the step count and resolution match.
+The image stream's q/k/v projection and MLP run on ``linear.py``'s Triton GEMM, which writes
+the bias, the tanh GELU or the gated residual in its epilogue with the same rounding points, on
+the device and row counts where it was measured equal to cuBLAS (``linear.CONFIGS``); every
+other GEMM stays on cuBLAS. ``pack_qkv`` concatenates the image q, k and v weights into one
+tensor at load and leaves the three projections as views of it, so one GEMM produces q, k and v
+with no second copy of the weights. ``ModulationCache`` keeps each block's adaLN modulation per
+timestep: it depends on the timestep alone, and a request repeats the previous request's
+schedule when the step count and resolution match.
 
 ``fuse_blocks`` replaces each block's ``forward`` with ``fused_block_forward`` at load. The CUDA
 transformer does this for a bf16 model on a one-device mesh, eager or compiled; tensor,
@@ -287,23 +287,29 @@ def joint_qk_norm_rope(txt_qkv, img_qkv, norms, txt_rope, img_rope, eps: float, 
     return q_out, k_out, v_out
 
 
-def _attention(attn, hidden_states, encoder_hidden_states, image_rotary_emb):
+def _attention(attn, hidden_states, encoder_hidden_states, image_rotary_emb, gemms):
     """``_QwenImageTrainiumAttnProcessor``'s joint attention on one device without a mask: the
     q/k norms, rotary and joint layout in one kernel, SDPA on ``(B, H, S, D)`` views of it."""
     packed = getattr(attn, "_difflet_packed_qkv", None)
+    config = None
     if packed is not None:
-        # One GEMM per stream (``pack_qkv``): its columns are the three projections' bit for bit.
-        (img_w, img_b), (txt_w, txt_b) = packed
-        inner = attn.to_q.out_features
-        img = F.linear(hidden_states, img_w, img_b).split(inner, dim=-1)
-        txt = F.linear(encoder_hidden_states, txt_w, txt_b).split(inner, dim=-1)
+        weight, bias = packed
+        rows = hidden_states.numel() // weight.shape[1]
+        config = qlinear.config_for(rows, weight.shape[1], weight.shape[0], qlinear.EPI_BIAS, gemms)
+    if config is not None:
+        # One GEMM for the image stream (``pack_qkv``): its columns are the three projections'.
+        qkv = _op("linear")(
+            hidden_states, weight, bias, epilogue=qlinear.EPI_BIAS, residual=None, gate=None,
+            config=config,
+        )  # fmt: skip
+        img = qkv.split(attn.to_q.out_features, dim=-1)
     else:
         img = (attn.to_q(hidden_states), attn.to_k(hidden_states), attn.to_v(hidden_states))
-        txt = (
-            attn.add_q_proj(encoder_hidden_states),
-            attn.add_k_proj(encoder_hidden_states),
-            attn.add_v_proj(encoder_hidden_states),
-        )
+    txt = (
+        attn.add_q_proj(encoder_hidden_states),
+        attn.add_k_proj(encoder_hidden_states),
+        attn.add_v_proj(encoder_hidden_states),
+    )
     img_freqs, txt_freqs = image_rotary_emb
     norms = (
         attn.norm_added_q.weight,
@@ -324,11 +330,12 @@ def _attention(attn, hidden_states, encoder_hidden_states, image_rotary_emb):
     return out[:, s_txt:], out[:, :s_txt]
 
 
-def _project(x, weight, bias, epilogue, residual=None, gate=None):
+def _project(x, weight, bias, epilogue, gemms, residual=None, gate=None):
     """``F.linear(x, weight, bias)`` and the op after it (``linear``'s epilogues): one Triton
-    kernel when ``linear.CONFIGS`` lists the GEMM, else cuBLAS and the separate kernel."""
+    kernel when ``gemms`` (``linear.configs_for``) lists the GEMM at this many rows, else cuBLAS
+    and the separate kernel."""
     k, n = weight.shape[1], weight.shape[0]
-    config = qlinear.config_for(x.numel() // k, k, n, epilogue) if x.is_cuda else None
+    config = qlinear.config_for(x.numel() // k, k, n, epilogue, gemms)
     if config is not None:
         return _op("linear")(
             x, weight, bias, epilogue=epilogue, residual=residual, gate=gate, config=config
@@ -383,35 +390,37 @@ def fused_block_forward(
     img_in = modulate_(block.img_norm1(hidden_states), i_shift1, i_scale1)
     txt_in = modulate_(block.txt_norm1(encoder_hidden_states), t_shift1, t_scale1)
     attn = block.attn
-    img_attn, txt_attn = _attention(attn, img_in, txt_in, image_rotary_emb)
+    gemms = getattr(block, "_difflet_gemms", None) or {}
+    img_attn, txt_attn = _attention(attn, img_in, txt_in, image_rotary_emb, gemms)
     gated = qlinear.EPI_GATED
     hidden_states = _project(
-        img_attn, attn.to_out[0].weight, attn.to_out[0].bias, gated, hidden_states, i_gate1
-    )
+        img_attn, attn.to_out[0].weight, attn.to_out[0].bias, gated, gemms, hidden_states,
+        i_gate1,
+    )  # fmt: skip
     encoder_hidden_states = _project(
-        txt_attn, attn.to_add_out.weight, attn.to_add_out.bias, gated, encoder_hidden_states,
-        t_gate1,
+        txt_attn, attn.to_add_out.weight, attn.to_add_out.bias, gated, gemms,
+        encoder_hidden_states, t_gate1,
     )  # fmt: skip
 
     i_shift2, i_scale2, i_gate2 = img_mod2.chunk(3, dim=-1)
     hidden_states = _mlp(
         block.img_mlp, modulate_(block.img_norm2(hidden_states), i_shift2, i_scale2),
-        hidden_states, i_gate2,
+        hidden_states, i_gate2, gemms,
     )  # fmt: skip
     t_shift2, t_scale2, t_gate2 = txt_mod2.chunk(3, dim=-1)
     encoder_hidden_states = _mlp(
         block.txt_mlp, modulate_(block.txt_norm2(encoder_hidden_states), t_shift2, t_scale2),
-        encoder_hidden_states, t_gate2,
+        encoder_hidden_states, t_gate2, gemms,
     )  # fmt: skip
     return encoder_hidden_states, hidden_states
 
 
-def _mlp(mlp, x, residual, gate):
+def _mlp(mlp, x, residual, gate, gemms):
     """``residual + gate * mlp(x)`` for Diffusers' tanh-GELU ``FeedForward`` (``net``: the GELU's
     projection, a dropout that is the identity in eval mode, the output projection)."""
     up, down = mlp.net[0].proj, mlp.net[2]
-    h = _project(x, up.weight, up.bias, qlinear.EPI_GELU)
-    return _project(h, down.weight, down.bias, qlinear.EPI_GATED, residual, gate)
+    h = _project(x, up.weight, up.bias, qlinear.EPI_GELU, gemms)
+    return _project(h, down.weight, down.bias, qlinear.EPI_GATED, gemms, residual, gate)
 
 
 def _fits(block) -> bool:
@@ -455,48 +464,27 @@ def _is_tanh_gelu_mlp(mlp) -> bool:
     )
 
 
-class _PackedProjections:
-    """A stream's q, k and v from its packed GEMM, for the shared processor's ``fused_qkv`` and
-    ``fused_add_qkv`` hooks (the modeling's forward: a masked call, and compiled blocks). Each is
-    made contiguous, as the separate projections' outputs were, so the ops after them see the
-    tensors they saw before."""
-
-    def __init__(self, weight: torch.Tensor, bias: torch.Tensor, inner: int):
-        self.weight, self.bias, self.inner = weight, bias, inner
-
-    def __call__(self, x: torch.Tensor):
-        qkv = F.linear(x, self.weight, self.bias).split(self.inner, dim=-1)
-        return tuple(t.contiguous() for t in qkv)
-
-
 def pack_qkv(attn) -> bool:
-    """Pack each stream's q, k and v projections into one ``(3 * inner, dim)`` weight and bias.
+    """Pack the image stream's q, k and v projections into one ``(3 * inner, dim)`` weight and
+    bias; the three projections' parameters become views of it (no second copy).
 
-    The three projections' parameters become views of the packed tensors (no second copy). The
-    fused forward runs one GEMM per stream and reads q, k and v as column slices of it; the
-    modeling's forward reaches the same GEMM through the processor's ``fused_qkv`` hooks.
-    cuBLAS computes each column of the packed GEMM as the separate GEMM computes it, K in the
-    same order on the same instruction, so the packed projections are bit-identical to the
-    three. Returns False, packing nothing, when a projection has no bias."""
-    groups = (
-        (attn.to_q, attn.to_k, attn.to_v),
-        (attn.add_q_proj, attn.add_k_proj, attn.add_v_proj),
-    )
-    if any(proj.bias is None for group in groups for proj in group):
+    The fused forward then runs the image q, k and v as one Triton GEMM where ``linear`` lists it
+    (``linear.CONFIGS``), reading q, k and v as column slices of its output; each column is the
+    dot product the separate cuBLAS GEMM computes, K in the same order, so the result is
+    bit-identical. Anywhere else (other row counts, another device, the modeling's forward) the
+    three projections run as before on their views. The text stream is not packed: at some text
+    lengths cuBLAS runs the 3072-wide GEMM with a kernel that splits K and the 9216-wide one
+    without, so the two differ. Returns False, packing nothing, when a projection has no bias."""
+    group = (attn.to_q, attn.to_k, attn.to_v)
+    if any(proj.bias is None for proj in group):
         return False
-    packed = []
-    for group in groups:
-        weight = torch.cat([proj.weight.detach() for proj in group])
-        bias = torch.cat([proj.bias.detach() for proj in group])
-        for i, proj in enumerate(group):
-            rows = slice(i * proj.out_features, (i + 1) * proj.out_features)
-            proj.weight = torch.nn.Parameter(weight[rows], requires_grad=False)
-            proj.bias = torch.nn.Parameter(bias[rows], requires_grad=False)
-        packed.append((weight, bias))
-    attn._difflet_packed_qkv = tuple(packed)
-    inner = attn.to_q.out_features
-    attn.fused_qkv = _PackedProjections(*packed[0], inner)
-    attn.fused_add_qkv = _PackedProjections(*packed[1], inner)
+    weight = torch.cat([proj.weight.detach() for proj in group])
+    bias = torch.cat([proj.bias.detach() for proj in group])
+    for i, proj in enumerate(group):
+        rows = slice(i * proj.out_features, (i + 1) * proj.out_features)
+        proj.weight = torch.nn.Parameter(weight[rows], requires_grad=False)
+        proj.bias = torch.nn.Parameter(bias[rows], requires_grad=False)
+    attn._difflet_packed_qkv = (weight, bias)
     return True
 
 
@@ -595,6 +583,7 @@ def fuse_blocks(transformer, *, pack: bool = True) -> int:
     fused = [b for b in transformer.transformer_blocks if _fits(b)]
     for block in fused:
         block.forward = types.MethodType(fused_block_forward, block)
+        block._difflet_gemms = qlinear.configs_for(next(block.parameters()).device)
         if pack:
             pack_qkv(block.attn)
     return len(fused)
