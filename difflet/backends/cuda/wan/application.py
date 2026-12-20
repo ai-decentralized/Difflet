@@ -15,11 +15,13 @@ on one GPU, driven by the backend-neutral ``WanOrchestrator``.
 (the Trainium/TPU default stays False). Timesteps at or above ``boundary_ratio × 1000``
 (``model_index.json``) run ``transformer``, below it ``transformer_2``.
 
-**CFG.** ``guidance_scale > 1`` is the orchestrator's sequential cond + uncond passes per step;
-``guidance_scale_2`` applies below the boundary, and a snapshot without one (Wan 2.1) refuses
-it. Loop latents stay on the host in fp32 —
-UniPC's corrector collapses in bf16 — and the DiT/VAE callables move tensors to the device per
-call and return host tensors.
+**CFG.** ``guidance_scale > 1`` is the orchestrator's sequential cond + uncond passes per step
+(on one GPU, one stacked batch-2 call); ``guidance_scale_2`` applies below the boundary, and a
+snapshot without one (Wan 2.1) refuses it. Loop latents are fp32 (UniPC's corrector collapses in
+bf16). On one GPU they stay on the device for the whole loop, so the CFG combine and the UniPC
+step run there and a step's output never crosses to the host; otherwise they stay on the host
+and the DiT callables move tensors to the device per call and return host tensors. The VAE
+callable returns host frames either way.
 
 **Context parallel.** With ``cp_degree > 1`` (``difflet run`` re-execs itself under
 ``torchrun``) every process runs the whole pipeline on the same inputs, and each expert's
@@ -99,28 +101,57 @@ class _CudaTextEncoder:
 class _CudaDiT:
     """One expert behind the orchestrator's DiT callable.
 
-    The orchestrator holds the loop latents on the host in fp32; each call moves
-    the latents and text to the device in the model dtype, the timestep in ``timestep_dtype``
-    (fp32 by default: the exact integer diffusers passes; the sinusoidal projection computes
-    in fp32 anyway), and the output back to the host. ``dtype``, ``timestep_dtype`` and
-    ``config`` are what the orchestrator reads off a component.
+    The orchestrator holds the loop latents in fp32, on the host or (one GPU) on the device;
+    each call moves the latents and text to the device in the model dtype, the timestep in
+    ``timestep_dtype`` (fp32 by default: the exact integer diffusers passes; the sinusoidal
+    projection computes in fp32 anyway), and returns the output where the latents were.
+    ``dtype``, ``timestep_dtype`` and ``config`` are what the orchestrator reads off a
+    component.
     """
 
-    def __init__(self, app, dtype, device, timestep_dtype=torch.float32):
+    def __init__(self, app, dtype, device, timestep_dtype=torch.float32, batched_cfg=False):
         self.app = app
         self.dtype = dtype
         self.timestep_dtype = timestep_dtype
         self.device = torch.device(device)
         self.config = getattr(app, "dit_config", None)
+        # One GPU: the orchestrator hands a guided step's two branches over as one stacked
+        # batch-2 call (WanOrchestrator._denoise).
+        self.batched_cfg = bool(batched_cfg)
+        # The last host text tensor and its device copy: within a request the orchestrator
+        # passes the same text every step, so it crosses to the device once, and the device
+        # tensor is the same object every call (the key of cached_forward's text K/V).
+        self._text: tuple[torch.Tensor, Any, torch.Tensor] | None = None
+
+    def _device_text(self, text: torch.Tensor) -> torch.Tensor:
+        cached = self._text
+        try:
+            version = text._version
+        except RuntimeError:  # an inference tensor tracks no version counter
+            version = None
+        if cached is not None and cached[0] is text and cached[1] == version:
+            return cached[2]
+        on_device = text.to(self.device, self.dtype)
+        self._text = (text, version, on_device)
+        return on_device
+
+    def release(self) -> None:
+        """Drop the text this call site and its expert keep between the steps of a request."""
+        self._text = None
+        module = self.app.module
+        if module is not None:
+            from difflet.backends.cuda.wan.cached_forward import release_text_cache
+
+            release_text_cache(module)
 
     def __call__(self, hidden_states, timestep, encoder_hidden_states):
         with torch.no_grad():
             out = self.app(
                 hidden_states.to(self.device, self.dtype),
                 timestep.to(self.device, self.timestep_dtype),
-                encoder_hidden_states.to(self.device, self.dtype),
+                self._device_text(encoder_hidden_states),
             )
-        return out.cpu()
+        return out if out.device == hidden_states.device else out.cpu()
 
 
 class _CudaVaeDecoder:
@@ -162,6 +193,20 @@ class CudaWanApplication(GpuApplication):
         self.vae_decoder = None
         self.pipeline = None
 
+    def _one_gpu(self) -> bool:
+        """No CFG, context or tensor parallelism: the expert's whole forward on this device."""
+        parallel = self.parallel
+        return (
+            not parallel.cfg_parallel_enabled and self._cp_degree() == 1 and parallel.tp_degree == 1
+        )
+
+    def _device_loop(self) -> bool:
+        """Whether the denoise loop's latents stay on the device: one GPU on a CUDA device. Each
+        step's output then stays where the next step uses it, which saves the device-to-host
+        copy, the host CFG combine and UniPC step, and the copy back: about 2 ms of idle GPU per
+        step at 480x832x9."""
+        return self.device.type == "cuda" and self._one_gpu()
+
     def _build_transformers(self) -> None:
         from difflet.backends.cuda.wan.transformer import CudaWanTransformerApplication
 
@@ -172,6 +217,7 @@ class CudaWanApplication(GpuApplication):
             device=self.device,
             torch_compile=self.torch_compile,
             cp_degree=self._cp_degree(),
+            batched_cfg=self._one_gpu(),
         )
         if not self.enable_transformer_2:
             return
@@ -185,6 +231,7 @@ class CudaWanApplication(GpuApplication):
                 device=self.device,
                 torch_compile=self.torch_compile,
                 cp_degree=self._cp_degree(),
+                batched_cfg=self._one_gpu(),
             )
         elif _read_boundary_ratio(self.model_path) is not None:
             # boundary_ratio marks a two-expert (Wan 2.2) snapshot; without transformer_2
@@ -256,15 +303,18 @@ class CudaWanApplication(GpuApplication):
         else:
             self.vae_decoder = self.kwargs.get("vae_decoder")
 
+        batched_cfg = self._one_gpu()
         transformer_2 = None
         if self.transformer_2 is not None:
             transformer_2 = _CudaDiT(
-                self.transformer_2, self.dtype, self.device, self.timestep_dtype
+                self.transformer_2, self.dtype, self.device, self.timestep_dtype, batched_cfg
             )
         self.pipeline = WanOrchestrator(
             model_path=self.model_path,
             text_encoder=self.text_encoder,
-            transformer=_CudaDiT(self.transformer, self.dtype, self.device, self.timestep_dtype),
+            transformer=_CudaDiT(
+                self.transformer, self.dtype, self.device, self.timestep_dtype, batched_cfg
+            ),
             transformer_2=transformer_2,
             vae_decoder=self.vae_decoder,
             dtype=self.dtype,
@@ -331,8 +381,9 @@ class CudaWanApplication(GpuApplication):
 
         ``latents`` is ``(B, C, F', H', W')`` initial noise used verbatim (the end-to-end
         oracle feeds the same tensor to stock diffusers); otherwise ``seed`` draws it with a
-        host generator (``prepare_latents`` draws on the host). One shape is loaded, so a
-        different ``num_frames`` is refused.
+        host generator (``prepare_latents`` draws on the host). On one GPU the loop then runs
+        on the device (``_device_loop``). One shape is loaded, so a different ``num_frames``
+        is refused.
 
         ``guidance_scale_2`` is the low-noise stage's scale on a snapshot with an expert
         boundary (Wan 2.2; ``DEFAULT_GUIDANCE_SCALE_2`` when unset). A snapshot without one
@@ -358,19 +409,36 @@ class CudaWanApplication(GpuApplication):
         generator = None
         if seed is not None:
             generator = torch.Generator().manual_seed(int(seed))
-        return self.pipeline(
-            prompt=prompt,
-            negative_prompt=negative_prompt,
-            num_inference_steps=int(num_inference_steps),
-            guidance_scale=float(guidance_scale),
-            guidance_scale_2=guidance_scale_2,
-            latents=latents,
-            channels=int(self.config.in_channels),
-            num_frames=loaded_frames,
-            generator=generator,
-            output_type=output_type,
-            return_dict=False,
-        )[0]
+        if self._device_loop():
+            if latents is None:
+                latents = self.pipeline.prepare_latents(
+                    batch_size=1,
+                    channels=int(self.config.in_channels),
+                    num_frames=loaded_frames,
+                    dtype=torch.float32,
+                    generator=generator,
+                )
+            latents = latents.to(self.device, torch.float32)
+        try:
+            out = self.pipeline(
+                prompt=prompt,
+                negative_prompt=negative_prompt,
+                num_inference_steps=int(num_inference_steps),
+                guidance_scale=float(guidance_scale),
+                guidance_scale_2=guidance_scale_2,
+                latents=latents,
+                channels=int(self.config.in_channels),
+                num_frames=loaded_frames,
+                generator=generator,
+                output_type=output_type,
+                return_dict=False,
+            )[0]
+            return out.cpu()  # the latents of a device loop; frames are host tensors already
+        finally:
+            # The per-request text K/V (cached_forward.py) hold memory only while it runs.
+            for dit in (self.pipeline.transformer, self.pipeline.transformer_2):
+                if dit is not None:
+                    dit.release()
 
 
 __all__ = [

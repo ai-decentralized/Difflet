@@ -449,19 +449,31 @@ def test_a_cpu_load_keeps_the_modeling_blocks(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "dtype,torch_compile,fused",
-    [(torch.bfloat16, False, 1), (torch.float32, False, 0), (torch.bfloat16, True, 0)],
-    ids=["bf16-eager", "fp32-eager", "bf16-compiled"],
+    "dtype,torch_compile,world_size,fused,cached",
+    [
+        (torch.bfloat16, False, 1, 1, 1),
+        (torch.float32, False, 1, 0, 1),
+        (torch.bfloat16, True, 1, 1, 1),
+        (torch.bfloat16, False, 2, 1, 0),
+        (torch.bfloat16, True, 2, 0, 0),
+    ],
+    ids=["bf16-eager", "fp32-eager", "bf16-compiled", "bf16-eager-2gpu", "bf16-compiled-2gpu"],
 )
-def test_only_a_bf16_eager_cuda_expert_takes_the_fused_blocks(
-    tmp_path, monkeypatch, dtype, torch_compile, fused
+def test_a_bf16_cuda_expert_takes_the_fused_blocks_unless_compiled_on_a_parallel_mesh(
+    tmp_path, monkeypatch, dtype, torch_compile, world_size, fused, cached
 ):
-    # The kernels round to bf16; under compile inductor fuses the chains itself. Constructing
-    # the expert on "cuda" touches no device.
-    from difflet.backends.cuda.wan import fused_block
+    # The kernels round to bf16. Under compile one GPU keeps them, as custom ops in its compiled
+    # blocks; a parallel mesh leaves the chains to inductor. One GPU takes the cached forward in
+    # every mode and dtype. Constructing the expert on "cuda" touches no device.
+    import types
 
-    calls = []
+    from difflet.backends.cuda.wan import cached_forward, fused_block
+
+    calls, installed = [], []
     monkeypatch.setattr(fused_block, "fuse_blocks", lambda module: calls.append(module) or 0)
+    monkeypatch.setattr(
+        cached_forward, "install_cached_forward", lambda module: installed.append(module) or 0
+    )
     transformer = tmp_path / "transformer"
     _reference(transformer)
     app = CudaWanTransformerApplication(
@@ -470,8 +482,14 @@ def test_only_a_bf16_eager_cuda_expert_takes_the_fused_blocks(
         device="cuda",
         torch_compile=torch_compile,
     )
+    app._init_runtime()
+    if world_size > 1:
+        monkeypatch.setattr(
+            app, "_mesh", lambda: types.SimpleNamespace(world_size=world_size, tp=1)
+        )
     app.apply_load_time_swaps(object())
     assert len(calls) == fused
+    assert len(installed) == cached
 
 
 def _block_module(tmp_path, num_layers=1):
@@ -559,7 +577,11 @@ def test_the_fused_forward_composes_the_modeling_block(tmp_path, monkeypatch):
         heads = rms_norm_fp32(x, weight, eps).unflatten(-1, (-1, head_dim))
         return apply_rotary_emb_slices(heads, cos, sin).flatten(-2)
 
-    for kernel in (layer_norm, gated_residual, rms_norm_rotary):
+    def residual_layer_norm(residual, update, eps, *, gate=None, **norm):
+        total = residual + update if gate is None else gated_residual(residual, update, gate)
+        return total, layer_norm(total, eps, **norm)
+
+    for kernel in (layer_norm, gated_residual, residual_layer_norm, rms_norm_rotary):
         monkeypatch.setattr(fused_block, kernel.__name__, kernel)
     transformer = tmp_path / "transformer"
     _reference(transformer)
