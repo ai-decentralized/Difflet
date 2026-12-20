@@ -225,6 +225,7 @@ def test_hv15_generation_refusals_precede_driver(tmp_path, kwargs):
 
 def test_hv15_load_companions_preserves_reference_text_contract(tmp_path, monkeypatch):
     from difflet.backends.cuda.hunyuan_video_15 import application
+    from difflet.backends.cuda.hunyuan_video_15.vae import ChannelRmsNorm
 
     _, component = _component(tmp_path)
     app = _application(tmp_path)
@@ -255,6 +256,7 @@ def test_hv15_load_companions_preserves_reference_text_contract(tmp_path, monkey
     assert app.pipe.tokenizer_max_length == 1000 and app.pipe.tokenizer_2_max_length == 256
     assert app.pipe.vision_num_semantic_tokens == 729
     assert app.pipe.vae.use_tiling
+    assert isinstance(app.pipe.vae.decoder.norm_out, ChannelRmsNorm)
 
 
 def test_hv15_gpu_spec_preserves_legacy_backend_contract():
