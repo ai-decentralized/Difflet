@@ -101,16 +101,29 @@ class CudaHunyuanVideo15TransformerApplication(GpuComponent):
 
     def apply_load_time_swaps(self, module):
         # On the device and before compile: one QKV GEMM per stream for the joint attention
-        # path (weights become views; memory and keys unchanged). Eager only: the joint path
-        # trims the context to its valid tokens, so static-shape compiled blocks would
-        # recompile per prompt length; they keep the prefix path, one graph for every length.
+        # path (weights become views; memory and keys unchanged). On one device (CFG-parallel
+        # included, one branch per GPU) the blocks also take the fused forward
+        # (``fused_block.py``), eager or compiled: its steps are custom ops, and compiled
+        # blocks mark the trimmed context's length dynamic, so one graph serves every prompt
+        # length. Eager context-parallel blocks fuse the steps around their own attention, so
+        # CP stays equal to one device; tensor-parallel blocks keep the modeling's forward,
+        # whose parallel linears carry the collectives. Compiled tensor- or context-parallel
+        # blocks keep the prefix path, one static-shape graph for every length.
+        from difflet.backends.cuda.hunyuan_video_15.fused_block import fuse_blocks
         from difflet.backends.cuda.hunyuan_video_15.modeling import joint_attention_supported
 
         attn = module.transformer_blocks[0].attn
-        if not self.torch_compile and joint_attention_supported(
-            attn.to_q.weight, attn.norm_q.weight.shape[0]
-        ):
-            module.pack_attention_projections()
+        if not joint_attention_supported(attn.to_q.weight, attn.norm_q.weight.shape[0]):
+            return
+        one_device = self.config.tp == 1 and self.config.cp == 1
+        if self.torch_compile and not one_device:
+            return
+        module.pack_attention_projections()
+        if one_device:
+            fuse_blocks(module)
+            module.dynamic_context = self.torch_compile
+        elif self.config.tp == 1:
+            fuse_blocks(module, joint_attention=False)
 
     def repeated_blocks(self, module):
         return [module.transformer_blocks]
