@@ -52,20 +52,31 @@ faster than on one card.
 - **Transformer.** Diffusers' HunyuanVideo 1.5 building blocks keep the checkpoint layout,
   normalization and cast boundaries; Difflet replaces the projections and attention. The
   checkpoint loads strictly.
-- **Eager attention.** When the model loads eagerly in BF16 on a GPU with cuDNN attention and
-  Triton, each block of a one-sample request projects Q, K and V with one GEMM per stream,
-  trims the text context to its valid tokens, applies Q/K RMSNorm and RoPE in one fused Triton
-  op (`difflet_hv15::fused_joint_qk_norm_rope`, written for Difflet) and attends with cuDNN
-  SDPA. Otherwise the blocks use the prefix attention below.
-- **Prefix attention.** Compiled blocks, and eager blocks that cannot take the path above,
-  attend each sample's valid token prefix, so one static-shape graph serves every prompt
-  length. In compiled blocks, Inductor's reductions are deterministic.
+- **Fused blocks.** When the model loads in BF16 on one GPU (CFG-parallel included) with cuDNN
+  attention and Triton, eager or compiled, each block of a one-sample request runs fused
+  (`fused_block.py`, written for Difflet). Both streams' Q/K/V projections write one
+  `[video | context]` buffer, with the text context trimmed to its valid tokens. One Triton
+  kernel applies Q/K RMSNorm and RoPE in place, and cuDNN SDPA reads Q, K and V as views of the
+  buffer. Each adaLN modulation and gated residual is one Triton pass that rounds to BF16
+  where Diffusers rounds, and the FFN's tanh GELU runs in cuBLASLt's GEMM epilogue. Every fused
+  step is a custom op, and compiled blocks mark the context length dynamic, so one compiled
+  graph serves every prompt length. Eager blocks under context parallelism run the same fused
+  modulation, residual and GELU steps around their own attention (below).
+- **Eager attention.** Eager blocks under tensor or context parallelism project Q, K and V
+  with one GEMM per stream, trim the text context, apply Q/K RMSNorm and RoPE in one fused
+  Triton op (`difflet_hv15::fused_joint_qk_norm_rope`) and attend with cuDNN SDPA.
+- **Prefix attention.** Compiled blocks under tensor or context parallelism, and blocks that
+  cannot take the paths above, attend each sample's valid token prefix, so one static-shape
+  graph serves every prompt length. In compiled blocks, Inductor's reductions are
+  deterministic.
 - **Conditioning.** Diffusers' driver encodes the prompts. Difflet recomputes the Qwen rotary
   frequencies on the GPU and turns cuDNN SDPA off while prompts are encoded, which matches
   vLLM-Omni's conditioning bit for bit.
 - **Decoding.** Diffusers' native VAE tiles: 256 px with 25% overlap, which keeps a 121-frame
   decode on one GPU. Tiled and untiled decodes differ slightly; compare outputs with the same
-  decoder settings.
+  decoder settings. On the GPU, each of the decoder's channel RMS norms, with the SiLU after
+  it, is one Triton pass with Diffusers' rounding points (`vae.py`), and the mid block's
+  causal attention mask is built in one pass instead of one kernel per token.
 
 ## CFG-parallel on two GPUs
 
@@ -127,6 +138,12 @@ seeds 0–3, one with a negative prompt.
 - **Speed.** The median generation time of the three requests after the first falls from
   405.1 s on one GPU to 245.0 s with Ulysses (1.65×), prompt encoding and decoding included;
   gather-KV takes 245.6 s. The denoising steps alone go from 7.85 s to 4.66 s each (1.68×).
+- **Fused blocks.** The runs above predate the [fused blocks](#how-it-runs). Eager CP blocks
+  now run the same fused per-token steps as one GPU around their own attention. On one GPU at
+  480×848×121, a whole transformer forward through the fused blocks' joint attention equals
+  one through the attention module CP uses (without the exchange), and each of the block's
+  projections on half of the video rows equals the same rows of the whole projection, so a
+  GPU's rows come out as on one GPU. This was not re-run on two GPUs.
 - **`--torch-compile`.** Runs, but is not bit-identical to one GPU compiled: each GPU's blocks
   are compiled for half of the video tokens, and Inductor picks its kernels per shape. One
   forward differs from one GPU's by rounding at block 0, and the difference grows through the
@@ -169,11 +186,74 @@ about what splitting the compute saves. The transformer's weights take 7.9 GiB p
 `--tp-degree 2` instead of 15.5 GiB. Per-seed numbers, the speed table and the memory are in the
 [GPU backend results](gpu-backend-results.md#tensor-parallelism-hunyuanvideo-15).
 
+## Speed against vLLM-Omni 0.34
+
+The [fused blocks and decoder norms](#how-it-runs) were measured against vLLM-Omni 0.34.0 on one
+RTX PRO 6000 Blackwell Server Edition (96 GB) with one request: 848×480, 121 frames, 50 steps,
+guidance 6, an empty negative prompt, seed 0, prompt "a cat walking through a sunlit garden,
+photorealistic". vLLM-Omni ran unmodified on its own runtime (Torch 2.14.0+cu132, Diffusers
+0.42.0) with its VAE tiling on. Difflet ran on the pinned runtime of `requirements-cuda.lock`
+(Torch 2.11.0+cu128, Triton 3.6.0, Diffusers 0.38.0) and, for reference, with vLLM-Omni's Torch
+2.14.0+cu132 and Triton 3.8.0. Every engine and mode ran in a fresh process: load, one warm-up
+request, then three timed requests. Each time is the median, CUDA-synchronized from prompt to
+decoded frames.
+
+| Mode | Difflet before | Difflet | vLLM-Omni | Difflet / vLLM-Omni |
+|---|---|---|---|---|
+| eager | 412.9 s | 381.9 s | 413.6 s | 0.923 |
+| `--torch-compile` | 419.5 s | 380.0 s | 395.0 s | 0.962 |
+| eager, vLLM-Omni's Torch | | 374.3 s | 413.6 s | 0.905 |
+| `--torch-compile`, vLLM-Omni's Torch | | 375.1 s | 395.0 s | 0.950 |
+
+The runs of each cell were within 0.6% of each other. Difflet's device memory peaked at 58.2 GiB
+and vLLM-Omni's at 82.1 GiB.
+
+Where the time went, from profiles of the transformer and the decoder at this shape:
+
+- **Transformer.** One forward took 3,990 ms eager and 4,077 ms compiled before, and 3,709 and
+  3,712 ms now. In eager mode the kernels other than attention and GEMMs fell from 418 ms to
+  94 ms per forward: the adaLN modulations, gated residuals and GELU no longer make separate
+  passes, and the video stream no longer carries the patch embedding's transposed layout,
+  which cost a copy before every LayerNorm. Compiled blocks used to take the prefix path, which
+  pads the text context to its full length (3,123 ms of attention per forward); they now run
+  the fused blocks on the trimmed context. Attention (cuDNN, about 2,890 ms) and the GEMMs
+  (about 727 ms) now take 97% of a forward.
+- **Decoder.** The tiled decode took 11.1 s and now takes 8.0 s.
+
+**Accuracy.** The fused steps round to BF16 where Diffusers does, but two of them are not
+bit-identical to the modeling's PyTorch chain: the LayerNorm statistics (and the decoder norms')
+are summed in another order, and the GELU is applied to the GEMM's FP32 result instead of its
+BF16 rounding. With those two steps run as Diffusers' chain instead, every block's output equals
+the code before bit for bit (one forward of each guidance branch at 480×848×121), and a forward
+is 136 ms slower. The gate is the one in [Tensor and sequence
+parallelism](#tensor-and-sequence-parallelism): against the eager output before this change,
+relative to one GPU's own BF16 noise floor (the same code with Torch's BF16 GEMM reduction
+setting flipped). Gate A bounds the mean PSNR and mean cosine distance over the seeds, gate B
+each seed. The transformer check compares one forward at 320×512×61 with Diffusers' FP32 output,
+against 1.15× Diffusers' BF16 error.
+
+| Check | Seeds | Noise floor | This change, eager and compiled | Gate A (seed means) | Gate B (each seed) |
+|---|---|---|---|---|---|
+| Video, 320×512×61 | 0–3 | 27.32, 25.22, 26.00, 21.53 dB | 22.85, 20.86, 25.32, 27.27 dB | 24.08 dB ≥ 23.80; 0.0115 ≤ 0.0121 | ≥ 20.32 dB, ≤ 0.0237 |
+| Video, 480×848×121 | 0–1 | 15.91, 17.20 dB | 17.19, 19.57 dB | 18.38 dB ≥ 15.34; 0.0320 ≤ 0.0638 | ≥ 14.70 dB, ≤ 0.0671 |
+| Transformer, 320×512×61 | 0–2 | Diffusers BF16: 0.0613, 0.0641, 0.0753 | 0.0576, 0.0516, 0.0684 | | ≤ 1.15× Diffusers BF16 |
+
+Video rows give PSNR against the reference. The transformer row gives the relative L1 error
+against Diffusers' FP32 output; the eager code before this change scores 0.0556, 0.0584 and
+0.0739 there. Every row passes. Block by block, the change moves the transformer's output by
+about what the flipped GEMM setting does: at seed 0, the video stream's relative L1 distance
+from the code before is 0.00010, 0.0162 and 0.0625 after blocks 0, 26 and 53, against 0.00004,
+0.0162 and 0.0734 for the flipped setting.
+
+The compiled output equals the eager output bit for bit: in every gate row above, and for the
+timed 121-frame request.
+
 ## Matched comparison with vLLM-Omni
 
 ### Setup
 
-- **Code:** the HunyuanVideo 1.5 source as committed with this guide.
+- **Code:** the HunyuanVideo 1.5 source before the fused blocks and decoder norms; the
+  current code's numbers are in [Speed against vLLM-Omni 0.34](#speed-against-vllm-omni-034).
 - **Reference:** vLLM-Omni `08177216` (vLLM 0.32.0), unmodified.
 - **Runtime, shared by both:** Python 3.12, Torch 2.13.0+cu130, Triton 3.7.1,
   Diffusers 0.40.0 and Transformers 5.19.0.
