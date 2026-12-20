@@ -1,9 +1,9 @@
-"""LTX-2's transformer forward on one CUDA device: prompt keys and values reused across steps
-and all-valid text masks dropped.
+"""LTX-2's transformer forward on one CUDA device: prompt keys and values reused across steps,
+all-valid text masks dropped, and fused eager kernels.
 
 ``install`` gives a loaded diffusers ``LTX2VideoTransformer3DModel`` (the LTX-2.0 checkpoint,
 default profile, one device or CFG-parallel) Difflet's own forward. It computes what diffusers'
-forward computes, with two differences:
+forward computes, with three differences:
 
 1. **Text masks.** The default pipeline's text masks are all ones: LTX-2's connectors replace
    the prompt's padding with learned registers. Diffusers still turns such a mask into an
@@ -18,6 +18,10 @@ forward computes, with two differences:
    every block's normalized keys and values are computed once, at the first denoising step, and
    reused while the same prompt tensors come back; outside it they are computed on every call.
    The same modules compute them on the same inputs, so they equal the per-step ones.
+3. **Fused eager kernels.** In eager mode the blocks' normalization and modulation, gated
+   residuals and split rotary embedding run as ``kernels``' one-pass Triton kernels, which
+   equal diffusers' arithmetic bit for bit. Compiled blocks keep plain torch ops, which
+   Inductor fuses itself.
 
 Calls the forward does not cover (spatio-temporal guidance, isolated modalities, attention
 kwargs, masks that are not ``(B, L)``, LTX-2.3's prompt modulation) and blocks it does not fit
@@ -42,6 +46,8 @@ from diffusers.models.transformers.transformer_ltx2 import (
     apply_split_rotary_emb,
 )
 
+from . import kernels
+
 _STOCK_FORWARD = LTX2VideoTransformer3DModel.forward
 _SIGNATURE = inspect.signature(_STOCK_FORWARD)
 
@@ -50,7 +56,8 @@ _SIGNATURE = inspect.signature(_STOCK_FORWARD)
 
 
 class _TorchOps:
-    """Diffusers' elementwise expressions as diffusers writes them."""
+    """Diffusers' elementwise expressions as diffusers writes them (compiled blocks, and any
+    call the kernels do not cover)."""
 
     @staticmethod
     def norm_modulate(norm, x, scale, shift):
@@ -68,6 +75,34 @@ class _TorchOps:
     @staticmethod
     def rope(x, freqs):
         return apply_split_rotary_emb(x, freqs)
+
+
+class _KernelOps(_TorchOps):
+    """The same expressions through ``kernels`` where they apply (eager mode on CUDA)."""
+
+    @staticmethod
+    def norm_modulate(norm, x, scale, shift):
+        if kernels.norm_modulate_supported(x, scale, shift):
+            return kernels.norm_modulate(x, norm.eps, scale, shift)
+        return _TorchOps.norm_modulate(norm, x, scale, shift)
+
+    @staticmethod
+    def norm_modulate2(norm, x, scale, shift, scale2, shift2):
+        if kernels.norm_modulate_supported(x, scale, shift, scale2, shift2):
+            return kernels.norm_modulate(x, norm.eps, scale, shift, scale2, shift2)
+        return _TorchOps.norm_modulate2(norm, x, scale, shift, scale2, shift2)
+
+    @staticmethod
+    def gated(residual, update, gate):
+        if kernels.gated_residual_supported(residual, update, gate):
+            return kernels.gated_residual(residual, update, gate)
+        return _TorchOps.gated(residual, update, gate)
+
+    @staticmethod
+    def rope(x, freqs):
+        if kernels.split_rope_supported(x, freqs):
+            return kernels.split_rope(x, freqs)
+        return _TorchOps.rope(x, freqs)
 
 
 # ---------------------------------------------------------------------------------- attention
@@ -477,16 +512,16 @@ def fused_forward(self, *args, **kwargs):
     return AudioVisualModelOutput(sample=output, audio_sample=audio_output)
 
 
-def install(transformer) -> bool:
-    """Give a loaded LTX-2.0 transformer Difflet's forward (module docstring) and its blocks the
-    block forward. Called once at load, before compile; returns False (nothing changed) when
-    the model or a block does not ``_fits``."""
+def install(transformer, *, eager_kernels: bool) -> bool:
+    """Give a loaded LTX-2.0 transformer Difflet's forward (module docstring), its blocks the
+    fused block forward and, with ``eager_kernels``, the Triton kernels. Called once at load,
+    before compile; returns False (nothing changed) when a block does not ``_fits``."""
     if type(transformer) is not LTX2VideoTransformer3DModel:
         return False
     blocks = _blocks(transformer)
     if not all(_fits(b) for b in blocks):
         return False
-    forward = _block_forward(_TorchOps)
+    forward = _block_forward(_KernelOps if eager_kernels and kernels.HAS_TRITON else _TorchOps)
     for block in blocks:
         block.forward = types.MethodType(forward, block)
     transformer.forward = types.MethodType(fused_forward, transformer)

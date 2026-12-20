@@ -146,11 +146,11 @@ class CudaLtx2TransformerApplication(GpuComponent):
             and self.config.tp == 1
             and self.device.type == "cuda"
         ):
-            # Prompt keys and values once per request and no all-zero text bias. Tensor
-            # parallelism and the official profile keep their forward.
+            # Prompt keys and values once per request, no all-zero text bias and in eager mode
+            # the fused kernels. Tensor parallelism and the official profile keep their forward.
             from .fused_forward import install
 
-            self.difflet_forward = install(module.transformer)
+            self.difflet_forward = install(module.transformer, eager_kernels=not self.torch_compile)
 
     def prompt_cache(self):
         """Context for one request: with Difflet's forward installed, the prompt's keys and

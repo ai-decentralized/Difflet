@@ -4,17 +4,22 @@ On any host, a tiny LTX-2.0 transformer with the forward installed (torch ops, t
 blocks' path) must equal diffusers' forward bit for bit whenever a text mask has padding, stay
 within rounding of it when the all-ones masks are dropped, reuse the prompt's keys and values
 only inside ``prompt_cache`` and only while the same prompt tensors come back, and hand every
-call it does not cover back to diffusers.
+call it does not cover back to diffusers. The kernel tests need ``DIFFLET_BACKEND=cuda``, Triton
+and a CUDA device: there each fused kernel, and a whole block with them, equals diffusers'
+arithmetic bit for bit at LTX-2's shapes.
 """
 
 from __future__ import annotations
 
 import copy
+import importlib.util
+import os
 
 import pytest
 import torch
 from diffusers.models.transformers.transformer_ltx2 import (
     LTX2VideoTransformer3DModel,
+    apply_split_rotary_emb,
 )
 
 from difflet.backends.cuda.ltx_2 import fused_forward
@@ -37,6 +42,13 @@ TINY = dict(
 )
 TEXT = 6
 
+on_cuda = pytest.mark.skipif(
+    os.environ.get("DIFFLET_BACKEND") != "cuda"
+    or importlib.util.find_spec("triton") is None
+    or not torch.cuda.is_available(),
+    reason="needs DIFFLET_BACKEND=cuda, Triton and a CUDA device",
+)
+
 
 def _model(dtype=torch.float32, **overrides):
     with torch.random.fork_rng(devices=[]):
@@ -48,9 +60,9 @@ def _model(dtype=torch.float32, **overrides):
     return model.to(dtype)
 
 
-def _fused(model):
+def _fused(model, eager_kernels=False):
     fused = copy.deepcopy(model)
-    assert fused_forward.install(fused)
+    assert fused_forward.install(fused, eager_kernels=eager_kernels)
     return fused
 
 
@@ -214,7 +226,7 @@ def test_positional_and_return_dict_calls():
 @pytest.mark.parametrize("overrides", [dict(gated_attn=True), dict(perturbed_attn=True)])
 def test_blocks_it_does_not_fit_keep_diffusers(overrides):
     model = _model(**overrides)
-    assert not fused_forward.install(model)
+    assert not fused_forward.install(model, eager_kernels=False)
     assert "forward" not in vars(model)
     assert all("forward" not in vars(b) for b in model.transformer_blocks)
 
@@ -231,6 +243,127 @@ def test_compiled_blocks_trace_whole():
         with fused_forward.prompt_cache(fused):
             _equal(fused(**inputs), model(**inputs))
             _equal(fused(**inputs), model(**inputs))
+
+
+# ------------------------------------------------------------------------- kernels (GPU)
+
+
+def _activations(shape, scale, seed):
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    x = torch.randn(shape, device="cuda", generator=generator) * scale
+    x[..., :8] *= 40
+    x.view(-1, shape[-1])[::97] *= 25
+    return x.to(BF16)
+
+
+def _mod_rows(batch, channels, count, seed):
+    """``count`` ``(B, 1, C)`` rows as the block's ``get_mod_params`` returns them."""
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    table = torch.randn(count, channels, device="cuda", generator=generator).to(BF16)
+    temb = torch.randn(batch, 1, count * channels, device="cuda", generator=generator).to(BF16)
+    values = table[None, None] + temb.reshape(batch, 1, count, -1)
+    return values.unbind(dim=2)
+
+
+@on_cuda
+@pytest.mark.parametrize("shape", [(2, 6144, 4096), (1, 6144, 4096), (2, 126, 2048)])
+@pytest.mark.parametrize("scale", [0.01, 1.0, 30.0])
+def test_norm_modulate_kernels_equal_diffusers(shape, scale):
+    from diffusers.models.normalization import RMSNorm
+
+    from difflet.backends.cuda.ltx_2 import kernels
+
+    x = _activations(shape, scale, seed=1)
+    norm = RMSNorm(shape[-1], eps=1e-6, elementwise_affine=False)
+    s1, b1, s2, b2 = _mod_rows(shape[0], shape[-1], 4, seed=2)
+    assert kernels.norm_modulate_supported(x, s1, b1, s2, b2)
+    n = RMSNorm.forward(norm, x)
+    assert torch.equal(kernels.norm_modulate(x, norm.eps, s1, b1), n * (1 + s1) + b1)
+    one, two = kernels.norm_modulate(x, norm.eps, s1, b1, s2, b2)
+    assert torch.equal(one, n * (1 + s1) + b1)
+    assert torch.equal(two, n * (1 + s2) + b2)
+
+
+@on_cuda
+@pytest.mark.parametrize("shape", [(2, 6144, 4096), (2, 126, 2048)])
+def test_gated_residual_kernel_equals_diffusers(shape):
+    from difflet.backends.cuda.ltx_2 import kernels
+
+    residual = _activations(shape, 30.0, seed=3)
+    update = _activations(shape, 1.0, seed=4)
+    (gate,) = _mod_rows(shape[0], shape[-1], 1, seed=5)
+    assert kernels.gated_residual_supported(residual, update, gate)
+    assert torch.equal(kernels.gated_residual(residual, update, gate), residual + update * gate)
+
+
+def _rope_tables(module, coords):
+    cos, sin = module(coords, device="cuda")
+    assert cos.dtype is torch.float32 and cos.dim() == 4
+    return cos, sin
+
+
+@on_cuda
+def test_split_rope_kernel_equals_diffusers_on_ltx2_tables():
+    from difflet.backends.cuda.ltx_2 import kernels
+
+    full = dict(
+        TINY, num_attention_heads=32, attention_head_dim=128, audio_num_attention_heads=32,
+        audio_attention_head_dim=64, cross_attention_dim=4096, audio_cross_attention_dim=2048,
+        num_layers=1,
+    )  # fmt: skip
+    with torch.device("meta"):
+        model = LTX2VideoTransformer3DModel(**full)
+    for name in ("rope", "audio_rope", "cross_attn_rope", "cross_attn_audio_rope"):
+        getattr(model, name).to_empty(device="cuda")
+    video = model.rope.prepare_video_coords(2, 16, 16, 24, "cuda", fps=24.0)
+    audio = model.audio_rope.prepare_audio_coords(2, 126, "cuda")
+    cases = [
+        (model.rope(video, device="cuda"), 4096),
+        (model.audio_rope(audio, device="cuda"), 2048),
+        (model.cross_attn_rope(video[:, 0:1], device="cuda"), 2048),
+        (model.cross_attn_audio_rope(audio[:, 0:1], device="cuda"), 2048),
+    ]
+    for seed, (freqs, width) in enumerate(cases):
+        batch, _, seq, _ = freqs[0].shape
+        x = _activations((batch, seq, width), 3.0, seed=10 + seed)
+        assert kernels.split_rope_supported(x, freqs)
+        assert torch.equal(kernels.split_rope(x, freqs), apply_split_rotary_emb(x, freqs))
+
+
+@on_cuda
+def test_fused_eager_block_equals_diffusers_block():
+    """One block at LTX-2's widths (random weights, short streams), eager kernels against
+    diffusers' arithmetic on the same precomputed prompt: bit for bit."""
+    full = dict(
+        TINY, num_attention_heads=32, attention_head_dim=128, audio_num_attention_heads=32,
+        audio_attention_head_dim=64, cross_attention_dim=4096, audio_cross_attention_dim=2048,
+        caption_channels=3840, num_layers=1,
+    )  # fmt: skip
+    model = _model(**full).to("cuda", BF16)
+    from difflet.backends.cuda.ltx_2.block_norm import install_block_norms
+
+    eager = copy.deepcopy(model)
+    install_block_norms(eager)
+    assert fused_forward.install(eager, eager_kernels=True)
+    plain = _fused(model)
+    batch, frames, height, width = 2, 4, 8, 12
+    gen = torch.Generator(device="cuda").manual_seed(7)
+    inputs = dict(
+        hidden_states=torch.randn(batch, frames * height * width, 8, device="cuda",
+                                  generator=gen).to(BF16),
+        audio_hidden_states=torch.randn(batch, 126, 8, device="cuda", generator=gen).to(BF16),
+        encoder_hidden_states=torch.randn(batch, 64, 3840, device="cuda", generator=gen).to(BF16),
+        audio_encoder_hidden_states=torch.randn(batch, 64, 3840, device="cuda",
+                                                generator=gen).to(BF16),
+        timestep=torch.full((batch,), 700.125, device="cuda"),
+        sigma=torch.full((batch,), 0.700125, device="cuda"),
+        encoder_attention_mask=torch.ones(batch, 64, dtype=torch.int64, device="cuda"),
+        audio_encoder_attention_mask=torch.ones(batch, 64, dtype=torch.int64, device="cuda"),
+        num_frames=frames, height=height, width=width, audio_num_frames=126,
+        return_dict=False,
+    )  # fmt: skip
+    with torch.no_grad():
+        _equal(eager(**inputs), plain(**inputs))
 
 
 @pytest.mark.parametrize(

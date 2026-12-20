@@ -80,10 +80,9 @@ if HAS_TRITON:
         return _add(lo, hi)
 
     @triton.jit
-    def _block_rms_norm_kernel(x, y, n_rows, eps, N: tl.constexpr, ROWS: tl.constexpr):
-        rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
-        live = (rows < n_rows)[:, None]
-        offsets = rows.to(tl.int64)[:, None] * N + tl.arange(0, 128)[None, :]
+    def _row_rstd(x, offsets, live, eps, N: tl.constexpr, ROWS: tl.constexpr):
+        """``rsqrt(mean(x * x) + eps)`` of each of ``ROWS`` BF16 rows of ``N`` (steps 1-3 of the
+        module docstring), broadcast to the ``[ROWS, 128]`` tile ``offsets`` addresses."""
         # Column 4 l + i of the tile is lane l's running sum i (module docstring, step 2).
         acc = tl.zeros([ROWS, 128], dtype=tl.float32)
         for j in tl.static_range(N // 128):
@@ -101,7 +100,14 @@ if HAS_TRITON:
         # N is a power of two: the scaling is exact, so the add after it sees PyTorch's mean.
         mean = (_add(lo, hi) * (1.0 / N))[:, None]
         r = tl.rsqrt(_add(mean, tl.zeros([ROWS, 1], dtype=tl.float32) + eps))
-        r = tl.broadcast_to(r, [ROWS, 128])
+        return tl.broadcast_to(r, [ROWS, 128])
+
+    @triton.jit
+    def _block_rms_norm_kernel(x, y, n_rows, eps, N: tl.constexpr, ROWS: tl.constexpr):
+        rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+        live = (rows < n_rows)[:, None]
+        offsets = rows.to(tl.int64)[:, None] * N + tl.arange(0, 128)[None, :]
+        r = _row_rstd(x, offsets, live, eps, N, ROWS)
         for j in tl.static_range(N // 128):
             v = tl.load(x + offsets + j * 128, mask=live, other=0.0).to(tl.float32)
             out = _mul(v, r).to(tl.bfloat16, fp_downcast_rounding="rtne")
