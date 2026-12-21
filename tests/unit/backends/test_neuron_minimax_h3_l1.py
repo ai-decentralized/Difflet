@@ -54,9 +54,9 @@ def tiny(tmp_path_factory):
     return SimpleNamespace(transformer=str(transformer), video=video, audio=audio)
 
 
-def _run(tiny, *, tp, precomputed=True, exec_mode="eager", cp=1, cp_mode="gather_kv"):
+def _run(tiny, *, tp, precomputed=True, exec_mode="eager", cp=1, cp_mode="gather_kv", env=None):
     return run_ranks(l1_h3_worker, tiny.transformer, precomputed, exec_mode, cp, cp_mode,
-                     world_size=tp * cp, env=OFFLINE)
+                     world_size=tp * cp, env={**OFFLINE, **(env or {})})
 
 
 def _assert_close(results, tiny):
@@ -116,6 +116,37 @@ def test_compile_mode_matches_eager(tiny):
     results = _run(tiny, tp=2, exec_mode="compile")
     _assert_close(results, tiny)
     assert results[0]["compiled_blocks"]
+
+
+@pytest.mark.parametrize("tp, exec_mode", [(1, "eager"), (2, "eager"), (2, "compile")])
+def test_chunked_toplevel_matches_diffusers(tiny, tp, exec_mode):
+    """The fp32 top-level modules run over the rows in chunks (5 rows: several chunks and a
+    ragged last one at the tiny shape) give the model's own forward's result."""
+    results = _run(tiny, tp=tp, exec_mode=exec_mode,
+                   env={"DIFFLET_H3_TOPLEVEL_CHUNK_ROWS": "5"})
+    _assert_close(results, tiny)
+
+
+def test_chunked_toplevel_is_bound_only_when_asked(monkeypatch):
+    from difflet.backends.neuron.minimax_h3 import transformer as h3
+
+    tiny = dict(num_attention_heads=2, attention_head_dim=96, hidden_size=192, num_layers=2,
+                num_refiner_layers=1, ffn_dim=256, text_dim=64, time_embed_hidden_dim=64,
+                time_embed_dim=32, height=64, width=64, num_frames=124, text_seq_len=16,
+                tp_degree=1)
+
+    def forward_of():
+        with torch.device("meta"):
+            module = h3._trace_module_class()(h3.NeuronMiniMaxH3Config(**tiny))
+        return getattr(module.transformer.forward, "__func__", None)
+
+    monkeypatch.delenv(h3.TOPLEVEL_CHUNK_ROWS_ENV, raising=False)
+    assert forward_of() is not h3._chunked_toplevel_forward
+    monkeypatch.setenv(h3.TOPLEVEL_CHUNK_ROWS_ENV, "4096")
+    assert forward_of() is h3._chunked_toplevel_forward
+    monkeypatch.setenv(h3.TOPLEVEL_CHUNK_ROWS_ENV, "-1")
+    with pytest.raises(ValueError, match="non-negative"):
+        forward_of()
 
 
 @pytest.mark.parametrize(
