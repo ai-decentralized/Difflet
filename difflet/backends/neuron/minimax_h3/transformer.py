@@ -78,6 +78,17 @@ TEXT_BUCKETS = (128, 256, 512, 1024)
 #: (~1010 rows at 768x1344), so a 768p request with both keyframes needs ~2050 rows + the prompt.
 #: Never warmed up together with ``TEXT_BUCKETS``.
 FL2VA_TEXT_BUCKETS = (2048, 3072, 4096)
+#: Rows per chunk of the top level's fp32 modules (``_chunked_toplevel_forward``); unset or 0
+#: keeps the model's own forward, which holds full-sequence fp32 tensors.
+TOPLEVEL_CHUNK_ROWS_ENV = "DIFFLET_H3_TOPLEVEL_CHUNK_ROWS"
+
+
+def toplevel_chunk_rows() -> int:
+    raw = os.environ.get(TOPLEVEL_CHUNK_ROWS_ENV, "").strip()
+    rows = int(raw) if raw else 0
+    if rows < 0:
+        raise ValueError(f"{TOPLEVEL_CHUNK_ROWS_ENV} must be a non-negative integer, got {raw!r}")
+    return rows
 
 
 def text_bucket(num_text_tokens: int, buckets=TEXT_BUCKETS) -> int:
@@ -378,6 +389,71 @@ def _ulysses_transformer_forward(self, hidden_states, audio_hidden_states, encod
     return (video_output, audio_output)
 
 
+def _chunked_toplevel_forward(self, hidden_states, audio_hidden_states, encoder_hidden_states,
+                              timestep, timestep_indices, token_tags, position_ids,
+                              video_indices, audio_indices, text_indices,
+                              encoder_attention_mask=None, attention_mask=None,
+                              block_modulation=None, attention_kwargs=None, return_dict=True):
+    """``MiniMaxH3Transformer3DModel.forward`` (precomputed AdaLN, inference) with the top
+    level's fp32 modules run over the rows in chunks of ``DIFFLET_H3_TOPLEVEL_CHUNK_ROWS``.
+
+    The model's own forward holds the video rows after ``proj_in`` and the whole packed sequence
+    before the output heads in fp32, each a full-sequence tensor twice the size of the bf16
+    residual stream. At 768x1344x124 on tp4 a rank has about 2.4 GiB of HBM left beside its
+    weights and the block graph, and those tensors do not fit. ``proj_in``, the output norm's
+    row modulation and the two heads act on each row independently, so running them chunk by
+    chunk gives the same values while only one chunk is ever in fp32. The block stack is
+    untouched. Bound as an instance method by the trace module (the shared model is untouched).
+    """
+    from difflet.models.minimax_h3.modeling_minimax_h3 import MINIMAX_H3_MODALITY_NUM
+
+    dtype_of = lambda module: next(module.parameters()).dtype  # noqa: E731
+    rows = toplevel_chunk_rows()
+    sequence_length = int(position_ids.shape[0])
+    if block_modulation is None:
+        raise ValueError("the chunked top level runs with precomputed_adaln=True only")
+
+    rotary_emb = self.rope(position_ids)
+    text_embeds = self.context_embedder(encoder_hidden_states.to(dtype_of(self.context_embedder)))
+    text_embeds = self.token_refiner(text_embeds, encoder_attention_mask)
+    stream_dtype, proj_dtype = text_embeds.dtype, dtype_of(self.proj_in)
+    video_embeds = torch.cat(
+        [self.proj_in(hidden_states[:, lo:lo + rows].contiguous().to(proj_dtype)).to(stream_dtype)
+         for lo in range(0, int(hidden_states.shape[1]), rows)], dim=1)
+    audio_embeds = self.audio_proj_in(
+        audio_hidden_states.to(dtype_of(self.audio_proj_in))).to(stream_dtype)
+    packed = text_embeds.new_zeros((text_embeds.shape[0], sequence_length, text_embeds.shape[-1]))
+    packed = packed.index_copy(1, text_indices, text_embeds)
+    packed = packed.index_copy(1, video_indices, video_embeds)
+    packed = packed.index_copy(1, audio_indices, audio_embeds)
+    del text_embeds, video_embeds, audio_embeds
+
+    temb = self.time_proj(timestep)
+    temb = self.time_embedder(temb.to(dtype_of(self.time_embedder)))
+    adaln_indices = timestep_indices * MINIMAX_H3_MODALITY_NUM + token_tags
+    for index, block in enumerate(self.transformer_blocks):
+        packed = block(packed, temb, adaln_indices, rotary_emb, attention_mask,
+                       block_modulation[index])
+
+    # MiniMaxH3AdaLayerNormOut.forward, then the two heads, one chunk of rows at a time.
+    norm_out = self.norm_out
+    shift, scale = norm_out.linear(
+        torch.nn.functional.silu(temb).to(dtype_of(norm_out.linear))).chunk(2, dim=-1)
+    head_dtype = dtype_of(self.proj_out)
+    video_rows, audio_rows = [], []
+    for lo in range(0, sequence_length, rows):
+        slots = timestep_indices[lo:lo + rows].contiguous()
+        part = norm_out.norm(packed[:, lo:lo + rows].contiguous())
+        part = (part * (1.0 + scale.index_select(0, slots))
+                + shift.index_select(0, slots)).to(head_dtype)
+        video_rows.append(self.proj_out(part))
+        audio_rows.append(self.audio_proj_out(part))
+    del packed
+    video_output = torch.cat(video_rows, dim=1).index_select(1, video_indices)
+    audio_output = torch.cat(audio_rows, dim=1).index_select(1, audio_indices)
+    return (video_output, audio_output)
+
+
 def _trace_module_class():
     """``_MiniMaxH3TransformerTraceModule`` with the fp32 modules on real host storage. Built
     lazily: importing the TP modeling must wait until the backend's mesh exists."""
@@ -407,6 +483,9 @@ def _trace_module_class():
                 for block in self.transformer.transformer_blocks:
                     block.attn.processor = ulysses
                 self.transformer.forward = types.MethodType(_ulysses_transformer_forward,
+                                                            self.transformer)
+            elif toplevel_chunk_rows():
+                self.transformer.forward = types.MethodType(_chunked_toplevel_forward,
                                                             self.transformer)
             for name in FP32_MODULES:
                 _give_fp32_host_storage(getattr(self.transformer, name))
