@@ -108,6 +108,6 @@ def test_the_fork_header_names_the_installed_upstream():
     import re
     from pathlib import Path
 
-    header = Path(fork.__file__).read_text()[:2000]
-    pinned = re.search(r"sha256\s*#?\s*([0-9a-f]{64})", header.replace("\n#", "")).group(1)
-    assert hashlib.sha256(Path(upstream_mod.__file__).read_bytes()).hexdigest() == pinned
+    header = Path(fork.__file__).read_text()[:3000]
+    pinned = set(re.findall(r"sha256\s*#?\s*([0-9a-f]{64})", header.replace("\n#", "")))
+    assert hashlib.sha256(Path(upstream_mod.__file__).read_bytes()).hexdigest() in pinned

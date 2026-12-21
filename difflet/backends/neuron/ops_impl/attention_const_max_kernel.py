@@ -20,6 +20,9 @@
 # ``_attention_const_max_compute``, ``attention_const_max_core``); every other helper is imported
 # from the installed upstream file. Added: the optional key-prefix bound ``key_bound``. Without it
 # the instruction stream is upstream's, instruction for instruction.
+# Checked against nki 0.8.0's copy as well (torch-neuronx 2.14.3.1), sha256
+# 9cd802347210eae58395fed5bd40d8ad224320ee9b053015805dacc46e37b051: without a bound the fork is
+# still that file's kernel bit for bit; the entry checks are the fork's own (_check_inputs).
 
 """Constant-max attention with an optional key-prefix bound (Difflet fork of nkilib's
 ``attention_const_max``; see its docstring for the algorithm and for choosing softmax_max).
@@ -55,12 +58,30 @@ from nkilib.experimental.attention.attention_const_max import (
     _make_q_loader,
     _normalize,
     _prepare_softmax_max,
-    _validate_inputs,
 )
 
 #: Added to a masked key's softmax max: exp(score - max - _MASK_BIG) is exactly 0 for any score
 #: under _MASK_BIG - 88 (f32 / bf16 exp underflow).
 _MASK_BIG = 30000.0
+
+
+def _check_inputs(Nq, Sq, d, Nk, Sk, d_k, Nv, Sv, d_v, q_dtype, k_dtype, v_dtype, softmax_max):
+    """Upstream's entry checks, kept in the fork: nkilib's private _validate_inputs changed its
+    signature between NKI 0.7 and 0.8 (K/V head counts added), so the fork no longer calls it."""
+    kernel_assert(d == _P, f"d must be pmax ({_P}), got {d}")
+    kernel_assert(Nk == Nq, f"K head count must match Q (GQA is not supported), got {Nk=}, {Nq=}")
+    kernel_assert(Nv == Nq, f"V head count must match Q (GQA is not supported), got {Nv=}, {Nq=}")
+    kernel_assert(d_k == d, f"K head dim must match Q, got {d_k=}, {d=}")
+    kernel_assert(d_v == d, f"V head dim must match Q, got {d_v=}, {d=}")
+    kernel_assert(Sv == Sk, f"V seq length must match K, got {Sv=}, {Sk=}")
+    kernel_assert(Sk >= 1, f"Sk must be at least 1, got {Sk}")
+    kernel_assert(Sq >= 1, f"Sq must be at least 1, got {Sq}")
+    kernel_assert(q_dtype == nl.bfloat16, f"Q must be bf16, got {q_dtype}")
+    kernel_assert(k_dtype == nl.bfloat16, f"K must be bf16, got {k_dtype}")
+    kernel_assert(v_dtype == nl.bfloat16, f"V must be bf16, got {v_dtype}")
+    if not isinstance(softmax_max, (int, float)):
+        kernel_assert(softmax_max.shape[0] == _P, f"softmax_max partition dim must be {_P}, got {softmax_max.shape[0]}")
+        kernel_assert(softmax_max.shape[1] == 1, f"softmax_max free dim must be 1, got {softmax_max.shape[1]}")
 
 
 @nki.jit
@@ -76,11 +97,11 @@ def attention_const_max(
 ) -> nl.NkiTensor:
     """Upstream's ``attention_const_max`` plus ``key_bound`` (module docstring)."""
     Nq, Sq, d = _extract_dims(q_hbm, q_layout)
-    _, Sk, d_k = _extract_dims(k_hbm, k_layout)
-    Sv, d_v = v_hbm.shape[1], v_hbm.shape[2]
+    Nk, Sk, d_k = _extract_dims(k_hbm, k_layout)
+    Nv, Sv, d_v = v_hbm.shape[0], v_hbm.shape[1], v_hbm.shape[2]
 
     softmax_scale = d ** (-0.5) if softmax_scale == None else softmax_scale
-    _validate_inputs(Nq, Sq, d, Sk, d_k, Sv, d_v, q_hbm.dtype, k_hbm.dtype, v_hbm.dtype, softmax_max)
+    _check_inputs(Nq, Sq, d, Nk, Sk, d_k, Nv, Sv, d_v, q_hbm.dtype, k_hbm.dtype, v_hbm.dtype, softmax_max)
     if key_bound != None:
         kernel_assert(tuple(key_bound.shape) == (Nq, Sq, 1), f"key_bound must be [N, Sq, 1], got {key_bound.shape}")
         kernel_assert(Sq >= _P, f"key_bound is read from query rows 0..127: Sq must be >= {_P}, got {Sq}")
