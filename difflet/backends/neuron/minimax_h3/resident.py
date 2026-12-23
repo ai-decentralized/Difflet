@@ -127,7 +127,7 @@ def _is_hbm_exhaustion(exc: BaseException) -> bool:
 class NeuronMiniMaxH3Resident:
     def __init__(self, *, model_dir: str, parallel, height: int, width: int, num_frames: int,
                  text_bucket: int | None = None, cache_dir: str | None,
-                 vae_dtype=torch.float32, log=None, num_keyframes: int = 0,
+                 vae_dtype=None, log=None, num_keyframes: int = 0,
                  modes: dict[int, int] | None = None) -> None:
         self.model_dir = str(model_dir)
         self.parallel = parallel
@@ -140,6 +140,10 @@ class NeuronMiniMaxH3Resident:
         if not self.modes or any(k not in (0, 1, 2) or b < 1 for k, b in self.modes.items()):
             raise ValueError(f"modes must map keyframe counts 0/1/2 to text buckets, got {modes}")
         self.cache_dir = cache_dir
+        if vae_dtype is None:
+            from difflet.backends.neuron.minimax_h3.vae import default_vae_dtype
+
+            vae_dtype = default_vae_dtype()
         self.vae_dtype = vae_dtype
         self._log = log or (lambda message: print(f"[minimax-h3 resident] {message}", flush=True))
         self.dit_app = None
@@ -185,6 +189,8 @@ class NeuronMiniMaxH3Resident:
         from difflet.backends.neuron.minimax_h3.vae import (
             DeviceTileDecoder,
             NeuronMiniMaxH3VideoVaeApplication,
+            _peak_hbm_gib,
+            vae_tp_shard,
         )
 
         self.rank, self.world = world_info()
@@ -217,12 +223,16 @@ class NeuronMiniMaxH3Resident:
             self.log(f"DiT HBM after the {len(self.modes)} graphs: "
                      f"{neuron.max_memory_allocated() / 2**30:.2f} GiB peak (rank 0)")
         start = time.perf_counter()
+        dit_peak = _peak_hbm_gib()
         vae_app = NeuronMiniMaxH3VideoVaeApplication(
             model_path=str(Path(self.model_dir) / "vae"), parallel=self.parallel,
-            dtype=self.vae_dtype, tp_shard=True)
+            dtype=self.vae_dtype, tp_shard=vae_tp_shard())
         vae_app.load()
         self.vae = DeviceTileDecoder(vae_app)
-        self.log(f"video decoder ({self.vae_dtype}, TP-sharded) loaded in "
+        if dit_peak is not None:
+            self.log(f"HBM peak before the video decoder: {dit_peak:.2f} GiB (rank 0)")
+        self.log(f"video decoder ({self.vae_dtype}, "
+                 f"{'TP-sharded' if vae_app.tp_shard else 'whole on every rank'}) loaded in "
                  f"{time.perf_counter() - start:.1f}s, {vae_app.weight_bytes / 2**30:.2f} GiB/rank")
         if self.rank == 0:
             from difflet.models.minimax_h3.host_components import (

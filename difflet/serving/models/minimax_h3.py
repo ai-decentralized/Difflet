@@ -474,7 +474,7 @@ class MiniMaxH3PipelineRunner:
         primary = _is_primary_replica()
         target = require_video_target(request) if primary else request.video.output_target
         with tempfile.TemporaryDirectory(prefix="difflet-h3-tiles-") as scratch:
-            # Every rank sees the same scratch name: the tile files cross ranks through it.
+            # Every rank sees the same scratch name: it names the tile files crossing ranks.
             shared = Path(tempfile.gettempdir()) / f"difflet-h3-tiles-{request.request_id}"
 
             def should_stop() -> bool:
