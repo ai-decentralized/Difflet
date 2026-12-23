@@ -20,7 +20,8 @@ The CFG and CP paths are the shared model code's: ``scatter_to_process_group_spm
 axis group is a local slice by this rank's coordinate on that axis (a Python int), and
 ``gather_from_tensor_model_parallel_region_with_dim`` over it is one all-gather. Ulysses
 attention trades a sequence shard for a head shard and back with ``seq_to_heads`` and
-``heads_to_seq``, one ``all_to_all_single`` each over the CP group.
+``heads_to_seq``, one ``all_to_all_single`` each over the CP group (several above
+``DIFFLET_NEURON_ALL_TO_ALL_MAX_BYTES``).
 """
 
 from __future__ import annotations
@@ -273,6 +274,28 @@ def get_cp_group():
     return _trivial_axis_group("cp")
 
 
+#: ``DIFFLET_NEURON_ALL_TO_ALL_MAX_BYTES``: the largest ``all_to_all_single`` posted as one
+#: collective (default 16 MiB). A larger tensor goes as several, split along an axis the
+#: collective does not route, and is concatenated back: the same bytes, the same result. The
+#: Trn2 runtime (2.36) refuses a CP all-to-all of 32 MiB and more over a TP4 x CP2 mesh
+#: ("Collective operation ALLTOALL ... is currently not supported"); 16 MiB loads.
+ALL_TO_ALL_MAX_BYTES_ENV = "DIFFLET_NEURON_ALL_TO_ALL_MAX_BYTES"
+_ALL_TO_ALL_MAX_BYTES = int(os.environ.get(ALL_TO_ALL_MAX_BYTES_ENV, str(16 << 20)))
+if _ALL_TO_ALL_MAX_BYTES < 1:
+    raise ValueError(f"{ALL_TO_ALL_MAX_BYTES_ENV} must be a positive byte count")
+
+
+def _all_to_all(x: torch.Tensor, group, *, axis: int) -> torch.Tensor:
+    """``all_to_all_single`` (equal splits of dim 0) over ``group``, posted as
+    ceil(bytes / ``_ALL_TO_ALL_MAX_BYTES``) collectives on pieces of ``axis`` (not 0)."""
+    nbytes = x.numel() * x.element_size()
+    pieces = min(-(-nbytes // _ALL_TO_ALL_MAX_BYTES), x.shape[axis])
+    if pieces <= 1:
+        return _wait(fc.all_to_all_single(x, None, None, group))
+    return torch.cat([_wait(fc.all_to_all_single(piece.contiguous(), None, None, group))
+                      for piece in torch.tensor_split(x, pieces, dim=axis)], dim=axis)
+
+
 def seq_to_heads(tensor, group, parts: int):
     """Ulysses forward swap over ``group`` (``parts`` ranks): ``[B, H, S/parts, d]`` to
     ``[B, H/parts, S, d]``.
@@ -284,7 +307,7 @@ def seq_to_heads(tensor, group, parts: int):
     b, h, s, d = tensor.shape
     _divisible_dim(tensor, 1, parts, "split the heads of")
     x = tensor.permute(1, 0, 2, 3).contiguous()                          # [H, B, S/p, d]
-    y = _wait(fc.all_to_all_single(x, None, None, group))                # [p(src) * H/p, B, S/p, d]
+    y = _all_to_all(x, group, axis=2)                                    # [p(src) * H/p, B, S/p, d]
     y = y.reshape(parts, h // parts, b, s, d)
     return y.permute(2, 1, 0, 3, 4).reshape(b, h // parts, parts * s, d)
 
@@ -344,7 +367,7 @@ def heads_to_seq(tensor, group, parts: int):
     _divisible_dim(tensor, 2, parts, "split the sequence of")
     x = tensor.reshape(b, hl, parts, s // parts, d).permute(2, 0, 1, 3, 4)  # [p(dst), B, H/p, S/p, d]
     x = x.contiguous().reshape(parts * b, hl, s // parts, d)
-    y = _wait(fc.all_to_all_single(x, None, None, group)).reshape(parts, b, hl, s // parts, d)
+    y = _all_to_all(x, group, axis=2).reshape(parts, b, hl, s // parts, d)
     return y.permute(1, 0, 2, 3, 4).reshape(b, parts * hl, s // parts, d)
 
 

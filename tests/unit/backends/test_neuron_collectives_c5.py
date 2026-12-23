@@ -283,6 +283,19 @@ def test_ulysses_attention_on_four_ranks_matches_full_attention():
         assert r["round_trip_exact"]
 
 
+def test_ulysses_swaps_split_above_the_all_to_all_byte_cap():
+    """Above DIFFLET_NEURON_ALL_TO_ALL_MAX_BYTES each swap posts several all-to-alls on pieces
+    of the sequence; the result is the one-collective result."""
+    from tests.unit.backends._neuron_gloo import run_ranks
+    from tests.unit.backends._neuron_workers import ulysses_worker
+
+    cap = {"DIFFLET_NEURON_ALL_TO_ALL_MAX_BYTES": "100"}  # 1 KiB swaps -> 4 pieces each
+    for r in run_ranks(ulysses_worker, world_size=4, env=cap):
+        assert r["shape"] == [1, 2, 4, 16]
+        assert r["max_err"] < 1e-5
+        assert r["round_trip_exact"]
+
+
 def test_ring_attention_on_four_ranks_matches_full_attention():
     from tests.unit.backends._neuron_gloo import run_ranks
     from tests.unit.backends._neuron_workers import ring_worker
