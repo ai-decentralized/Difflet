@@ -267,6 +267,20 @@ def te_worker(rank: int, world_size: int, encoder_dir: str, exec_mode: str) -> d
             "layers": len(app.module.layers)}
 
 
+def shared_tile_leftovers(scratch: str) -> list[str]:
+    """Files a decode over ranks left behind: in ``scratch`` and the matching ones in
+    host shared memory (``_shared_tile_path``'s names)."""
+    from difflet.backends.neuron.minimax_h3.vae import _shared_tile_path
+
+    root = Path(scratch)
+    left = sorted(p.name for p in root.iterdir()) if root.is_dir() else []
+    prefix = _shared_tile_path(root, 0).name.removesuffix("-rank0")
+    shm = Path("/dev/shm")
+    if shm.is_dir():
+        left += sorted(p.name for p in shm.iterdir() if p.name.startswith(prefix))
+    return left
+
+
 def vae_ranks_worker(rank: int, world_size: int, vae_dir: str, scratch: str,
                      shard: bool = False, cp: int = 1) -> dict:
     """``decode_video_on_ranks`` over the gloo ranks (mesh tp = world/cp) vs one process
@@ -309,7 +323,7 @@ def vae_ranks_worker(rank: int, world_size: int, vae_dir: str, scratch: str,
                                       token_drop=int(cfg["token_drop"]))
         result.update(equal=bool(torch.equal(video, ref)),
                       max_abs=float((video - ref).abs().max()), shape=list(video.shape),
-                      leftovers=sorted(p.name for p in Path(scratch).iterdir()))
+                      leftovers=shared_tile_leftovers(scratch))
     else:
         result["video_is_none"] = video is None
     return result

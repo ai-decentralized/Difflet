@@ -867,16 +867,17 @@ class MiniMaxH3Orchestrator(ModelOrchestrator):
             from difflet.backends.neuron.minimax_h3.vae import (
                 DeviceTileDecoder,
                 NeuronMiniMaxH3VideoVaeApplication,
+                default_vae_dtype_name,
+                vae_tp_shard,
             )
-            vae_dtype = getattr(torch, component_dtype(getattr(args, "vae_dtype", None)))
-            # The DiT's mesh (one per process); the decoder has no TP layers, so every rank
-            # holds all of it.
-            # Head-sharded over the DiT's TP group (a quarter of the HBM at tp4, as fast, the
-            # same video to fp32 rounding); the TP groups split the tiles.
+            vae_dtype = getattr(torch, component_dtype(getattr(args, "vae_dtype", None),
+                                                       default=default_vae_dtype_name()))
+            # Head-sharded over the DiT's TP group by default (DIFFLET_H3_VAE_SHARD=0: the whole
+            # decoder on every rank, every rank a tile group); the tile groups split the tiles.
             with bench_timing.span("load", stage="generate", component="vae"):
                 vae_app = NeuronMiniMaxH3VideoVaeApplication(
                     model_path=str(Path(model_dir) / "vae"), parallel=parallel,
-                    dtype=vae_dtype, tp_shard=True)
+                    dtype=vae_dtype, tp_shard=vae_tp_shard())
                 start = time.perf_counter()
                 # Each rank loads the whole decoder; its warm-up (compile only) runs per rank.
                 vae_app.load(skip_warmup=not compiling)
