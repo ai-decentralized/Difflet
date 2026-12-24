@@ -46,4 +46,7 @@ def serving_metadata() -> ServingModelMetadata:
         default_host_vae=False,
         output_has_audio=True,
         input_keyframes=True,
+        # TeaCache: adaptive with the committed calibration (vLLM-Omni's MiniMax-H3
+        # coefficients) and the probe-free modes, as on RNGD.
+        teacache_modes=frozenset({"adaptive", "cadence", "online"}),
     )
