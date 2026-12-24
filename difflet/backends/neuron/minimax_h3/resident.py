@@ -128,7 +128,7 @@ class NeuronMiniMaxH3Resident:
     def __init__(self, *, model_dir: str, parallel, height: int, width: int, num_frames: int,
                  text_bucket: int | None = None, cache_dir: str | None,
                  vae_dtype=None, log=None, num_keyframes: int = 0,
-                 modes: dict[int, int] | None = None) -> None:
+                 modes: dict[int, int] | None = None, teacache=None) -> None:
         self.model_dir = str(model_dir)
         self.parallel = parallel
         self.height, self.width, self.num_frames = int(height), int(width), int(num_frames)
@@ -154,6 +154,9 @@ class NeuronMiniMaxH3Resident:
         self.text_encoder_mode = text_encoder_mode()
         self._host_encoder = None  # rank 0 only, loaded at the first host encode
         self._host_video_encoder = None  # rank 0 only, FL2VA
+        #: The adaptive TeaCache calibration (``teacache.parse``), or None; its state once loaded.
+        self.teacache_calibration = teacache
+        self.teacache = None
 
     @property
     def fl2va(self) -> bool:
@@ -218,6 +221,18 @@ class NeuronMiniMaxH3Resident:
             self.dit_app.warmup()
             self.log(f"DiT {_mode_name(keyframes)} graph (text bucket {bucket}) warmed in "
                      f"{time.perf_counter() - start:.1f}s")
+        if self.teacache_calibration is not None:
+            from difflet.backends.neuron.minimax_h3.teacache import H3TeaCacheState, install
+            from difflet.backends.neuron.ops_impl.parallel_mesh import get_axis_group
+
+            cp = int(self.parallel.cp_degree)
+            self.teacache = H3TeaCacheState(self.teacache_calibration,
+                                            cp_group=get_axis_group("cp") if cp > 1 else None,
+                                            cp=cp)
+            install(self.dit_app.module.transformer, self.teacache)
+            from difflet.backends.furiosa.minimax_h3.teacache import label
+
+            self.log(f"TeaCache: {label(self.teacache_calibration)}")
         neuron = getattr(torch, "neuron", None)
         if len(self.modes) > 1 and hasattr(neuron, "max_memory_allocated"):
             self.log(f"DiT HBM after the {len(self.modes)} graphs: "
@@ -512,20 +527,36 @@ class NeuronMiniMaxH3Resident:
                 check(f"after denoise step {index + 1}/{total}")
 
         check("after the text encode")
+        dit_call = NeuronH3DiTCall(self.dit_app)
+        cache = self.teacache
+        if cache is not None and not cache.start_request(steps):
+            cache = None
+        if cache is not None:
+            plain_call = dit_call
+
+            def dit_call(*inputs):
+                output = plain_call(*inputs)
+                cache.after_call(output[0])
+                return output
         start = time.perf_counter()
-        output = denoise_minimax_h3_t2va(
-            NeuronH3DiTCall(self.dit_app),
-            encoder_hidden_states=text["encoder_hidden_states"][:, :bucket],
-            encoder_attention_mask=text["attention_mask"][:, :bucket],
-            num_text_tokens=live, height=self.height, width=self.width,
-            num_frames=self.num_frames, num_inference_steps=int(steps), seed=int(seed),
-            video_scheduler=video_scheduler, audio_scheduler=audio_scheduler,
-            model_dtype=torch.bfloat16, adaln_modulation_table=table,
-            step_callback=after_step if should_stop is not None else None,
-            condition_latents=text.get("condition_latents"),
-            keyframe_anchors=tuple(text.get("keyframe_anchors", ())),
-            text_token_tags=text.get("text_token_tags"),
-        )
+        try:
+            output = denoise_minimax_h3_t2va(
+                dit_call,
+                encoder_hidden_states=text["encoder_hidden_states"][:, :bucket],
+                encoder_attention_mask=text["attention_mask"][:, :bucket],
+                num_text_tokens=live, height=self.height, width=self.width,
+                num_frames=self.num_frames, num_inference_steps=int(steps), seed=int(seed),
+                video_scheduler=video_scheduler, audio_scheduler=audio_scheduler,
+                model_dtype=torch.bfloat16, adaln_modulation_table=table,
+                step_callback=after_step if should_stop is not None else None,
+                condition_latents=text.get("condition_latents"),
+                keyframe_anchors=tuple(text.get("keyframe_anchors", ())),
+                text_token_tags=text.get("text_token_tags"),
+            )
+        finally:
+            if cache is not None:
+                self.log(f"TeaCache: {cache.reused} of {cache.index} DiT calls reused")
+                cache.end_request()
         seconds["denoise"] = time.perf_counter() - start
         check("after the denoise")
 

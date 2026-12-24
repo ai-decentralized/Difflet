@@ -187,9 +187,23 @@ def _validate_profile(profile: ServingProfile, *, expected_model_id: str | None 
             raise ValueError("MiniMax-H3 serving runs CP as cp_mode 'ulysses' or 'gather_kv'")
         if mode == "ulysses" and _NUM_HEADS % (tp * cp):
             raise ValueError(f"MiniMax-H3 Ulysses needs {_NUM_HEADS} heads divisible by tp*cp")
-    if profile.teacache_speedup is not None or profile.teacache_cadence is not None or (
-            profile.teacache_online_delta is not None):
-        raise ValueError("MiniMax-H3 resident serving does not support TeaCache")
+    _teacache_calibration(profile)  # raises on an unsupported TeaCache request
+
+
+def _teacache_calibration(profile):
+    """The profile's TeaCache as a calibration (adaptive with the committed MiniMax-H3
+    calibration, or a probe-free cadence / online-delta mode), or None when off; the RNGD
+    path's rules (``furiosa.minimax_h3.teacache.parse``)."""
+    from difflet.backends.furiosa.minimax_h3.teacache import parse
+
+    if all(value is None for value in (
+            profile.teacache_speedup, profile.teacache_cadence, profile.teacache_online_delta,
+            profile.teacache_calibration_data)):
+        return None
+    shape = (int(profile.height), int(profile.width))
+    if profile.teacache_speedup is not None and shape != (768, 1344):
+        raise ValueError("MiniMax-H3 adaptive TeaCache is calibrated for 1344x768 only")
+    return parse(profile)
 
 
 def _require_neuron_backend() -> None:
@@ -574,6 +588,7 @@ class MiniMaxH3ServingStageAdapter:
             model_dir=runtime.source.pinned_model_path, parallel=profile.parallel,
             height=profile.height, width=profile.width, num_frames=profile.num_frames,
             modes=text_buckets(), cache_dir=profile.cache_dir,
+            teacache=_teacache_calibration(profile),
             # Worker processes do not inherit the serve logging config; like every serving
             # adapter, worker-side progress goes to stdout under the [difflet serve] prefix.
             log=lambda message: print(f"[difflet serve] MiniMax-H3: {message}", flush=True))

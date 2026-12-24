@@ -221,11 +221,18 @@ def test_serve_resolves_probe_free_teacache_on_neuron(on_neuron, model_id):
     assert resolve_serving_model(options).profile.teacache_cadence == 2
 
 
-def test_minimax_h3_refuses_probe_free_teacache(on_neuron):
-    options = ServeOptions(model_id="MiniMaxAI/MiniMax-H3", tp_degree=4, teacache_cadence=2)
+def test_minimax_h3_serves_teacache(on_neuron):
+    from difflet.serving.models.minimax_h3 import _teacache_calibration
 
-    with pytest.raises(DiffletServingError, match="teacache"):
-        resolve_serving_model(options)
+    calibration = ("difflet/backends/furiosa/minimax_h3/teacache_768x1344.json")
+    options = ServeOptions(model_id="MiniMaxAI/MiniMax-H3", tp_degree=4, teacache_speedup=1.2,
+                           teacache_calibration=calibration)
+    cal = _teacache_calibration(resolve_serving_model(options).profile)
+    assert (cal.threshold, cal.num_steps, cal.accumulate) == (0.17, 50, True)
+    cadence = ServeOptions(model_id="MiniMaxAI/MiniMax-H3", tp_degree=4, teacache_cadence=2)
+    assert _teacache_calibration(resolve_serving_model(cadence).profile).cadence == 2
+    off = ServeOptions(model_id="MiniMaxAI/MiniMax-H3", tp_degree=4)
+    assert _teacache_calibration(resolve_serving_model(off).profile) is None
 
 
 def test_the_loaded_application_gets_the_teacache_kwargs(on_neuron, monkeypatch, tmp_path):
