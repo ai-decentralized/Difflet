@@ -7,7 +7,8 @@ meta device, materialized in the requested dtype, and filled from the diffusers
 base class keeps each rank's tensor-parallel shards (at tp=1 the full tensors load as they
 are). Under ``torchrun`` with ``--tp-degree N`` the modeling's Megatron layers run their
 collectives over the TP group, and ``--sp`` shards the image stream of the double-stream blocks
-across it.
+across it. In eager mode on one CUDA device a bf16 DiT's blocks then run ``fused_block.py``'s
+forwards (``apply_load_time_swaps``).
 
 ``FluxDiTAdapter`` gives the application the call signature ``FluxPipeline`` uses for
 its transformer (ids instead of a rope tensor, optional guidance, ``return_dict``),
@@ -86,14 +87,28 @@ class CudaFluxTransformerApplication(GpuComponent):
         )
 
     def apply_load_time_swaps(self, module: torch.nn.Module) -> None:
-        if not self.fuse_proj_out:
-            return
-        # Opt-in (see ``proj_out.py``); the base class runs swaps before any compile, so the
-        # graph sees the fused layer.
-        from difflet.backends.cuda.flux.proj_out import fuse_proj_out
+        if self.fuse_proj_out:
+            # Opt-in (see ``proj_out.py``); the base class runs swaps before any compile, so
+            # the graph sees the fused layer.
+            from difflet.backends.cuda.flux.proj_out import fuse_proj_out
 
-        for block in module.single_transformer_blocks:
-            fuse_proj_out(block)
+            for block in module.single_transformer_blocks:
+                fuse_proj_out(block)
+        # bf16 on one CUDA device: each block's q/k norms, rotary, modulations and bias + gate
+        # + residual updates as fused Triton kernels, its projections of one input packed into
+        # one GEMM, the GEMMs listed for this device on Triton with the op after them fused in,
+        # cuDNN attention and cuBLASLt's GELU epilogue (``fused_block.py``, ``linear.py``),
+        # eager or compiled. TP, SP, CP and CFG parallelism keep the modeling's forward.
+        mesh = self.config
+        if (
+            self.device.type != "cuda"
+            or self.dtype != torch.bfloat16
+            or (mesh.tp, mesh.cp, mesh.cfg) != (1, 1, 1)
+        ):
+            return
+        from difflet.backends.cuda.flux.fused_block import fuse_blocks
+
+        fuse_blocks(module)
 
     def repeated_blocks(self, module: torch.nn.Module) -> list[torch.nn.ModuleList]:
         # One static shape per process, so the compile is static (dynamic=False).
@@ -155,6 +170,10 @@ class FluxDiTAdapter(torch.nn.Module):
         self.pos_embed = FluxPosEmbed(theta=ROPE_THETA, axes_dim=self.config.axes_dims_rope)
         # (key, txt_ids, img_ids, rope): the denoising loop passes the same ids every step.
         self._rope_cache = None
+        # The id tensors of the last call as passed, with their versions: FluxPipeline passes
+        # the same two tensors at every step of a request, so a call with these objects
+        # unchanged reuses the rope without comparing values (a device-to-host sync per step).
+        self._rope_args = None
 
     @property
     def device(self) -> torch.device:
@@ -169,7 +188,25 @@ class FluxDiTAdapter(torch.nn.Module):
         yield
 
     def rotary_embedding(self, txt_ids: torch.Tensor, img_ids: torch.Tensor) -> torch.Tensor:
-        """The DiT's ``image_rotary_emb`` for these ids, cached per ids shape."""
+        """The DiT's ``image_rotary_emb`` for these ids, cached per ids shape.
+
+        The same two id tensors as the previous call, not modified since, return the cached
+        rope at once; other tensors are compared by value with the cached ids (on the device
+        that waits for the queued work, once per request)."""
+        args = self._rope_args
+        if (
+            args is not None
+            and self._rope_cache is not None
+            and args[0] is txt_ids
+            and args[1] is img_ids
+            and args[2] == (txt_ids._version, img_ids._version)
+        ):
+            return self._rope_cache[3]
+        rope = self._rotary_embedding(txt_ids, img_ids)
+        self._rope_args = (txt_ids, img_ids, (txt_ids._version, img_ids._version))
+        return rope
+
+    def _rotary_embedding(self, txt_ids: torch.Tensor, img_ids: torch.Tensor) -> torch.Tensor:
         if txt_ids.ndim == 3:
             txt_ids = txt_ids[0]
         if img_ids.ndim == 3:
