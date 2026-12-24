@@ -4,7 +4,9 @@ from difflet.models.spec import ModelSpec, PromptBudget
 
 MAX_SEQUENCE_LENGTH = 512  # T5 prompt tokens (FluxPipeline's max_sequence_length)
 
-_TEACACHE = "(TeaCache for Flux)"
+# The probe-free fixed cadence runs around the DiT adapter; the modes that need a calibration
+# file or a per-step signal do not run on the GPU flow.
+_TEACACHE = "(only --teacache-cadence runs here)"
 
 SPEC = ModelSpec(
     model_type="flux",
@@ -25,7 +27,6 @@ SPEC = ModelSpec(
     sequence_token_pixels=16,  # the VAE's 8x downscale, then 2x2 latent patches
     refused_cli_flags=(
         ("shapes", "--shapes (bucketed request shapes)"),
-        ("teacache_cadence", f"--teacache-cadence {_TEACACHE}"),
         ("teacache_speedup", f"--teacache-speedup {_TEACACHE}"),
         ("teacache_online_delta", f"--teacache-online-delta {_TEACACHE}"),
         # main._validate_teacache lets a lone calibration file through and nothing forwards it
@@ -35,11 +36,22 @@ SPEC = ModelSpec(
         ("taef1_path", "--taef1 / --taef1-path (tiny VAE decoder)"),
         ("host_vae", "--host-vae (the VAE already runs in-process on the GPU)"),
     ),
-    refused_serving_options=(("teacache_speedup", f"--teacache-speedup {_TEACACHE}"),),
-    refused_application_kwargs=("taef1", "taef1_path", "shapes", "sp_enabled"),
-    refused_application_kwarg_prefixes=("teacache_",),
+    forwarded_cli_flags=("torch_compile", "teacache_cadence"),
+    refused_serving_options=(("teacache_speedup", "--teacache-speedup (adaptive TeaCache)"),),
+    refused_application_kwargs=(
+        "taef1",
+        "taef1_path",
+        "shapes",
+        "sp_enabled",
+        "teacache_speedup",
+        "teacache_calibration",
+        "teacache_calibration_path",
+        "teacache_online_delta_alpha",
+        "teacache_fused",
+    ),
     refused_application_kwargs_reason=(
-        "one request shape; no TeaCache or TAEF1; SP is set in the parallel config (--sp)"
+        "one request shape; of TeaCache, only the fixed teacache_cadence runs; no TAEF1; SP is "
+        "set in the parallel config (--sp)"
     ),
     prompt_budgets=(
         PromptBudget(

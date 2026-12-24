@@ -30,7 +30,7 @@ Statuses: **PASS** (ran end to end) / **LIMIT** (works with a documented constra
 | CLI matrix (download, compile, generate) | PASS | PASS | PASS | PASS, tensor-equal to `difflet run` |
 | `difflet serve` | PASS; one request at a time, concurrent requests queue in arrival order (queue CPU-tested) | PASS, PNG byte-identical to `difflet run` | PASS, frames bit-identical to `difflet run` in-process; the MP4 writer is not byte-deterministic | PASS, served frames equal the Python path's (MP4 compared through the same encoder) |
 | `--torch-compile` | PASS | PASS | PASS | PASS |
-| `--teacache-cadence N` | PASS | N/A | N/A | N/A |
+| `--teacache-cadence N` | PASS | PASS, 19 of 28 steps run, 0.68× DiT, same per-step time and memory | N/A | N/A |
 | `--dp 2 --requests` | PASS, byte-identical | PASS on 2 × A100, byte-identical; NOT MEASURED on two PRO 6000s | PASS, bit-identical | PASS, bit-identical |
 | `serve --dp-degree 2` | PASS | PASS on 2 × A100 | PASS on 2 × H200, frames bit-identical, 1.97× | PASS on 2 × H200, frames bit-identical, 1.99× |
 | `--cfg-parallel` (2 GPUs) | N/A: one pass per step | N/A: guidance-distilled | PASS, bit-identical | PASS, bit-identical |
@@ -554,6 +554,63 @@ moves 46.5 GB/s each way at once; `NCCL_P2P_USE_CUDA_MEMCPY=1` made the all-gath
 its own but hung the model's run. The forward's speedup grows with the shape: 1.44× (gather-KV) at
 928×1664, 1.56× (gather-KV) and 1.59× (Ulysses) at 2048×2048. For throughput rather than one
 image's latency, two replicas (`--dp 2`) use the two cards better.
+
+## Fixed-cadence TeaCache for FLUX.1-dev
+
+This section covers `--teacache-cadence N` for FLUX.1-dev, through `difflet run` and the Python API.
+
+Setup:
+
+- One RTX PRO 6000 card, torch 2.11.0+cu128.
+- 1024×1024, 28 steps, guidance 3.5, eager unless noted.
+- Each pair ran back to back on the same card with the same prompt, seed and settings:
+  `--teacache-cadence 2` against no cache.
+
+Inside `[5, steps − 5)`, every N-th step (every second step at cadence 2) skips the DiT. It reuses
+the last full step's prediction plus its last residual instead.
+
+| No cache → cadence 2 | Full / skipped | DiT time | Per full step | Peak memory | PSNR / mean abs per px |
+|---|---|---|---|---|---|
+| Eager, seeds 0–3 (one prompt each) | 19 / 9 | 12.8–13.1 → 8.8–8.9 s: 0.680–0.686× (0.679× expected) | 1.002–1.011× | 33.83 GiB both | 31.5–40.5 dB / 0.0040–0.0092 |
+| `--torch-compile`, seed 0 | 19 / 9 | 11.4 → 7.7 s: 0.677× | 0.998× | 33.83 GiB both | 31.7 dB / 0.0090 |
+
+**Schedule, time and memory.**
+
+- Every request skipped exactly the controller's schedule: steps 6, 8, …, 22.
+- The `[teacache] stats` line reports 19 full steps and 9 skipped.
+- DiT time shrinks in proportion to the steps that run.
+- A full step costs what it did without the cache, and peak memory does not change.
+
+**Distance from the no-cache image.** PSNR is the 8-bit PSNR of the decoded image against the
+no-cache run from the same seed. This is the measure the TPU v5e A/B used.
+
+- The TPU A/B ran seed 42 with "a red fox at golden hour". It skipped the same nine steps for
+  0.69×, at 40.7 dB and 0.0041 per px.
+- Seed 2 here uses that prompt and gives 40.5 dB and 0.0040.
+- The other three prompts give 40.1, 32.9 and 31.5 dB. Each image keeps its composition; the
+  change is in small details. In the two furthest images, 1.0% and 0.6% of pixels move by more
+  than 0.1.
+- From the TPU run's exact starting noise (seed 42, drawn on the CPU), CUDA is at 32.0 dB.
+
+I checked whether that gap comes from the cache by matching the TPU loop's precision on that seed:
+
+| Change, each on top of the one before | Cadence 2 vs no cache |
+|---|---|
+| Extrapolate in fp32 | 32.1 dB |
+| Carry the latents in fp32 between steps | 32.7 dB |
+| Run T5 in fp32 | 31.7 dB |
+
+Those precision changes alone move the no-cache image by 39.8–44.1 dB. The cache, its window and
+the schedule are the same as on TPU. So the gap is how strongly this trajectory amplifies the
+skipped steps' error on CUDA's numerics, not the cache.
+
+**Parallel modes and refusals.**
+
+- Under `--tp-degree 2`, with or without `--sp`, every rank skips the same steps. This was checked
+  with two gloo ranks on the CPU.
+- `--dp` with TeaCache and `serve --teacache-cadence` are refused on GPUs for every model.
+- On this backend, FLUX.1-dev refuses `--teacache-speedup`, `--teacache-calibration` and
+  `--teacache-online-delta` with a message naming the flag.
 
 ## Remaining qualification
 

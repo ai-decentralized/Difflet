@@ -4,17 +4,22 @@ No GPU: ``device="cpu"`` runs the same load path a GPU host runs. A tiny diffuse
 ``FluxTransformer2DModel`` checkpoint (the recipe of
 ``tests/unit/backends/test_cuda_flux_transformer.py``) is the oracle; the text encoders and
 VAE are never loaded here — the real ``FluxPipeline.from_pretrained`` is replaced by a
-recorder that returns a component-less pipeline.
+recorder that returns a component-less pipeline. The two-rank TeaCache test spawns gloo
+processes that bind ``difflet.ops`` to the CUDA backend's ops on the CPU device.
 """
 
 from __future__ import annotations
 
+import datetime
 import inspect
 import json
 import os
+from pathlib import Path
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 from diffusers import FlowMatchEulerDiscreteScheduler, FluxPipeline, FluxTransformer2DModel
 from safetensors.torch import save_file
 
@@ -95,9 +100,11 @@ def from_pretrained_recorder(monkeypatch):
     return calls
 
 
-def _loaded_tiny_app(tmp_path, *, guidance_embeds=True):
+def _loaded_tiny_app(tmp_path, *, guidance_embeds=True, **kwargs):
     reference = _write_tiny_checkpoint(tmp_path, guidance_embeds=guidance_embeds)
-    app = _build(tmp_path, dtype="fp32", device="cpu", load_text_encoders=False, load_vae=False)
+    app = _build(
+        tmp_path, dtype="fp32", device="cpu", load_text_encoders=False, load_vae=False, **kwargs
+    )
     cache = tmp_path / "cache"
     app.compile(str(cache))
     assert app.has_compiled_artifacts(str(cache))
@@ -282,3 +289,123 @@ def test_fused_proj_out_at_tp2_is_refused_before_the_transformer_is_built(tmp_pa
     _write_tiny_checkpoint(tmp_path)
     with pytest.raises(ValueError, match="fuse_proj_out runs at tp_degree 1 only"):
         _build(tmp_path, parallel=DiffletParallelConfig(tp_degree=2), fuse_proj_out=True)
+
+
+# ------------------------------------------------------------ TeaCache (fixed cadence)
+
+TEACACHE_STEPS = 14  # the controller's window is [5, 9): cadence 2 skips steps 6 and 8
+
+
+def _without_text_encoders(pipe) -> None:
+    """FluxPipeline's prompt encoding replaced by fixed embeddings (no CLIP or T5 loaded)."""
+    generator = torch.Generator().manual_seed(3)
+    embeds = (
+        torch.randn(1, 6, 16, generator=generator),
+        torch.randn(1, 8, generator=generator),
+        torch.zeros(6, 3),
+    )
+    pipe.encode_prompt = lambda **_: embeds
+
+
+def _denoise_with_cadence(app, cadence):
+    """Generate latents; return the DiT's timesteps and the scheduler's (one per step)."""
+    _without_text_encoders(app.pipe)
+    calls = []
+    app.transformer.register_forward_pre_hook(lambda _m, args: calls.append(float(args[3][0])))
+    latents = app.generate(
+        "a cat", num_inference_steps=TEACACHE_STEPS, seed=0, output_type="latent"
+    ).images
+    return calls, (app.pipe.scheduler.timesteps / 1000).tolist(), latents
+
+
+@pytest.mark.parametrize("cadence,skipped", [(None, []), (2, [6, 8])])
+def test_teacache_cadence_skips_the_scheduled_dit_steps(
+    tmp_path, from_pretrained_recorder, monkeypatch, capsys, cadence, skipped
+):
+    monkeypatch.setattr("diffusers.pipelines.flux.pipeline_flux.XLA_AVAILABLE", False)
+    _, app = _loaded_tiny_app(tmp_path, teacache_cadence=cadence)
+    assert (app.adapter.teacache is None) is (cadence is None)
+    calls, timesteps, latents = _denoise_with_cadence(app, cadence)
+    assert len(timesteps) == TEACACHE_STEPS
+    assert calls == [t for i, t in enumerate(timesteps) if i not in skipped]
+    assert latents.shape == (1, 16, 4) and torch.isfinite(latents).all()
+    stats = "[teacache] stats: {'full_steps': 12, 'skipped_steps': 2}"
+    assert (stats in capsys.readouterr().out) is (cadence is not None)
+
+
+# The layouts Flux runs on two GPUs: one tensor shard per rank, with and without SP.
+TWO_RANK_LAYOUTS = {"tp": dict(tp_degree=2), "tp-sp": dict(tp_degree=2, sp_enabled=True)}
+
+
+def _teacache_rank(rank: int, root: str, work_dir: str) -> None:
+    from diffusers.pipelines.flux import pipeline_flux
+
+    from difflet.backends.cuda.ops_impl import parallel_mesh as pm
+
+    pipeline_flux.XLA_AVAILABLE = False
+    os.environ.update(WORLD_SIZE="2", RANK=str(rank), LOCAL_RANK=str(rank))
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{work_dir}/rendezvous",
+        rank=rank,
+        world_size=2,
+        timeout=datetime.timedelta(seconds=120),
+    )
+    try:
+        results = {}
+        for name, layout in TWO_RANK_LAYOUTS.items():
+            app = _build(
+                Path(root),
+                dtype="fp32",
+                parallel=DiffletParallelConfig(**layout),
+                device="cpu",
+                teacache_cadence=2,
+            )
+            cache = Path(work_dir) / f"{name}-{rank}"
+            app.compile(str(cache))
+            # The DiT only: the companions' from_pretrained would look for the text encoders.
+            app.transformer.load(str(cache), skip_warmup=True)
+            attn = app.transformer.module.transformer_blocks[0].attn
+            assert attn.heads == 1 and attn.sp_enabled is layout.get("sp_enabled", False)
+            app.pipe = FluxPipeline(
+                scheduler=FlowMatchEulerDiscreteScheduler(),
+                vae=None,
+                text_encoder=None,
+                tokenizer=None,
+                text_encoder_2=None,
+                tokenizer_2=None,
+                transformer=app.adapter,
+            )
+            calls, timesteps, latents = _denoise_with_cadence(app, 2)
+            results[name] = (calls, timesteps, latents)
+            pm.destroy_parallel_mesh()
+        torch.save(results, Path(work_dir) / f"rank-{rank}.pt")
+    finally:
+        pm.destroy_parallel_mesh()
+        dist.destroy_process_group()
+
+
+@pytest.mark.multirank
+def test_teacache_cadence_skips_the_same_steps_on_every_rank(tmp_path, monkeypatch):
+    """Under tensor and sequence parallelism each rank runs the whole FluxPipeline loop and the
+    DiT's collectives: both ranks must skip the same steps (else one waits in a collective the
+    other never joins) and end on the same latents."""
+    if not dist.is_available() or not dist.is_gloo_available():
+        pytest.skip("torch.distributed with gloo is unavailable in this torch build")
+    root = tmp_path / "flux"
+    _write_tiny_checkpoint(root)
+    # The ranks bind difflet.ops to the CUDA backend's gloo-capable collectives on their fresh
+    # import, and unpickle _teacache_rank by this module's importlib name: put tests/ on their
+    # sys.path.
+    monkeypatch.setenv("DIFFLET_BACKEND", "cuda")
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3]))
+    mp.spawn(_teacache_rank, args=(str(root), str(tmp_path)), nprocs=2, join=True)
+    assert not dist.is_initialized()
+
+    ranks = [torch.load(tmp_path / f"rank-{rank}.pt") for rank in range(2)]
+    for name in TWO_RANK_LAYOUTS:
+        (calls, timesteps, latents), (calls_1, _, latents_1) = (result[name] for result in ranks)
+        assert calls == calls_1, name
+        assert calls == [t for i, t in enumerate(timesteps) if i not in (6, 8)], name
+        assert torch.equal(latents, latents_1), name
