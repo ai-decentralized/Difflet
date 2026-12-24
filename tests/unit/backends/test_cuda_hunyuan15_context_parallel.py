@@ -134,12 +134,20 @@ def _cp_worker(rank: int, directory: str, work_dir: str, cp_mode: str) -> None:
             prefix_out = model(**_batch_inputs(), return_dict=False)[0]
             model.pack_attention_projections()
             joint_out = model(**_inputs(), return_dict=False)[0]
+            # The fused blocks of eager CP: the per-token steps fused around each block's own
+            # attention processor (its CPU references here).
+            fused_block = importlib.import_module(
+                "difflet.backends.cuda.hunyuan_video_15.fused_block"
+            )
+            fused_block.fuse_blocks(model, joint_attention=False)
+            fused_out = model(**_inputs(), return_dict=False)[0]
         torch.save(
             {
                 "component": component_out,
                 "seen": seen,
                 "prefix": prefix_out,
                 "joint": joint_out,
+                "fused": fused_out,
                 "joint_rows": joint_rows,
                 "attention_module": modeling.joint_ulysses_attention.__module__,
             },
@@ -179,11 +187,12 @@ def test_context_parallel_forward_matches_one_process(tmp_path, monkeypatch, cp_
         # Half of the video tokens per rank; 12 video + 2 glyph + 3 text valid rows in all,
         # so this rank's 6 video rows + 5 context rows.
         assert result["seen"] == [(VIDEO_TOKENS // CP, [VIDEO_TOKENS // CP + 5], True)]
-        assert result["joint_rows"] == [VIDEO_TOKENS // CP] * TINY["num_layers"]
+        assert result["joint_rows"] == [VIDEO_TOKENS // CP] * TINY["num_layers"] * 2
         for name, expected in (
             ("component", expected_one),
             ("prefix", expected_batch),
             ("joint", expected_one),
+            ("fused", expected_one),
         ):
             torch.testing.assert_close(result[name], expected, rtol=1e-5, atol=1e-5, msg=name)
 

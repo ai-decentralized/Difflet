@@ -490,6 +490,9 @@ class HunyuanVideo15Transformer3DModel(nn.Module):
             block.attn.set_processor(_JointAttentionProcessor(cp_mode, self.sequence_parallel))
         self.norm_out = AdaLayerNormContinuous(inner, inner, elementwise_affine=False, eps=1e-6)
         self.proj_out = nn.Linear(inner, config.out_channels)
+        # Set at load when compiled blocks take the joint path (``fused_block.py``): the
+        # trimmed context's length is then marked dynamic, one graph for every prompt length.
+        self.dynamic_context = False
         if tp > 1:
             # The layers outside the blocks stay nn.Linear, whole on every rank.
             _install_tensor_parallel(self, tp=tp, sp=self.sequence_parallel)
@@ -544,7 +547,8 @@ class HunyuanVideo15Transformer3DModel(nn.Module):
         )
 
     def _joint_attention_ready(self, hidden_states):
-        """Projections packed at load (eager, on a supported device) and one sample."""
+        """Projections packed at load (on a supported device, eager or on one device) and one
+        sample."""
         return (
             hasattr(self.transformer_blocks[0].attn, "_packed_qkv_weight")
             and hidden_states.shape[0] == 1
@@ -607,7 +611,14 @@ class HunyuanVideo15Transformer3DModel(nn.Module):
             # Keep only the sample's valid context tokens (then all valid, so no mask) and
             # pack one RoPE table per forward.
             context = context[:, : int(lengths[0]) - hidden_states.shape[1]]
+            # The patch embedding returns a transposed view and every elementwise op after it
+            # keeps that layout (each LayerNorm copies it back): one copy here puts all blocks
+            # on rows, the layout the fused blocks' kernels take, with one compiled graph.
+            hidden_states = hidden_states.contiguous()
             table = pack_rope_table(rope[0], rope[1], context.shape[1], hidden_states.dtype)
+            if self.dynamic_context:
+                torch._dynamo.maybe_mark_dynamic(context, 1)
+                torch._dynamo.maybe_mark_dynamic(table, 0)
             rope, lengths = (rope[0], rope[1], table), None
         # Sequence parallelism: the blocks hold this rank's shard of the video stream; the
         # context, lengths and rope stay whole, since each attention gathers the stream first.
