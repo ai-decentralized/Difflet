@@ -8,7 +8,9 @@ requested dtype, and filled from one expert's diffusers safetensors directory
 the FFN rename (``checkpoint_key``), which reads each rank's tensor-parallel slice of a sharded
 tensor from the safetensors (at tp=1 every tensor loads whole). In eager mode on a
 CUDA device a bf16 expert's blocks then run ``fused_block.py``'s forward where they fit the
-layout it computes (``apply_load_time_swaps``).
+layout it computes, and on one GPU (either mode) the expert runs ``cached_forward.py``'s forward,
+which computes the rotary tables and the text's cross-attention K/V once per request
+(``apply_load_time_swaps``).
 
 The expert is the unit, as on TPU: Wan 2.2 A14B ships two independent experts (Wan 2.1
 one) and the application decides how many are resident.
@@ -53,6 +55,7 @@ class CudaWanTransformerApplication(GpuComponent):
         device=None,
         torch_compile: bool = False,
         cp_degree: int = 1,
+        batched_cfg: bool = False,
     ):
         mesh = MeshSpec(
             cfg=2 if config.cfg_parallel_enabled else 1,
@@ -65,6 +68,9 @@ class CudaWanTransformerApplication(GpuComponent):
         # This expert's diffusers directory (``transformer/`` or ``transformer_2/``).
         self.model_path = model_path
         self.dit_config = config
+        # The orchestrator stacks a guided step's two CFG branches into one batch-2 call
+        # (``_CudaDiT.batched_cfg``), so the warm-up runs that batch.
+        self.batched_cfg = bool(batched_cfg)
 
     def _refuse_load_without_its_world(self) -> None:
         """A cfg=2, cp>1 or tp>1 expert holds one CFG branch, sequence shard or weight shard per
@@ -141,14 +147,25 @@ class CudaWanTransformerApplication(GpuComponent):
         return super()._forward_scope()
 
     def apply_load_time_swaps(self, module: torch.nn.Module) -> None:
-        # Eager on a CUDA device: each block's elementwise chains as fused Triton kernels
-        # (``fused_block.py``). Under compile inductor fuses them itself, so the blocks keep
-        # the modeling's forward; so does an fp32 model, since the kernels round to bf16.
-        if self.torch_compile or self.device.type != "cuda" or self.dtype != torch.bfloat16:
+        # On a CUDA device each block's elementwise chains run as fused Triton kernels
+        # (``fused_block.py``): in eager mode on any mesh, and under compile on one GPU, where
+        # they are custom ops inside the compiled blocks. Compiled parallel meshes keep the
+        # modeling's math for inductor to fuse; so does an fp32 model, since the kernels round
+        # to bf16.
+        if self.device.type != "cuda":
             return
-        from difflet.backends.cuda.wan.fused_block import fuse_blocks
+        one_gpu = self._mesh().world_size == 1
+        if self.dtype == torch.bfloat16 and (one_gpu or not self.torch_compile):
+            from difflet.backends.cuda.wan.fused_block import fuse_blocks
 
-        fuse_blocks(module)
+            fuse_blocks(module)
+        # One GPU, either mode: the rotary tables and the text's cross-attention K/V once per
+        # request instead of every call (``cached_forward.py``). The parallel meshes scatter
+        # and gather around the blocks and keep the modeling's forward.
+        if one_gpu:
+            from difflet.backends.cuda.wan.cached_forward import install_cached_forward
+
+            install_cached_forward(module)
 
     def repeated_blocks(self, module: torch.nn.Module) -> list[torch.nn.ModuleList]:
         # One static shape per process, so the compile is static (dynamic=False).
@@ -158,7 +175,7 @@ class CudaWanTransformerApplication(GpuComponent):
         """Unpatchified 5D latents, a per-sample timestep and the text embeddings."""
         cfg = self.dit_config
         dtype = cfg.torch_dtype
-        batch = int(cfg.batch_size)
+        batch = 2 if self.batched_cfg else int(cfg.batch_size)
         return (
             torch.zeros(
                 batch,

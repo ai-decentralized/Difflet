@@ -147,6 +147,69 @@ def test_orchestrator_cfg_parallel_uses_single_batched_call(tmp_path):
     assert torch.allclose(output.frames, torch.full_like(latents, -11.0))
 
 
+class FakeBatchedCfgTransformer(FakeCfgParallelTransformer):
+    """A one-device component that takes a guided step's two branches as one batch-2 call
+    (``batched_cfg``, the CUDA DiT on one GPU); no CFG-parallel mesh."""
+
+    batched_cfg = True
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.config = SimpleNamespace(cfg_parallel_enabled=False)
+        self.texts = []
+
+    def __call__(self, hidden_states, timestep, encoder_hidden_states):
+        self.texts.append(encoder_hidden_states)
+        if hidden_states.shape[0] == 1:  # an unguided step: the plain batch-1 call
+            self.calls.append({"hidden_states": hidden_states.detach().clone()})
+            return torch.full_like(hidden_states, self.cond)
+        return super().__call__(hidden_states, timestep, encoder_hidden_states)
+
+
+def test_a_batched_cfg_component_takes_each_guided_step_as_one_stacked_call(tmp_path):
+    transformer = FakeBatchedCfgTransformer(uncond=1.0, cond=3.0)
+    pipeline = WanOrchestrator(
+        model_path=str(tmp_path), transformer=transformer, dtype=torch.float32, boundary_ratio=None
+    )
+    latents = torch.zeros((1, 16, 3, 4, 4), dtype=torch.float32)
+    prompt_embeds = torch.ones((1, 5, 8), dtype=torch.float32)
+    negative = torch.zeros((1, 5, 8), dtype=torch.float32)
+    output = pipeline(
+        prompt_embeds=prompt_embeds,
+        negative_prompt_embeds=negative,
+        latents=latents,
+        height=32,
+        width=32,
+        num_frames=9,
+        num_inference_steps=2,
+        guidance_scale=5.0,
+        output_type="latent",
+    )
+    assert len(transformer.calls) == 2  # one per step, not two
+    for call in transformer.calls:
+        assert call["hidden_states"].shape[0] == 2 and call["timestep"].shape == (2,)
+        assert torch.equal(call["encoder_hidden_states"], torch.cat([negative, prompt_embeds]))
+    # The stacked text is built once per request: the same tensor every step.
+    assert transformer.texts[0] is transformer.texts[1]
+    # Two steps of the no-scheduler fallback: 0 - 11/2 - 11/2.
+    assert torch.allclose(output.frames, torch.full_like(latents, -11.0))
+    assert pipeline.expert_calls == {"transformer": 2}
+
+    unguided = FakeBatchedCfgTransformer(uncond=1.0, cond=3.0)
+    pipeline.transformer = unguided
+    pipeline(
+        prompt_embeds=prompt_embeds,
+        latents=latents,
+        height=32,
+        width=32,
+        num_frames=9,
+        num_inference_steps=1,
+        guidance_scale=1.0,
+        output_type="latent",
+    )
+    assert [c["hidden_states"].shape[0] for c in unguided.calls] == [1]
+
+
 def test_orchestrator_routes_late_steps_to_transformer_2(tmp_path):
     high_noise = FakeTransformer(bias=0.0)
     low_noise = FakeTransformer(bias=0.0)

@@ -199,6 +199,13 @@ def _encoded(prompt):
     return embeds * tokenized["attention_mask"][..., None]
 
 
+def _branches(call):
+    """One guided step's stacked call on one GPU (``batched_cfg``): ``(uncond, cond)`` outputs
+    and texts, the order the orchestrator stacks them in."""
+    assert call.out.shape[0] == call.text.shape[0] == 2
+    return (call.out[0:1], call.out[1:2]), (call.text[0:1], call.text[1:2])
+
+
 # ------------------------------------------------------------------ residency / lifecycle
 
 
@@ -317,6 +324,73 @@ def test_cfg_parallel_off_keeps_the_requested_batch(tmp_path):
     assert app.transformer.dit_config.batch_size == 1
 
 
+def test_one_gpu_batches_cfg_and_warms_up_at_two(tmp_path, monkeypatch):
+    """One GPU: the orchestrator stacks a guided step's branches (``batched_cfg``), so each
+    expert warms up at batch 2; the input contract keeps the requested batch. Under CFG, context
+    or tensor parallelism the experts keep their own batching."""
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    root = tmp_path / "wan"
+    _write_model(root)
+    app, _, _ = _loaded_app(tmp_path)
+    for expert, dit in (
+        (app.transformer, app.pipeline.transformer),
+        (app.transformer_2, app.pipeline.transformer_2),
+    ):
+        assert expert.batched_cfg is True and dit.batched_cfg is True
+        assert expert.get_example_inputs()[0].shape[0] == 2
+        assert expert.dit_config.batch_size == 1
+    assert app.dit_input_contract()["hidden_states"]["shape"] == LATENT_SHAPE
+    for parallel in (
+        DiffletParallelConfig(tp_degree=1, cfg_parallel_enabled=True),
+        DiffletParallelConfig(tp_degree=1, cp_degree=2),
+        DiffletParallelConfig(tp_degree=2),
+    ):
+        built = _build(root, parallel=parallel, device="cpu")
+        assert built.transformer.batched_cfg is False
+
+
+def test_the_dit_callable_moves_a_request_text_once(tmp_path, monkeypatch):
+    """The orchestrator hands the same text tensor every step: it crosses to the device once,
+    as the same device tensor (cached_forward's key), and is dropped after the request."""
+    from difflet.backends.cuda.wan.application import _CudaDiT
+
+    seen = []
+
+    class _Expert:
+        module = None  # not loaded: release() has no text K/V to drop
+
+        def __call__(self, h, t, e):
+            seen.append(e)
+            return h
+
+    dit = _CudaDiT(_Expert(), torch.float32, "cpu")
+    text = torch.ones(1, 6, 16, dtype=torch.float64)  # a dtype change makes .to() copy
+    latents, timestep = torch.ones(LATENT_SHAPE), torch.tensor([999.0])
+    dit(latents, timestep, text)
+    dit(latents, timestep, text)
+    assert seen[0] is seen[1] and seen[0] is not text
+    text.add_(1)  # in place: a new version, a new copy with the new values
+    dit(latents, timestep, text)
+    assert seen[2] is not seen[1] and torch.equal(seen[2], text.float())
+    dit(latents, timestep, text.clone())
+    assert seen[3] is not seen[2]
+    dit.release()
+    assert dit._text is None
+
+    app, _, _ = _loaded_app(tmp_path)
+    texts = []
+    original = app.transformer.forward
+
+    def spy(hidden_states, timestep, encoder_hidden_states):
+        texts.append(encoder_hidden_states)
+        return original(hidden_states, timestep, encoder_hidden_states)
+
+    monkeypatch.setattr(app.transformer, "forward", spy)
+    app.generate("a cat", num_inference_steps=4, guidance_scale=4.0, seed=0, output_type="latent")
+    assert len(texts) == 2 and texts[0] is texts[1]  # the high-noise expert's two steps
+    assert app.pipeline.transformer._text is None and app.pipeline.transformer_2._text is None
+
+
 def test_generate_refuses_a_batch_of_prompts(tmp_path):
     app, _, _ = _loaded_app(tmp_path)
     with pytest.raises(NotImplementedError, match="not supported"):
@@ -417,17 +491,17 @@ def test_generate_runs_cond_and_uncond_passes(tmp_path, monkeypatch):
         output_type="latent",
     )
 
-    assert len(calls) == 8  # cond + uncond per step
+    # One GPU: each step's cond and uncond passes are one stacked batch-2 call.
+    assert len(calls) == 4
     cond_text, uncond_text = _encoded("a cat"), _encoded("")
     assert not torch.equal(cond_text, uncond_text)
-    for index, step in enumerate(steps):
-        cond, uncond = calls[2 * index], calls[2 * index + 1]
-        assert cond.timestep == uncond.timestep == step.timestep
-        assert cond.expert == uncond.expert
-        torch.testing.assert_close(cond.text, cond_text)
+    for call, step in zip(calls, steps):
+        assert call.timestep == step.timestep and call.timestep_dtype is torch.float32
+        (uncond, cond), (uncond_in, cond_in) = _branches(call)
+        torch.testing.assert_close(cond_in, cond_text)
         # negative_prompt=None: the orchestrator encodes "" (a real EOS embedding).
-        torch.testing.assert_close(uncond.text, uncond_text)
-        torch.testing.assert_close(step.noise_pred, uncond.out + 4.0 * (cond.out - uncond.out))
+        torch.testing.assert_close(uncond_in, uncond_text)
+        torch.testing.assert_close(step.noise_pred, uncond + 4.0 * (cond - uncond))
     # The prompt and the empty negative are each encoded once per call to the encoder.
     assert {int(mask.sum()) for _, mask in text_encoder.calls} == {1, 3}
 
@@ -446,16 +520,14 @@ def test_guidance_scale_2_is_used_below_the_boundary(tmp_path, monkeypatch):
     )
 
     assert [s.timestep for s in steps] == _expected_timesteps(tmp_path / "wan")
-    for index, step in enumerate(steps):
-        cond, uncond = calls[2 * index], calls[2 * index + 1]
+    for call, step in zip(calls, steps, strict=True):
+        (uncond, cond), _ = _branches(call)
         scale = 4.0 if step.timestep >= BOUNDARY else 2.0
-        assert cond.expert == ("transformer" if scale == 4.0 else "transformer_2")
-        torch.testing.assert_close(step.noise_pred, uncond.out + scale * (cond.out - uncond.out))
+        assert call.expert == ("transformer" if scale == 4.0 else "transformer_2")
+        torch.testing.assert_close(step.noise_pred, uncond + scale * (cond - uncond))
     # The low-noise steps really did not use 4.0 (the outputs differ enough to tell).
-    low_cond, low_uncond = calls[-2], calls[-1]
-    assert not torch.allclose(
-        steps[-1].noise_pred, low_uncond.out + 4.0 * (low_cond.out - low_uncond.out)
-    )
+    (low_uncond, low_cond), _ = _branches(calls[-1])
+    assert not torch.allclose(steps[-1].noise_pred, low_uncond + 4.0 * (low_cond - low_uncond))
 
 
 def test_guidance_scale_2_defaults_to_wan_22s_low_noise_scale(tmp_path, monkeypatch):
@@ -464,10 +536,10 @@ def test_guidance_scale_2_defaults_to_wan_22s_low_noise_scale(tmp_path, monkeypa
     steps = _spy_scheduler_steps(monkeypatch, app.pipeline)
     app.generate("a cat", num_inference_steps=4, guidance_scale=4.0, seed=0, output_type="latent")
 
-    for index, step in enumerate(steps):
-        cond, uncond = calls[2 * index], calls[2 * index + 1]
+    for call, step in zip(calls, steps, strict=True):
+        (uncond, cond), _ = _branches(call)
         scale = 4.0 if step.timestep >= BOUNDARY else DEFAULT_GUIDANCE_SCALE_2
-        torch.testing.assert_close(step.noise_pred, uncond.out + scale * (cond.out - uncond.out))
+        torch.testing.assert_close(step.noise_pred, uncond + scale * (cond - uncond))
 
 
 def test_a_snapshot_without_a_boundary_refuses_guidance_scale_2(tmp_path, monkeypatch):
@@ -491,9 +563,9 @@ def test_a_snapshot_without_a_boundary_refuses_guidance_scale_2(tmp_path, monkey
     app.generate("a cat", num_inference_steps=4, guidance_scale=5.0, seed=0, output_type="latent")
     assert {c.expert for c in calls} == {"transformer"}
     assert len(steps) == 4
-    for index, step in enumerate(steps):
-        cond, uncond = calls[2 * index], calls[2 * index + 1]
-        torch.testing.assert_close(step.noise_pred, uncond.out + 5.0 * (cond.out - uncond.out))
+    for call, step in zip(calls, steps, strict=True):
+        (uncond, cond), _ = _branches(call)
+        torch.testing.assert_close(step.noise_pred, uncond + 5.0 * (cond - uncond))
 
 
 def test_generate_is_seeded_on_the_host_and_one_shape(tmp_path):
@@ -512,6 +584,27 @@ def test_generate_is_seeded_on_the_host_and_one_shape(tmp_path):
     # The orchestrator's own refusal: no decoder was loaded or injected.
     with pytest.raises(ValueError, match="VAE decoder"):
         app.generate("a cat", seed=0, output_type="pt", **kwargs)
+
+
+def test_a_device_loop_draws_the_same_noise_and_returns_host_latents(tmp_path, monkeypatch):
+    # On one GPU generate draws the seeded noise itself, on the host as the orchestrator would,
+    # and moves it to the device for the loop (here the CPU stands in for it).
+    app, _, _ = _loaded_app(tmp_path)
+    kwargs = dict(num_inference_steps=2, guidance_scale=1.0, guidance_scale_2=1.0)
+    host = app.generate("a cat", seed=7, output_type="latent", **kwargs)
+    monkeypatch.setattr(app, "_device_loop", lambda: True)
+    on_device = app.generate("a cat", seed=7, output_type="latent", **kwargs)
+    assert on_device.device.type == "cpu"
+    torch.testing.assert_close(on_device, host, rtol=0, atol=0)
+
+
+def test_the_device_loop_is_one_cuda_gpu(tmp_path):
+    app, _, _ = _loaded_app(tmp_path)
+    assert not app._device_loop()  # a CPU device keeps the host loop
+    app.device = torch.device("cuda")  # read only by the predicate here; no device is touched
+    assert app._device_loop()
+    app.parallel = DiffletParallelConfig(tp_degree=1, cfg_parallel_enabled=True)
+    assert not app._device_loop()
 
 
 # ------------------------------------------------------------------ the callables
@@ -535,6 +628,11 @@ def test_dit_callable_moves_to_the_model_dtype_and_returns_host_tensors():
     assert {t.dtype for t in seen[0]} == {torch.bfloat16}
     assert out.device.type == "cpu" and out.dtype == torch.bfloat16
     assert torch.equal(out, torch.full(LATENT_SHAPE, 2.0, dtype=torch.bfloat16))
+    # Latents already on the device (the one-GPU loop) get their output back there; the meta
+    # device stands in for a GPU.
+    meta = _CudaDiT(expert, torch.bfloat16, torch.device("meta"), timestep_dtype=torch.bfloat16)
+    out = meta(torch.ones(LATENT_SHAPE, device="meta"), torch.tensor([999.0]), torch.ones(1, 6, 16))
+    assert out.device.type == "meta"
 
 
 def test_text_encoder_callable_pads_to_text_seq_len(tmp_path, monkeypatch):

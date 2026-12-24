@@ -82,8 +82,13 @@ def _use_torch_kernels() -> None:
             return y
         return apply_rotary_emb_slices(y.unflatten(-1, (-1, head_dim)), cos, sin).flatten(-2)
 
+    def residual_layer_norm(residual, update, eps, *, gate=None, **norm):
+        total = residual + update if gate is None else gated_residual(residual, update, gate)
+        return total, layer_norm(total, eps, **norm)
+
     fused_block.layer_norm = layer_norm
     fused_block.gated_residual = gated_residual
+    fused_block.residual_layer_norm = residual_layer_norm
     fused_block.rms_norm_rotary = rms_norm_rotary
     fused_block.sum_squares = lambda x: x.float().pow(2).sum(-1).flatten()
 
