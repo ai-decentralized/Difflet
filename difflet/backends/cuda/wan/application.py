@@ -355,6 +355,34 @@ class CudaWanApplication(GpuApplication):
                 f"Wan was loaded for num_frames={loaded_frames}, got num_frames={num_frames}; "
                 "one shape per process (more is not supported yet)"
             )
+        from difflet.backends.cuda.wan.fused_ops import (
+            run_wan_fast_generate,
+            wan_gpu_loop_enabled,
+        )
+
+        if (
+            wan_gpu_loop_enabled()
+            and self.transformer is not None
+            and getattr(self.transformer, "_fused_runner", None) is not None
+            and (
+                self.transformer_2 is None
+                or getattr(self.transformer_2, "_fused_runner", None) is not None
+            )
+            and getattr(self.pipeline, "_teacache_controller", None) is None
+            and self.pipeline.scheduler is not None
+        ):
+            return run_wan_fast_generate(
+                self,
+                prompt,
+                num_inference_steps=int(num_inference_steps),
+                guidance_scale=float(guidance_scale),
+                guidance_scale_2=guidance_scale_2,
+                negative_prompt=negative_prompt,
+                seed=seed,
+                latents=latents,
+                num_frames=loaded_frames,
+                output_type=output_type,
+            )
         generator = None
         if seed is not None:
             generator = torch.Generator().manual_seed(int(seed))
