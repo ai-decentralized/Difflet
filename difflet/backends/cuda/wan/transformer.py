@@ -65,6 +65,7 @@ class CudaWanTransformerApplication(GpuComponent):
         # This expert's diffusers directory (``transformer/`` or ``transformer_2/``).
         self.model_path = model_path
         self.dit_config = config
+        self._fused_runner = None
 
     def _refuse_load_without_its_world(self) -> None:
         """A cfg=2, cp>1 or tp>1 expert holds one CFG branch, sequence shard or weight shard per
@@ -115,6 +116,21 @@ class CudaWanTransformerApplication(GpuComponent):
             return WanTransformer3DModel(self.dit_config, dtype=self.dit_config.torch_dtype)
 
     def load_weights(self, module: torch.nn.Module) -> None:
+        from difflet.backends.cuda.wan.fused_ops import (
+            fast_load_wan_checkpoint,
+            wan_fast_load_enabled,
+        )
+
+        if self._mesh().tp == 1 and self.device.type == "cuda" and wan_fast_load_enabled():
+            fast_load_wan_checkpoint(
+                module,
+                self.model_path,
+                dtype=self.dit_config.torch_dtype,
+                device=self.device,
+                rename=checkpoint_key,
+                strict=True,
+            )
+            return
         # Each rank reads only its slice of a sharded tensor (the dim its layer declares), so the
         # host never holds the whole expert; norms and row-parallel biases load whole.
         load_checkpoint_into(
@@ -140,7 +156,23 @@ class CudaWanTransformerApplication(GpuComponent):
             return _fp32_gemm_reductions()
         return super()._forward_scope()
 
+    def _can_use_fused_runner(self) -> bool:
+        mesh = self._mesh()
+        return (
+            self.device.type == "cuda"
+            and self.dtype == torch.bfloat16
+            and mesh.tp == 1
+            and mesh.cp == 1
+            and mesh.cfg == 1
+            and not bool(self.dit_config.sp_enabled)
+        )
+
     def apply_load_time_swaps(self, module: torch.nn.Module) -> None:
+        from difflet.backends.cuda.wan.fused_ops import WanFusedRunner, wan_opt_enabled
+
+        if wan_opt_enabled() and self._can_use_fused_runner():
+            self._fused_runner = WanFusedRunner(module)
+            return
         # Eager on a CUDA device: each block's elementwise chains as fused Triton kernels
         # (``fused_block.py``). Under compile inductor fuses them itself, so the blocks keep
         # the modeling's forward; so does an fp32 model, since the kernels round to bf16.
@@ -151,8 +183,18 @@ class CudaWanTransformerApplication(GpuComponent):
         fuse_blocks(module)
 
     def repeated_blocks(self, module: torch.nn.Module) -> list[torch.nn.ModuleList]:
+        if self._fused_runner is not None:
+            return []
         # One static shape per process, so the compile is static (dynamic=False).
         return [module.blocks]
+
+    def forward(self, *args, **kwargs):
+        if self._fused_runner is not None and not kwargs and len(args) == 3:
+            if self.module is None or not self.is_loaded:
+                raise RuntimeError("model is not loaded; call load() first")
+            with self._forward_scope():
+                return self._fused_runner.forward_direct(*args)
+        return super().forward(*args, **kwargs)
 
     def get_example_inputs(self) -> tuple:
         """Unpatchified 5D latents, a per-sample timestep and the text embeddings."""
