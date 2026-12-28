@@ -207,6 +207,9 @@ class CudaHunyuanVideoApplication(GpuApplication):
                 raise ValueError(f"latents must have shape {expected} and dtype float32")
         elif seed is not None:
             generator = torch.Generator(device=self.device).manual_seed(int(seed))
+        runner = getattr(getattr(self.transformer, "module", None), "_hv10_fast_runner", None)
+        if runner is not None:
+            runner.bind_scheduler(self.pipe.scheduler)
         out = self.pipe(
             prompt=prompt,
             height=self.shape["height"],
@@ -222,4 +225,17 @@ class CudaHunyuanVideoApplication(GpuApplication):
         ).frames
         if output_type == "latent":
             return out
+        from difflet.backends.cuda.hunyuan_video.fused_ops import fast_postproc_enabled
+
+        if fast_postproc_enabled() and out.is_cuda:
+            if not getattr(self, "_logged_fast_postproc", False):
+                self._logged_fast_postproc = True
+                print("[difflet hv10 candidate] runtime_hit fast_postproc=True", flush=True)
+            gpu_fp32 = (out.float() * 2.0 - 1.0).permute(0, 2, 1, 3, 4).contiguous()
+            pin_buf = getattr(self, "_postproc_pin_buf", None)
+            if pin_buf is None or tuple(pin_buf.shape) != tuple(gpu_fp32.shape):
+                pin_buf = torch.empty(gpu_fp32.shape, dtype=torch.float32, pin_memory=True)
+                self._postproc_pin_buf = pin_buf
+            pin_buf.copy_(gpu_fp32, non_blocking=False)
+            return pin_buf.clone()
         return out.permute(0, 2, 1, 3, 4).to(device="cpu", dtype=torch.float32) * 2 - 1

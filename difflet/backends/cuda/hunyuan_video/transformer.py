@@ -128,7 +128,22 @@ class CudaHunyuanVideoTransformerApplication(GpuComponent):
             module.to(self.device).requires_grad_(False).eval()
             self._assert_on_device(module)
             self.apply_load_time_swaps(module)
-            if self.torch_compile:
+            from difflet.backends.cuda.hunyuan_video.fused_ops import (
+                install_hv10_fast_runner,
+                opt_enabled,
+            )
+
+            use_hv10_opt = (
+                opt_enabled()
+                and self.config.tp == 1
+                and self.config.cp == 1
+                and not self.dit_config.sp_enabled
+            )
+            if use_hv10_opt:
+                install_hv10_fast_runner(
+                    module, mode_label="compiled" if self.torch_compile else "eager"
+                )
+            elif self.torch_compile:
                 from difflet.backends.gpu.application import COMPILE_MODE
 
                 options = {
@@ -161,7 +176,14 @@ class CudaHunyuanVideoTransformerApplication(GpuComponent):
                 ),
                 "biased_rows": restore_reference_row_bias(module, tp_degree=self.config.tp),
             }
-        if self.torch_compile:
+        from difflet.backends.cuda.hunyuan_video.fused_ops import opt_enabled
+
+        if self.torch_compile and not (
+            opt_enabled()
+            and self.config.tp == 1
+            and self.config.cp == 1
+            and not self.dit_config.sp_enabled
+        ):
             from difflet.backends.cuda.hunyuan_video.numerics import (
                 preserve_reference_compiled_ops,
             )
