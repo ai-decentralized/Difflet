@@ -122,7 +122,8 @@ class CudaLtx2TransformerApplication(GpuComponent):
             )
 
     def apply_load_time_swaps(self, module: torch.nn.Module) -> None:
-        if self.generation_profile == "ltx_official_bf16":
+        official = self.generation_profile == "ltx_official_bf16"
+        if official:
             from .official_compatibility import (
                 configure_official_forward,
                 configure_official_transformer,
@@ -130,12 +131,21 @@ class CudaLtx2TransformerApplication(GpuComponent):
 
             configure_official_transformer(module.transformer)
             configure_official_forward(module.transformer)
+        if self.config.world_size == 1:
+            from .fused_ops import install_fast_runner
+
+            module.fast_runner = install_fast_runner(module.transformer, official)
+        state = module.fast_runner.describe() if module.fast_runner else "opt=False"
+        print(f"[difflet ltx2 candidate] load compile={self.torch_compile} official={official} {state}", flush=True)
         if self.torch_compile:
             from .compile_policy import preserve_native_rms_norm
 
             preserve_native_rms_norm(module)
 
     def repeated_blocks(self, module: torch.nn.Module) -> list[torch.nn.ModuleList]:
+        # The fast path issues the stock kernels itself and never enters a block's forward.
+        if module.fast_runner is not None:
+            return []
         return [module.transformer.transformer_blocks]
 
     def get_example_inputs(self) -> tuple[torch.Tensor, ...]:
