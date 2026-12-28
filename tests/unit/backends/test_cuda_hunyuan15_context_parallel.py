@@ -1,8 +1,8 @@
 """HunyuanVideo 1.5 context parallelism on the CUDA backend, on CPU ranks under gloo.
 
 Two spawned ranks with ``DIFFLET_BACKEND=cuda`` run the tiny DiT with ``cp_degree=2``: each
-carries half of the video tokens through the blocks, attends across the CP group (Ulysses or
-gather-KV) and all-gathers the blocks' output, which must equal one process running the whole
+carries half of the video tokens through the blocks, attends across the CP group (Ulysses, ring
+or gather-KV) and all-gathers the blocks' output, which must equal one process running the whole
 sequence (FP32). Both attention paths run: the prefix path (compiled blocks, and every block on
 the CPU) and the joint path of eager GPU blocks, here with the fused op's PyTorch reference as
 its CPU kernel, as in test_cuda_hunyuan15_joint_attention.py.
@@ -114,6 +114,16 @@ def _cp_worker(rank: int, directory: str, work_dir: str, cp_mode: str) -> None:
         component = _component(directory, work_dir / f"cache-{rank}", **overrides)
         component.load(str(work_dir / f"cache-{rank}"))
         assert component.config == MeshSpec(cp=CP, tp=1)
+        attention_module = modeling.joint_ulysses_attention.__module__
+        calls = []
+        for name in ("joint_ulysses_attention", "joint_ring_attention"):
+            real_op = getattr(modeling, name)
+
+            def record_op(*args, _name=name, _real=real_op, **kwargs):
+                calls.append(_name)
+                return _real(*args, **kwargs)
+
+            setattr(modeling, name, record_op)
         seen = []
 
         def record(_module, args):
@@ -141,7 +151,8 @@ def _cp_worker(rank: int, directory: str, work_dir: str, cp_mode: str) -> None:
                 "prefix": prefix_out,
                 "joint": joint_out,
                 "joint_rows": joint_rows,
-                "attention_module": modeling.joint_ulysses_attention.__module__,
+                "attention_module": attention_module,
+                "calls": calls,
             },
             work_dir / f"rank-{rank}.pt",
         )
@@ -151,7 +162,7 @@ def _cp_worker(rank: int, directory: str, work_dir: str, cp_mode: str) -> None:
 
 
 @pytest.mark.multirank
-@pytest.mark.parametrize("cp_mode", ["ulysses", "gather_kv"])
+@pytest.mark.parametrize("cp_mode", ["ulysses", "ring", "gather_kv"])
 def test_context_parallel_forward_matches_one_process(tmp_path, monkeypatch, cp_mode):
     if not dist.is_available() or not dist.is_gloo_available():
         pytest.skip("torch.distributed with gloo is unavailable in this torch build")
@@ -180,6 +191,12 @@ def test_context_parallel_forward_matches_one_process(tmp_path, monkeypatch, cp_
         # so this rank's 6 video rows + 5 context rows.
         assert result["seen"] == [(VIDEO_TOKENS // CP, [VIDEO_TOKENS // CP + 5], True)]
         assert result["joint_rows"] == [VIDEO_TOKENS // CP] * TINY["num_layers"]
+        # Per layer: the component's sample, the two samples of the prefix path one at a time,
+        # the joint path's sample. Gather-KV attends with no joint op.
+        calls = 4 * TINY["num_layers"]
+        assert result["calls"] == (
+            [] if cp_mode == "gather_kv" else [f"joint_{cp_mode}_attention"] * calls
+        )
         for name, expected in (
             ("component", expected_one),
             ("prefix", expected_batch),

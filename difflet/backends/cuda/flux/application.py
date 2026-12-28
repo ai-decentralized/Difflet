@@ -1,8 +1,10 @@
-"""Flux on the GPU flow: Difflet's DiT inside diffusers' ``FluxPipeline``, one process.
+"""Flux on the GPU flow: Difflet's DiT inside diffusers' ``FluxPipeline``.
 
 The DiT is ``CudaFluxTransformerApplication`` (the neutral ``NeuronFluxTransformer2DModel`` on
 ``difflet.ops``), wrapped in ``FluxDiTAdapter`` so that diffusers' own ``FluxPipeline`` drives
 CLIP, T5, the scheduler, the DiT and the VAE on one device. Only the DiT is Difflet code.
+Under context parallelism each process runs the whole pipeline on its own GPU, and the DiT
+splits its tokens over them (``modeling.py``).
 
 ``__call__`` accepts a ``FluxDiTInputBundle`` or the six DiT tensors as keywords (parity
 scripts), and ``prompt=`` for the whole text-to-image path.
@@ -62,13 +64,19 @@ class CudaFluxApplication(GpuApplication):
             FluxDiTAdapter,
         )
 
+        parallel = self.parallel
+        # Context parallelism: every process runs the whole pipeline on the same inputs, and
+        # the DiT splits the tokens over the CP group (``modeling.py``).
+        cp_degree = int(parallel.cp_degree)
         self.config = FluxDiTConfig.from_pretrained(
             self.transformer_path,
             height=self.shape["height"],
             width=self.shape["width"],
-            tp_degree=int(self.parallel.tp_degree),
-            sp_enabled=bool(self.parallel.sp_enabled),
+            tp_degree=int(parallel.tp_degree),
+            sp_enabled=bool(parallel.sp_enabled),
             torch_dtype=self.dtype,
+            context_parallel_enabled=cp_degree > 1,
+            cp_mode=parallel.cp_mode,
         )
         self.transformer = CudaFluxTransformerApplication(
             model_path=self.transformer_path,
@@ -76,6 +84,7 @@ class CudaFluxApplication(GpuApplication):
             device=self.device,
             torch_compile=self.torch_compile,
             fuse_proj_out=bool(self.kwargs.get("fuse_proj_out", False)),
+            cp_degree=cp_degree,
         )
         self.adapter = FluxDiTAdapter(self.transformer, teacache=self.teacache)
 

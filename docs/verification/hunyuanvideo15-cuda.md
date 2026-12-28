@@ -42,10 +42,10 @@ prompts work through `difflet run --negative-prompt`, `--requests` batches, `--d
 Python API and the server. One request can also run on two GPUs with
 [context parallelism](#context-parallel-on-two-gpus).
 
-Image-to-video, the 720p checkpoints, ring attention, TeaCache, host VAE, TAEF1 and
-shape buckets are not supported. `difflet run --dp 2 --requests` ran four requests on two
-H200 141 GB, each output identical to the same request on one card, with generation 1.99×
-faster than on one card.
+Image-to-video, the 720p checkpoints, host VAE, TAEF1 and shape buckets are not supported; of
+TeaCache, only the [fixed cadence](#fixed-cadence-teacache) runs. `difflet run --dp 2 --requests`
+ran four requests on two H200 141 GB, each output identical to the same request on one card, with
+generation 1.99× faster than on one card.
 
 ## How it runs
 
@@ -91,8 +91,8 @@ included. Not run on a GPU: `--torch-compile` with `--cfg-parallel`.
 
 ## Context parallel on two GPUs
 
-`difflet run --cp-degree 2 --cp-mode ulysses` (or `gather_kv`) runs one request on two GPUs;
-`difflet run` relaunches itself under `torchrun`. From Python, start two processes with
+`difflet run --cp-degree 2 --cp-mode ulysses` (or `gather_kv`, or `ring`) runs one request on two
+GPUs; `difflet run` relaunches itself under `torchrun`. From Python, start two processes with
 `torchrun --nproc_per_node=2` and pass
 `DiffletParallelConfig(tp_degree=1, cp_degree=2, cp_mode="ulysses")`. `difflet serve` refuses
 `--cp-degree`, and CP together with `--cfg-parallel` is refused. Each GPU holds the whole model
@@ -107,7 +107,11 @@ and runs the text encoders, the token refiner and the VAE decode itself.
   all-to-all each way, in blocks of heads so the exchange overlaps attention, and each GPU
   attends the whole `[video | text]` sequence on its heads; the text needs no exchange, only the
   same heads. Gather-KV all-gathers the video keys and values and attends each GPU's own
-  queries. Both use the same attention kernel as one GPU (cuDNN in eager blocks).
+  queries. Both use the same attention kernel as one GPU (cuDNN in eager blocks). Ring keeps each
+  GPU's queries, attends them to its own video keys and values while handing them to the other
+  GPU, then to the other GPU's, with the text's as one more partial, and merges the partials in
+  FP32 by their log-sum-exp. Its partials come from SDPA's flash kernel and leave it in BF16, so
+  ring is not bit-identical to one GPU.
 - **Output.** The blocks' output is all-gathered before the output norm and projection, which
   run on every token as on one GPU.
 - **GEMM reductions.** The CP forward keeps the process's
@@ -133,6 +137,18 @@ seeds 0–3, one with a negative prompt.
   54 blocks, as one GPU's eager and compiled outputs do. On a 480×848×33 request with 4 steps,
   compiled CP scores PSNR 19.4 dB against one GPU compiled, and one GPU's eager and compiled
   videos 17.7 dB against each other (over [-1, 1]).
+- **Ring.** On the same two cards (code at the ring change), two requests (seeds 0 and 1, the
+  second with the negative prompt): ring scores PSNR 17.46 and 26.72 dB against one GPU's video
+  (over [0, 1]). One GPU scores 17.87 and 26.03 dB against itself when its transformer runs SDPA's
+  memory-efficient kernel, and 15.78 and 27.25 dB when its blocks run flash instead of cuDNN: on
+  each seed ring lies between the two kernel swaps, 0.41 dB under the first on seed 0. One
+  transformer forward differs from one GPU's by a relative L1 of 2.48 × 10⁻² at 33 frames and
+  2.88 × 10⁻² at 121, against 3.51 × 10⁻² and 3.03 × 10⁻² on the memory-efficient kernel and
+  2.96 × 10⁻² and 2.54 × 10⁻² with FP32 GEMM reductions. The generation time falls from 409.3 s
+  on one GPU to 229.8 s with ring (1.78×), against 245.9 s with Ulysses and 246.3 s with
+  gather-KV on the same cards, whose videos were again bit-identical to one GPU's. Peak memory
+  per card: 62.7 GiB on one GPU, 63.5 GiB with ring, 63.8 GiB with Ulysses. Ring with
+  `--torch-compile` was not run on a GPU.
 
 ## Tensor and sequence parallelism
 
@@ -168,6 +184,54 @@ two GPUs and 149 s on four with `--cfg-parallel`, against 411 s on one (1.44× a
 about what splitting the compute saves. The transformer's weights take 7.9 GiB per card at
 `--tp-degree 2` instead of 15.5 GiB. Per-seed numbers, the speed table and the memory are in the
 [GPU backend results](gpu-backend-results.md#tensor-parallelism-hunyuanvideo-15).
+
+## Fixed-cadence TeaCache
+
+`difflet run --teacache-cadence N` (in Python, `application_kwargs={"teacache_cadence": N}`)
+skips the transformer on a fixed schedule. Inside `[5, steps - 5)` every N-th step reuses the last full
+step's prediction plus its last change instead of running the transformer; at the default 50
+steps with cadence 2 that is 30 full steps and 20 skipped, the same schedule as on Trainium.
+Diffusers' guider calls the transformer once per guidance branch, and each branch keeps its own
+cache. The checkpoint's guider applies guidance on every step with a fixed scale and no rescale,
+so the combine is linear: extrapolating each branch equals extrapolating the guided prediction,
+which is what HunyuanVideo 1.5's Trainium loop caches. The schedule depends on the step index
+alone, so under `--cfg-parallel`, `--tp-degree` (with or without `--sp`) and `--cp-degree` every
+GPU skips the same steps, and CFG-parallel's exchange of the two predictions still runs on every
+step. `--teacache-speedup`, `--teacache-calibration` and `--teacache-online-delta` are refused,
+as are `--dp` with TeaCache and `difflet serve --teacache-cadence` on GPUs.
+
+```bash
+DIFFLET_BACKEND=cuda difflet run \
+  --model-id hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v \
+  --tp-degree 2 --cfg-parallel --teacache-cadence 2 \
+  --seed 0 --prompt "a cat walking across a sunlit garden" --output video.mp4
+```
+
+Checked on four RTX PRO 6000 Blackwell Server Edition 96 GB with `--tp-degree 2 --cfg-parallel`,
+the layout Trainium recommends for this model, at 320×512×61, 50 steps and guidance 6, each
+request with and without `--teacache-cadence 2`. Every GPU skipped steps 6–44 (even) in every
+request. The denoise loop took 0.600–0.605× as long (0.601× with `--torch-compile`), a full
+step cost the same, and peak allocated memory stayed at 30.76 GiB per card.
+
+Seed 42 used the prompt of Trainium's TeaCache run, "a cinematic shot of a red fox running
+through a snowy forest". The CUDA generator draws different initial noise from Trainium's CPU
+generator for the same seed, so the comparison with Trainium starts from Trainium native's own
+noise. From there the cached latents land at cosine 0.935 from the no-cache ones, between the
+0.932 (native) and 0.939 (AOT) of Trainium's [cadence 2](hv15-aot-evidence.md#support-matrix);
+seeds 0 and 1 land at 0.981 and 0.983. Trainium's form of the cache (one cache on the guided
+prediction) run on the same GPUs gives 0.941, 0.984 and 0.983. The two forms are the same linear
+math rounded to BF16 at different points; their results differ from each other by cosine
+0.983–0.993, and compiling the transformer alone moves seed 42 by 0.991. On the CUDA generator's
+own noise the three seeds land at 0.894, 0.961 and 0.974 (0.886 compiled): as on Trainium, the
+distance depends on the sample. The middle frame keeps the same fox, pose, scene and framing,
+with softer detail on the legs.
+
+`difflet run` under `torchrun` with `--tp-degree 2 --cfg-parallel --teacache-cadence 2` wrote
+its MP4 and printed 30 full and 20 skipped steps on every GPU; the refused flags exit before the
+model loads. Not run on GPUs: the cache with `--cfg-parallel` alone, `--tp-degree` without
+`--cfg-parallel`, and `--cp-degree`, which two- and four-process CPU tests cover (every process
+skips the same steps and ends on equal latents). Per-run numbers are in the
+[GPU backend results](gpu-backend-results.md#fixed-cadence-teacache-for-hunyuanvideo-15).
 
 ## Matched comparison with vLLM-Omni
 

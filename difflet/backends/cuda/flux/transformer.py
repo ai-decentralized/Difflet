@@ -1,13 +1,14 @@
 """Flux DiT as a GPU component.
 
-The module is the backend-neutral ``NeuronFluxTransformer2DModel``, whose
-``difflet.ops`` calls bind to the selected backend at import time. It is built on the
-meta device, materialized in the requested dtype, and filled from the diffusers
-``transformer/`` safetensors through ``convert_flux_hf_state_dict`` (``get_state_dict``); the
-base class keeps each rank's tensor-parallel shards (at tp=1 the full tensors load as they
-are). Under ``torchrun`` with ``--tp-degree N`` the modeling's Megatron layers run their
-collectives over the TP group, and ``--sp`` shards the image stream of the double-stream blocks
-across it.
+The module is ``CudaFluxTransformer`` (``modeling.py``): the backend-neutral
+``NeuronFluxTransformer2DModel``, whose ``difflet.ops`` calls bind to the selected backend at
+import time, with CUDA's context-parallel forward. It is built on the meta device,
+materialized in the requested dtype, and filled from the diffusers ``transformer/``
+safetensors through ``convert_flux_hf_state_dict`` (``get_state_dict``); the base class keeps
+each rank's tensor-parallel shards (at tp=1 the full tensors load as they are). Under
+``torchrun`` with ``--tp-degree N`` the modeling's Megatron layers run their collectives over
+the TP group, and ``--sp`` shards the image stream of the double-stream blocks across it; with
+``--cp-degree N`` each rank carries its share of the tokens (``modeling.py``).
 
 ``FluxDiTAdapter`` gives the application the call signature ``FluxPipeline`` uses for
 its transformer (ids instead of a rope tensor, optional guidance, ``return_dict``),
@@ -37,6 +38,19 @@ ROPE_THETA = 10000
 
 
 class CudaFluxTransformerApplication(GpuComponent):
+    """The DiT on one device, or one shard of it per process under ``--tp-degree``.
+
+    Under context parallelism ``cp_degree`` processes each hold the whole DiT on a cp mesh;
+    each carries one block of the tokens through the blocks, and every one returns the whole
+    prediction (``modeling.py``). TP and CP never run together (the shared policy refuses the
+    pair before load).
+    """
+
+    # Every CP rank computes the text stream and the timestep modulation whole, with one GPU's
+    # GEMM shapes; FP32 reductions there could move a rank away from one GPU's numbers. The
+    # skinny proj_out runs on every row after the gather (modeling.py).
+    cp_fp32_gemm_reductions = False
+
     def __init__(
         self,
         *,
@@ -45,9 +59,12 @@ class CudaFluxTransformerApplication(GpuComponent):
         device=None,
         torch_compile: bool = False,
         fuse_proj_out: bool = False,
+        cp_degree: int = 1,
     ):
+        if cp_degree > 1:
+            _refuse_an_uneven_token_split(config, cp_degree)
         super().__init__(
-            config=MeshSpec(tp=int(config.tp_degree)),
+            config=MeshSpec(cp=cp_degree, tp=int(config.tp_degree)),
             device=device,
             dtype=config.torch_dtype,
             torch_compile=torch_compile,
@@ -58,14 +75,45 @@ class CudaFluxTransformerApplication(GpuComponent):
         # The single block's proj_out as one gemm (``proj_out.py``): off by default.
         self.fuse_proj_out = bool(fuse_proj_out)
 
+    def _refuse_load_without_its_world(self) -> None:
+        """A cp>1 or tp>1 DiT holds one block of the tokens or one shard of the blocks per
+        process: loading it needs a process group of the mesh's world size (the CLI re-execs
+        itself under torchrun for this). Refuse before the weights are read rather than fail in
+        the warm-up's first collective. Compile needs no group: the CLI parent writes the
+        manifest before torchrun starts the ranks."""
+        need = self.config.world_size
+        if need == 1:
+            return
+        dist = torch.distributed
+        have = dist.get_world_size() if dist.is_available() and dist.is_initialized() else None
+        if have != need:
+            raise RuntimeError(
+                f"Flux on mesh {self.config} runs one process per GPU on {need} GPUs, but this "
+                f"process has {'no' if have is None else f'a world-{have}'} "
+                "torch.distributed process group: run under "
+                f"`torchrun --nproc_per_node={need}` (the difflet CLI does this for "
+                "--cp-degree and --tp-degree)"
+            )
+
+    def load(
+        self, compiled_model_path, start_rank_id=None, local_ranks_size=None, skip_warmup=False
+    ):
+        self._refuse_load_without_its_world()
+        super().load(
+            compiled_model_path,
+            start_rank_id=start_rank_id,
+            local_ranks_size=local_ranks_size,
+            skip_warmup=skip_warmup,
+        )
+
     def build_module(self) -> torch.nn.Module:
         from accelerate import init_empty_weights
 
-        from difflet.models.flux.modeling_flux import NeuronFluxTransformer2DModel
+        from difflet.backends.cuda.flux.modeling import CudaFluxTransformer
 
         self._init_runtime()
         with init_empty_weights(include_buffers=False):
-            module = NeuronFluxTransformer2DModel(self.dit_config)
+            module = CudaFluxTransformer(self.dit_config)
         return module
 
     def get_state_dict(self) -> dict[str, torch.Tensor]:
@@ -139,6 +187,23 @@ class CudaFluxTransformerApplication(GpuComponent):
             timestep,
             guidance,
             image_rotary_emb,
+        )
+
+
+def _refuse_an_uneven_token_split(config: FluxDiTConfig, cp_degree: int) -> None:
+    """Refuse, before any load, a shape whose tokens do not split evenly over the CP group: the
+    image tokens in the double-stream blocks, the prompt and the image tokens together in the
+    single-stream ones. (An uneven Ulysses head split is refused earlier, by the shared GPU
+    policy.)"""
+    tokens = config.image_seq_len
+    if tokens % cp_degree or (TEXT_SEQ_LEN + tokens) % cp_degree:
+        latent = 2 * int(config.vae_scale_factor)
+        raise ValueError(
+            f"Flux context parallelism splits the image tokens, and the {TEXT_SEQ_LEN} prompt "
+            f"tokens with them, evenly over --cp-degree {cp_degree}, but {config.height}x"
+            f"{config.width} has {tokens} image tokens ({int(config.height) // latent} x "
+            f"{int(config.width) // latent} after the VAE and the 2x2 patches): pick a shape "
+            "whose token counts divide by the CP degree"
         )
 
 

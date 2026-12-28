@@ -60,7 +60,7 @@ Three entry points share one engine:
 
 | Backend | `DIFFLET_BACKEND` | Status | Models | Parallelism | Details |
 |---|---|---|---|---|---|
-| NVIDIA GPUs | `cuda` | ✅ Supported (subset) | FLUX.1-dev, Qwen-Image, Wan 2.1/2.2, HunyuanVideo 1.0/1.5, LTX-2, MiniMax-H3 | DP, CFG-parallel (Wan, LTX-2, HunyuanVideo 1.5), CP (Wan, HunyuanVideo 1.0/1.5, Qwen-Image), TP and SP (FLUX.1-dev, Qwen-Image, Wan, HunyuanVideo 1.0/1.5), TP (LTX-2, MiniMax-H3) | [GPU features](#nvidia-gpus) |
+| NVIDIA GPUs | `cuda` | ✅ Supported (subset) | FLUX.1-dev, Qwen-Image, Wan 2.1/2.2, HunyuanVideo 1.0/1.5, LTX-2, MiniMax-H3 | DP, CFG-parallel (Wan, LTX-2, HunyuanVideo 1.5), CP (Wan, HunyuanVideo 1.0/1.5, Qwen-Image, FLUX.1-dev), TP and SP (FLUX.1-dev, Qwen-Image, Wan, HunyuanVideo 1.0/1.5), TP (LTX-2, MiniMax-H3) | [GPU features](#nvidia-gpus) |
 | AWS Trainium2 (AOT) | `trainium` | ✅ Supported | All [supported models](#supported-models) | TP, CP, SP, CFG-parallel, DP | [Trainium features](#trainium) |
 | AWS Trainium2 / Trainium3 (native PyTorch) | `neuron` | ✅ Supported | FLUX.1-dev, Qwen-Image, Wan 2.1/2.2, HunyuanVideo 1.0/1.5, LTX-2 | TP, CP, SP, CFG-parallel, DP; FP8 (`--quant mxfp8`) on Trainium3 | [Native backend results](docs/verification/neuron-backend-results.md) |
 | Cloud TPU | `tpu` | 🧪 Experimental | FLUX.1-dev, Qwen-Image, Wan, HunyuanVideo, LTX-2 (`difflet serve` and the benchmark runners) | TP | [v5e benchmarks](benchmark/v5e/RESULTS.md) |
@@ -123,13 +123,13 @@ per-model limits below.
 
 | Model | CLI generation | Serving | `--torch-compile` | TeaCache (fixed cadence) | DP | CFG-parallel | TP / CP / SP | Multi-shape |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| FLUX.1-dev | ✅ image | ✅ image | ✅ | ✅ | ✅ ² | — ¹ | TP, SP ✅ ¹⁴ | ❌ |
+| FLUX.1-dev | ✅ image | ✅ image | ✅ | ✅ | ✅ ² | — ¹ | TP, SP ✅ ¹⁴, CP ✅ ¹³ | ❌ |
 | Qwen-Image | ✅ image | ✅ image ³ | ✅ | ✅ | ✅ | — ⁴ | TP, SP ✅ ¹⁴, CP ✅ ¹³ | ❌ |
 | Wan 2.2 | ✅ video | ✅ video | ✅ | ✅ | ✅ ⁵ | ✅ ⁶ | TP, SP ✅ ¹⁴, CP ✅ ¹³ | ❌ |
 | Wan 2.1 ¹¹ | ✅ video | ✅ video | ✅ | ✅ | ✅ ⁵ | ✅ ⁶ | TP, SP ✅ ¹⁴, CP ✅ ¹³ | ❌ |
-| HunyuanVideo (original) | ✅ video ⁷ | ✅ video ⁷ | ✅ ⁷ | ❌ | ✅ ⁵ | — ¹ | TP, SP ✅ ¹⁵, CP ✅ ¹³ | ❌ |
-| LTX-2 | ✅ video ⁸ | ✅ video ⁸ | ✅ ⁸ | ❌ | ✅ ⁵ | ✅ ¹² | TP ✅ ¹⁷ | ❌ |
-| HunyuanVideo 1.5 | ✅ video ⁹ | ✅ video ⁹ | ✅ ⁹ | ❌ | ✅ ⁵ | ✅ ⁶ | CP ✅ ¹³, TP, SP ✅ ¹⁶ | ❌ |
+| HunyuanVideo (original) | ✅ video ⁷ | ✅ video ⁷ | ✅ ⁷ | ✅ | ✅ ⁵ | — ¹ | TP, SP ✅ ¹⁵, CP ✅ ¹³ | ❌ |
+| LTX-2 | ✅ video ⁸ | ✅ video ⁸ | ✅ ⁸ | ✅ ⁸ | ✅ ⁵ | ✅ ¹² | TP ✅ ¹⁷ | ❌ |
+| HunyuanVideo 1.5 | ✅ video ⁹ | ✅ video ⁹ | ✅ ⁹ | ✅ | ✅ ⁵ | ✅ ⁶ | CP ✅ ¹³, TP, SP ✅ ¹⁶ | ❌ |
 | MiniMax-H3 | ✅ video + audio ¹⁰ | ✅ video + audio ¹⁰ | ✅ | ❌ | ✅ ⁵ | — ¹⁰ | TP ✅ ¹⁸ | ❌ |
 
 An option the GPU backend does not support is refused with a message naming it, not ignored.
@@ -159,7 +159,9 @@ TeaCache (adaptive), TAEF1, and `--host-vae` are refused on GPUs for these model
    track; in eager mode on an RTX PRO 6000 their MP4s matched the Python video at 27.2 dB and
    31.7 dB PSNR, and with `--torch-compile` their output is identical to compiled Python's.
    The opt-in profile requires explicit TP=1 and a pre-CUDA startup setting; see
-   the [LTX-2 CUDA guide](docs/verification/ltx2-cuda.md).
+   the [LTX-2 CUDA guide](docs/verification/ltx2-cuda.md). `--teacache-cadence 2` skips 15
+   of the default 40 steps (0.63× transformer time); at guidance 4 the video moves further
+   than BF16 rounding moves it.
 9. Single-GPU BF16 text-to-video for
    `hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v`, separate from the Trainium
    HunyuanVideo 1.5 path. Classifier-free guidance runs both branches in sequence on one GPU,
@@ -184,14 +186,18 @@ TeaCache (adaptive), TAEF1, and `--host-vae` are refused on GPUs for these model
    sizes: frames come out 24.9 to 44.6 dB PSNR from one GPU's, and bit-identical to one GPU
    running the pair at batch 1. On two RTX PRO 6000 96 GB, a 512×768×121 video finishes 1.96×
    faster; see the [LTX-2 CUDA guide](docs/verification/ltx2-cuda.md).
-13. Context parallelism: `--cp-degree 2 --cp-mode ulysses` (or `gather_kv`, or `ring` for Wan)
-   splits one request's sequence across two GPUs under `torchrun`, `difflet run` only; CP
-   together with `--cfg-parallel` is refused. On two RTX PRO 6000s over PCIe, Ulysses and gather-KV
-   frames and images are bit-identical to one GPU; Wan 2.2 at 480×832×81 runs 1.83× faster than on
-   one card, HunyuanVideo 1.5 at 480×848×121 1.65× faster, HunyuanVideo at 320×512×61 1.68× faster,
-   and Qwen-Image 1.27× faster at 1024×1024 and 1.42× at 928×1664 (`gather_kv`, its faster mode).
-   Ring runs Wan 2.2 1.89× faster; its frames differ from one GPU's by about as much as one GPU's do
-   when it swaps SDPA's flash kernel for the memory-efficient one.
+13. Context parallelism: `--cp-degree 2 --cp-mode ulysses` (or `gather_kv` or `ring`) splits one
+   request's sequence across two GPUs under `torchrun`, `difflet run` only; CP together with
+   `--cfg-parallel` is refused. On two RTX PRO 6000s over PCIe, Ulysses and gather-KV frames and
+   images are bit-identical to one GPU; Wan 2.2 at 480×832×81 runs 1.83× faster than on one card,
+   HunyuanVideo 1.5 at 480×848×121 1.65× faster, HunyuanVideo at 320×512×61 1.68× faster,
+   Qwen-Image 1.27× faster at 1024×1024 and 1.42× at 928×1664, and FLUX.1-dev 1.24× faster at
+   1024×1024 (`gather_kv`, the faster mode for both image models). Ring runs Wan 2.2 1.89×,
+   HunyuanVideo 1.5 1.78×, HunyuanVideo 2.28×, Qwen-Image 1.32× and FLUX.1-dev 1.35× faster (the
+   image models at 1024×1024). Ring is not bit-identical to one GPU: most seeds differ from one
+   GPU's output by about as much as one GPU's do when it swaps its SDPA attention kernel, and some
+   seeds fall below that, by up to 3.5 dB on HunyuanVideo; the
+   [GPU results](docs/verification/gpu-backend-results.md) and each model's guide list them per seed.
 14. Tensor parallelism: `--tp-degree 2` (or 4, 8) shards FLUX.1-dev's DiT across GPUs under
    `torchrun`, and `--sp` adds Megatron sequence parallelism inside the TP group; `difflet run`
    only. On RTX PRO 6000s over PCIe, output passes the gate relative to diffusers' own bf16 noise

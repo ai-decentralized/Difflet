@@ -2,8 +2,9 @@
 
 Two spawned ranks with ``DIFFLET_BACKEND=cuda`` run the tiny DiT with ``cp_degree=2``: each
 carries half of the video tokens through the dual- and single-stream blocks, attends across the
-CP group (Ulysses or gather-KV) and all-gathers the blocks' output, which must equal one process
-running the whole sequence (FP32). The text is right-padded, so every attention masks keys.
+CP group (Ulysses, gather-KV or ring) and all-gathers the blocks' output, which must equal one
+process running the whole sequence (FP32). The text is right-padded, so every attention masks
+keys.
 """
 
 import datetime
@@ -137,7 +138,7 @@ def _cp_worker(rank: int, directory: str, work_dir: str, cp_mode: str) -> None:
 
 
 @pytest.mark.multirank
-@pytest.mark.parametrize("cp_mode", ["ulysses", "gather_kv"])
+@pytest.mark.parametrize("cp_mode", ["ulysses", "gather_kv", "ring"])
 def test_context_parallel_forward_matches_one_process(tmp_path, monkeypatch, cp_mode):
     if not dist.is_available() or not dist.is_gloo_available():
         pytest.skip("torch.distributed with gloo is unavailable in this torch build")

@@ -1,8 +1,24 @@
-"""Standard 1.5 conditioning, CFG and scheduler semantics from the Diffusers driver."""
+"""Standard 1.5 conditioning, CFG and scheduler semantics from the Diffusers driver.
+
+**TeaCache.** ``teacache_cadence`` (``--teacache-cadence N``) is the probe-free fixed cadence of
+the Trainium loop: inside ``[warmup, steps - cooldown)`` every N-th step reuses the last full
+step's prediction plus its residual instead of running the DiT. HunyuanVideo15Pipeline's loop is
+stock diffusers, so the adapter does the skipping (``difflet/backends/gpu/teacache.py``). The
+guider calls the DiT once per branch and step, in ``cache_context("pred_cond")`` and
+``cache_context("pred_uncond")``, and each branch extrapolates its own prediction. The
+checkpoint's guider combines the two linearly with a fixed scale on every step, so this equals
+extrapolating the guided prediction, which is what the Trainium loop caches; a guider that left
+CFG off on some steps would fail the request's per-branch step count. The decision depends on
+the step index alone, so under CFG-parallel, tensor, sequence and context parallelism every
+rank skips the same steps, and CFG-parallel's all-gather of the two predictions runs on every
+step, skipped or not. The modes that need a calibration file or a per-step signal are refused
+(``SPEC``).
+"""
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from functools import partial
 
 import torch
 from diffusers.models.modeling_outputs import Transformer2DModelOutput
@@ -10,13 +26,19 @@ from diffusers.models.modeling_outputs import Transformer2DModelOutput
 from difflet.backends.cuda.hunyuan_video_15.conditioning import configure_conditioning
 from difflet.backends.cuda.hunyuan_video_15.dit_config import HunyuanVideo15DiTConfig
 from difflet.backends.gpu.application import GpuApplication
+from difflet.backends.gpu.teacache import CadenceTeaCache
 from difflet.models.hunyuan_video_15.spec import SPEC
 
 
 class HunyuanVideo15DiTAdapter(torch.nn.Module):
-    def __init__(self, component):
+    """The transformer with the call signature HunyuanVideo15Pipeline uses. With a
+    ``CadenceTeaCache`` (``--teacache-cadence``) a call on a skipped step returns its branch's
+    cached extrapolation instead of running the transformer."""
+
+    def __init__(self, component, teacache: CadenceTeaCache | None = None):
         super().__init__()
         self.component = component
+        self.teacache = teacache
         self.config = component.dit_config
 
     @property
@@ -29,7 +51,10 @@ class HunyuanVideo15DiTAdapter(torch.nn.Module):
 
     @contextmanager
     def cache_context(self, name):
-        yield
+        """The guider enters this around each branch's call; its name is the TeaCache branch
+        whose cache the call uses. Without TeaCache nothing is cached across it."""
+        with nullcontext() if self.teacache is None else self.teacache.branch(name):
+            yield
 
     def forward(
         self,
@@ -43,9 +68,8 @@ class HunyuanVideo15DiTAdapter(torch.nn.Module):
         attention_kwargs=None,
         return_dict=True,
     ):
-        # Every input is cast to the transformer's dtype, as Diffusers' HunyuanVideo 1.5 driver
-        # does. Unlike the original HunyuanVideo adapter, the timestep is not kept in FP32.
-        values = (
+        dit = partial(
+            self._dit,
             hidden_states,
             timestep,
             encoder_hidden_states,
@@ -54,12 +78,17 @@ class HunyuanVideo15DiTAdapter(torch.nn.Module):
             encoder_attention_mask_2,
             image_embeds,
         )
+        result = dit() if self.teacache is None else self.teacache(dit)
+        return Transformer2DModelOutput(sample=result) if return_dict else (result,)
+
+    def _dit(self, *values):
+        # Every input is cast to the transformer's dtype, as Diffusers' HunyuanVideo 1.5 driver
+        # does. Unlike the original HunyuanVideo adapter, the timestep is not kept in FP32.
         inputs = tuple(
             t.to(device=self.device, dtype=torch.bool if i in (3, 5) else self.dtype)
             for i, t in enumerate(values)
         )
-        result = self.component(*inputs, return_dict=False)[0]
-        return Transformer2DModelOutput(sample=result) if return_dict else (result,)
+        return self.component(*inputs, return_dict=False)[0]
 
 
 class CudaHunyuanVideo15Application(GpuApplication):
@@ -67,6 +96,13 @@ class CudaHunyuanVideo15Application(GpuApplication):
 
     def _configure(self, kwargs):
         self.local_files_only = bool(kwargs.get("local_files_only", True))
+        cadence = kwargs.get("teacache_cadence")
+        self.teacache = None
+        if cadence is not None:
+            height, width, frames = (self.shape[k] for k in ("height", "width", "num_frames"))
+            self.teacache = CadenceTeaCache(
+                int(cadence), model=self.spec.model_type, shape_label=f"{height}x{width}x{frames}"
+            )
         self.pipe = None
         self.adapter = None
         self._guider_config = None
@@ -94,7 +130,7 @@ class CudaHunyuanVideo15Application(GpuApplication):
             torch_compile=self.torch_compile,
             cfg_parallel=self.parallel.cfg_parallel_enabled,
         )
-        self.adapter = HunyuanVideo15DiTAdapter(self.transformer)
+        self.adapter = HunyuanVideo15DiTAdapter(self.transformer, teacache=self.teacache)
 
     def load_companions(self):
         from diffusers import HunyuanVideo15Pipeline
@@ -173,17 +209,18 @@ class CudaHunyuanVideo15Application(GpuApplication):
         self.pipe.guider = guider.from_config(
             {**self._guider_config, "guidance_scale": float(guidance_scale)}
         )
-        output = self.pipe(
-            prompt=prompt,
-            negative_prompt=negative_prompt,
-            height=self.shape["height"],
-            width=self.shape["width"],
-            num_frames=self.shape["num_frames"],
-            num_inference_steps=num_inference_steps,
-            generator=generator,
-            latents=latents,
-            output_type=output_type,
-        ).frames
+        with nullcontext() if self.teacache is None else self.teacache.request(num_inference_steps):
+            output = self.pipe(
+                prompt=prompt,
+                negative_prompt=negative_prompt,
+                height=self.shape["height"],
+                width=self.shape["width"],
+                num_frames=self.shape["num_frames"],
+                num_inference_steps=num_inference_steps,
+                generator=generator,
+                latents=latents,
+                output_type=output_type,
+            ).frames
         if output_type == "latent":
             return output
         return output.permute(0, 2, 1, 3, 4).to(device="cpu", dtype=torch.float32) * 2 - 1

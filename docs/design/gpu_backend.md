@@ -123,12 +123,15 @@ context parallelism come before tensor parallelism, which all-reduces every laye
 
 Context parallelism is a platform mode with `ulysses_attention` (one all-to-all each way over the
 CP group), its joint text + image variant `joint_ulysses_attention` (the image stream exchanged,
-the replicated text narrowed to the same heads on each rank), `ring_attention` and gather-KV (the
-modeling all-gathers K and V) implemented; the joint text + image ring still raises.
+the replicated text narrowed to the same heads on each rank), `ring_attention`, its joint variant
+`joint_ring_attention` and gather-KV (the modeling all-gathers K and V) implemented.
 `ring_attention` keeps each rank's query shard and passes the K/V shards around the CP group, each
-hand-off an all-to-all that sends the whole shard to the next rank and runs while the current
-shard attends; the partials come from SDPA's flash kernel with their log-sum-exp and merge in
-FP32, so ring matches one GPU to rounding, not bit for bit. Two cards without NVLink or PCIe
+hand-off an all-to-all that sends the whole shard to the next rank and runs while the current shard
+attends; the partials come from SDPA's flash kernel with their log-sum-exp and merge in FP32, so
+ring matches one GPU to rounding, not bit for bit. `joint_ring_attention` rings the image K/V with
+the rank's whole joint query block and folds in the replicated text K/V as one more partial,
+computed once per rank (dense FP32 with a key mask for a padded prompt; a row with no valid text
+key gets the image keys' softmax alone). Two cards without NVLink or PCIe
 peer-to-peer exchange through host memory, so `ulysses_attention` sends the heads in blocks
 (`ULYSSES_HEAD_BLOCKS`): one block's exchange runs while the previous block attends, on a
 high-priority NCCL stream for the cp group so the exchange is not queued behind the attention
@@ -143,11 +146,17 @@ BF16, so `GpuComponent` runs a CP forward with `allow_bf16_reduced_precision_red
 partial sums) and restores it after; with it, Wan's Ulysses and gather-KV frames are bit-identical
 to one GPU's. A component whose replicated GEMMs (computed whole on every rank) one GPU reduces in
 BF16 sets `cp_fp32_gemm_reductions = False` and keeps one GPU's setting instead: the token refiners
-and text streams of HunyuanVideo and HunyuanVideo 1.5 are such GEMMs; so is Qwen-Image's text
-stream. A model opts in by listing the modes its application runs in `ModelSpec.cp_modes` (Wan:
-`gather_kv`, `ring`, `ulysses`; HunyuanVideo, HunyuanVideo 1.5 and Qwen-Image: `gather_kv`,
-`ulysses`). `difflet run` re-execs itself under `torchrun` for `--cp-degree`; `difflet serve` keeps
-one GPU per replica and refuses it.
+and text streams of HunyuanVideo and HunyuanVideo 1.5 are such GEMMs; so are Qwen-Image's and
+FLUX.1-dev's text streams. FP32 reductions do not cover every kernel change a shorter GEMM brings:
+for FLUX.1-dev's bias-free 12288-to-3072 projections cuBLAS picks another kernel at a rank's 2048
+rows than at one GPU's 4096, and its CUDA module gives those projections a zero bias on a CP rank,
+which routes them through cuBLASLt's bias epilogue and one GPU's kernel. FLUX.1-dev's single-stream
+blocks split the joint `[text ‖ image]` sequence evenly instead of carrying the whole text on every
+rank: contiguous blocks in rank order keep one GPU's key order for both modes. A model opts in by
+listing the modes its application runs in `ModelSpec.cp_modes` (Wan, HunyuanVideo, HunyuanVideo
+1.5, Qwen-Image and FLUX.1-dev: `gather_kv`, `ring`, `ulysses`); FLUX.1-dev's single-stream blocks
+run ring as a plain ring over the joint sequence. `difflet run` re-execs itself under `torchrun` for
+`--cp-degree`; `difflet serve` keeps one GPU per replica and refuses it.
 
 ## Design choices
 

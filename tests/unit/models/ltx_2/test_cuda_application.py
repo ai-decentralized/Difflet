@@ -29,9 +29,14 @@ def test_ltx2_spec_does_not_load_torch():
 
 
 import copy
+import datetime
+import os
+from pathlib import Path
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 from diffusers import FlowMatchEulerDiscreteScheduler, LTX2Pipeline
 from diffusers.configuration_utils import ConfigMixin
 from diffusers.models.modeling_utils import ModelMixin
@@ -118,7 +123,8 @@ def _base(transformer):
 
 
 @pytest.fixture
-def loaded(tmp_path, monkeypatch):
+def loaded(tmp_path, monkeypatch, request):
+    """The tiny application, loaded; indirect parameters are extra application options."""
     from diffusers import LTX2VideoTransformer3DModel
 
     from difflet.backends.cuda.ltx_2.application import CudaLtx2Application
@@ -144,6 +150,7 @@ def loaded(tmp_path, monkeypatch):
         shape=SHAPE,
         device="cpu",
         text_seq_len=6,
+        **getattr(request, "param", {}),
     )
     app.compile(str(tmp_path / "cache"))
     app.load(str(tmp_path / "cache"))
@@ -249,7 +256,12 @@ def test_invalid_generation_is_rejected_before_pipeline_call(loaded, kw):
 
 @pytest.mark.parametrize(
     "kw",
-    [dict(frame_rate=25), dict(text_seq_len=0), dict(text_seq_len=1025), dict(teacache_cadence=2)],
+    [
+        dict(frame_rate=25),
+        dict(text_seq_len=0),
+        dict(text_seq_len=1025),
+        dict(teacache_speedup=1.5),
+    ],
 )
 def test_application_rejects_invalid_options_without_snapshot_io(tmp_path, kw):
     from difflet.backends.cuda.ltx_2.application import CudaLtx2Application
@@ -441,3 +453,150 @@ def test_diagnostic_load_can_forward_dit_without_prompt_or_decoder_components(lo
     assert video.shape == (1, 18, 8) and audio.shape == (1, 18, 8)
     with pytest.raises(RuntimeError, match="load_vae"):
         app.generate_audio_video(output_type="latent", **_conditioning())
+
+
+# ------------------------------------------------------------ TeaCache (fixed cadence)
+
+TEACACHE_STEPS = 14  # the controller's window is [5, 9): cadence 2 skips steps 6 and 8
+SKIPPED = (6, 8)
+
+
+def _record_dit_steps(app):
+    """The timestep and batch of every call that reaches the inner transformer."""
+    calls = []
+
+    def record(_module, _args, kwargs):
+        calls.append((float(kwargs["timestep"].flatten()[0]), kwargs["hidden_states"].shape[0]))
+
+    app.transformer.module.transformer.register_forward_pre_hook(record, with_kwargs=True)
+    return calls
+
+
+def _teacache_request(app):
+    return app.generate_audio_video(
+        num_inference_steps=TEACACHE_STEPS,
+        guidance_scale=4.0,
+        seed=0,
+        output_type="latent",
+        **_conditioning(),
+    )
+
+
+@pytest.mark.parametrize(
+    "loaded, skipped", [({}, ()), (dict(teacache_cadence=2), SKIPPED)], indirect=["loaded"]
+)
+def test_teacache_cadence_skips_the_scheduled_steps_and_extrapolates_the_guided_velocity(
+    loaded, skipped, monkeypatch, capsys
+):
+    from difflet.pipeline.teacache import build_probe_free_controller, sync_probe_free_num_steps
+
+    app, _, _ = loaded
+    calls = _record_dit_steps(app)
+    velocities = []  # what the two schedulers step with: video, then audio, on every step
+    step = FlowMatchEulerDiscreteScheduler.step
+
+    def recorded_step(self, model_output, *args, **kwargs):
+        velocities.append(model_output.clone())
+        return step(self, model_output, *args, **kwargs)
+
+    monkeypatch.setattr(FlowMatchEulerDiscreteScheduler, "step", recorded_step)
+    _teacache_request(app)
+    timesteps = app.pipe.scheduler.timesteps.tolist()
+    assert len(timesteps) == TEACACHE_STEPS
+    assert calls == [(t, 2) for i, t in enumerate(timesteps) if i not in skipped]
+    stats = "[teacache] stats: {'full_steps': 12, 'skipped_steps': 2}"
+    assert (stats in capsys.readouterr().out) is bool(skipped)
+    # The Trainium loop caches each stream's guided velocity. Guidance's x0-space combine with
+    # fixed scales is linear in the pair, so the pair's caches give that cache's extrapolation.
+    for stream in (velocities[0::2], velocities[1::2]):
+        controller = build_probe_free_controller(model="ltx_2", shape_label="s", cadence=2)
+        sync_probe_free_num_steps(controller, TEACACHE_STEPS)
+        controller.reset()
+        for index, velocity in enumerate(stream):
+            if index in skipped:
+                torch.testing.assert_close(velocity, controller.skip_noise_pred())
+            else:
+                controller.record_full_step(velocity)
+
+
+#: The layouts LTX-2 runs on several GPUs, by world size: one guidance branch per rank, half of
+#: every block per rank, and both at once (one TP group per branch).
+TEACACHE_LAYOUTS = {
+    2: (dict(tp_degree=1, cfg_parallel_enabled=True), dict(tp_degree=2)),
+    4: (dict(tp_degree=2, cfg_parallel_enabled=True),),
+}
+
+
+def _teacache_rank(rank: int, world: int, root: str, work_dir: str) -> None:
+    from difflet.backends.cuda.ltx_2.application import CudaLtx2Application
+    from difflet.backends.cuda.ops_impl import parallel_mesh
+
+    os.environ.update(WORLD_SIZE=str(world), RANK=str(rank), LOCAL_RANK=str(rank))
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{work_dir}/rendezvous",
+        rank=rank,
+        world_size=world,
+        timeout=datetime.timedelta(seconds=120),
+    )
+    LTX2Pipeline.from_pretrained = lambda path, **kw: _base(None)
+    try:
+        results = []
+        for index, layout in enumerate(TEACACHE_LAYOUTS[world]):
+            app = CudaLtx2Application(
+                model_path=root,
+                parallel=DiffletParallelConfig(**layout),
+                dtype="fp32",
+                shape=SHAPE,
+                device="cpu",
+                text_seq_len=6,
+                teacache_cadence=2,
+            )
+            cache = Path(work_dir) / f"cache-{index}-{rank}"
+            app.compile(str(cache))
+            app.load(str(cache))
+            app.pipe.set_progress_bar_config(disable=True)
+            attn = app.transformer.module.transformer.transformer_blocks[0].attn1
+            assert attn.heads == TINY["num_attention_heads"] // layout["tp_degree"]
+            calls = _record_dit_steps(app)
+            out = _teacache_request(app)
+            timesteps = app.pipe.scheduler.timesteps.tolist()
+            results.append((calls, timesteps, out.video_latents, out.audio_latents))
+            parallel_mesh.destroy_parallel_mesh()
+        torch.save(results, Path(work_dir) / f"rank-{rank}.pt")
+    finally:
+        parallel_mesh.destroy_parallel_mesh()
+        dist.destroy_process_group()
+
+
+@pytest.mark.multirank
+@pytest.mark.parametrize("world", sorted(TEACACHE_LAYOUTS))
+def test_teacache_cadence_skips_the_same_steps_on_every_rank(tmp_path, monkeypatch, world):
+    """Under CFG-parallel and tensor parallelism every rank runs the whole LTX2Pipeline loop and
+    the DiT's collectives, CFG-parallel's split and gather included: every rank must skip the
+    same steps (else one waits in a collective the others never join) and end on the same
+    latents."""
+    if not dist.is_available() or not dist.is_gloo_available():
+        pytest.skip("torch.distributed with gloo is unavailable in this torch build")
+    from diffusers import LTX2VideoTransformer3DModel
+
+    root = tmp_path / "ltx2"
+    with torch.random.fork_rng():
+        torch.manual_seed(90)
+        LTX2VideoTransformer3DModel(**TINY).save_pretrained(root / "transformer")
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    # Spawned ranks unpickle _teacache_rank by this module's importlib name: put tests/ on
+    # their sys.path.
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3]))
+    mp.spawn(_teacache_rank, args=(world, str(root), str(tmp_path)), nprocs=world, join=True)
+    assert not dist.is_initialized()
+
+    ranks = [torch.load(tmp_path / f"rank-{rank}.pt") for rank in range(world)]
+    for index, layout in enumerate(TEACACHE_LAYOUTS[world]):
+        (calls, timesteps, video, audio), *others = (results[index] for results in ranks)
+        # Under CFG-parallel each rank's transformer runs one branch of guidance's pair.
+        batch = 1 if layout.get("cfg_parallel_enabled") else 2
+        assert calls == [(t, batch) for i, t in enumerate(timesteps) if i not in SKIPPED], layout
+        for other_calls, _, other_video, other_audio in others:
+            assert other_calls == calls, layout
+            assert torch.equal(other_video, video) and torch.equal(other_audio, audio), layout

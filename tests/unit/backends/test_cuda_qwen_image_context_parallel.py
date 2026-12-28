@@ -1,8 +1,8 @@
 """Qwen-Image context parallelism on the CUDA backend, on CPU ranks under gloo.
 
 Two spawned ranks with ``DIFFLET_BACKEND=cuda`` run a tiny DiT with ``cp_degree=2``: each
-carries half of the image tokens through the blocks, attends across the CP group (Ulysses or
-gather-KV) in one GPU's ``[text ‖ image]`` order and all-gathers the image rows before
+carries half of the image tokens through the blocks, attends across the CP group (Ulysses, ring
+or gather-KV) in one GPU's ``[text ‖ image]`` order and all-gathers the image rows before
 ``norm_out``, which must equal one process running the whole sequence (FP32). The component
 runs a prompt whose padding the trim removes; the model directly runs a batch of two prompts of
 different lengths, whose padding stays masked.
@@ -128,13 +128,18 @@ def _cp_worker(rank: int, directory: str, work_dir: str, cp_mode: str) -> None:
         directory, work_dir = Path(directory), Path(work_dir)
         overrides = dict(context_parallel_enabled=True, cp_mode=cp_mode)
         calls = []
-        real = modeling.joint_ulysses_attention
 
-        def record(*args, **kwargs):
-            calls.append((kwargs["text_first"], kwargs["key_valid_len"] is not None))
-            return real(*args, **kwargs)
+        def recorder(real, mask):
+            def record(*args, **kwargs):
+                calls.append((kwargs["text_first"], kwargs[mask] is not None))
+                return real(*args, **kwargs)
 
-        modeling.joint_ulysses_attention = record
+            return record
+
+        modeling.joint_ulysses_attention = recorder(
+            modeling.joint_ulysses_attention, "key_valid_len"
+        )
+        modeling.joint_ring_attention = recorder(modeling.joint_ring_attention, "text_valid_len")
 
         # The component: a cp mesh, a CP warm-up, and a forward whose blocks carry this rank's
         # image rows with one GPU's GEMM reduction setting (the process default, unchanged),
@@ -187,7 +192,7 @@ def _cp_worker(rank: int, directory: str, work_dir: str, cp_mode: str) -> None:
 
 
 @pytest.mark.multirank
-@pytest.mark.parametrize("cp_mode", ["ulysses", "gather_kv"])
+@pytest.mark.parametrize("cp_mode", ["ulysses", "ring", "gather_kv"])
 def test_context_parallel_forward_matches_one_process(tmp_path, monkeypatch, cp_mode):
     if not dist.is_available() or not dist.is_gloo_available():
         pytest.skip("torch.distributed with gloo is unavailable in this torch build")
@@ -215,7 +220,7 @@ def test_context_parallel_forward_matches_one_process(tmp_path, monkeypatch, cp_
         assert result["processor"] == "_ContextParallelAttnProcessor"
         # Half of the image rows through the blocks; all of them into norm_out.
         assert result["seen"] == [("block0", IMAGE_TOKENS // CP, True), ("norm_out", 16, True)]
-        if cp_mode == "ulysses":
+        if cp_mode in ("ulysses", "ring"):
             # One GPU's [text ‖ image] order; the trimmed prompt needs no mask, the ragged
             # batch does.
             assert result["calls"] == [(True, False)] * layers
@@ -256,7 +261,7 @@ def test_the_cp_component_records_its_mesh_and_refuses_a_load_without_its_world(
         component.load(str(tmp_path / "cache"))
 
 
-@pytest.mark.parametrize("cp_mode", ["ulysses", "gather_kv"])
+@pytest.mark.parametrize("cp_mode", ["ulysses", "ring", "gather_kv"])
 def test_the_component_refuses_an_uneven_token_split(tmp_path, cp_mode):
     """Before any load. An uneven Ulysses head split is the shared GPU policy's to refuse."""
     from difflet.backends.cuda.qwen_image.transformer import CudaQwenImageTransformerApplication

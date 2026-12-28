@@ -19,10 +19,10 @@ Context parallelism: ``ulysses_attention`` trades the sequence shard for a head 
 ``torch.distributed`` all-to-all over the CP group each way, and runs ``attention`` on the local
 heads over the whole sequence; ``joint_ulysses_attention`` does the same for a sharded image
 stream beside a replicated text stream. ``ring_attention`` keeps the query shard and passes the
-K/V shards around the CP group point to point, merging the partial results by their log-sum-exp.
-Gather-KV needs no op here: the gather-KV hooks return ``None``, so the modeling all-gathers K
-and V and calls ``attention``. The joint text + image ring (``joint_ring_attention``) is not
-implemented; it raises naming the ``--cp-mode`` to use instead.
+K/V shards around the CP group point to point, merging the partial results by their
+log-sum-exp; ``joint_ring_attention`` rings the image K/V the same way and folds in the
+replicated text K/V as one more partial. Gather-KV needs no op here: the gather-KV hooks return
+``None``, so the modeling all-gathers K and V and calls ``attention``.
 """
 
 from __future__ import annotations
@@ -37,12 +37,6 @@ from difflet.backends.cuda.ops_impl.collectives import (
     gather_from_tensor_model_parallel_region_with_dim,
 )
 from difflet.backends.cuda.ops_impl.parallel_mesh import get_cp_group, get_mesh_spec
-
-
-def _cp_mode_not_implemented(op: str, instead: str) -> NotImplementedError:
-    return NotImplementedError(
-        f"{op} is not implemented on the CUDA backend yet; use --cp-mode {instead}"
-    )
 
 
 def _bounds_to_mask(k, bound_min, bound_max, attention_mask):
@@ -155,7 +149,7 @@ def ring_attention(
 
 
 @torch.compiler.disable
-def _ring_partials(q, k, v, *, scale: float, group):
+def _ring_partials(q, k, v, *, scale: float, group, local_partial=None):
     """The ring over ``group``: ``q`` (``[B, H, L, d]``) attended to every rank's K/V shard, as
     the merged partial ``(out, lse)``: ``out`` ``[B, H, L, d]`` in FP32 and ``lse`` ``[B, H, L]``,
     each query row's log-sum-exp of its scaled scores over all the keys.
@@ -167,6 +161,11 @@ def _ring_partials(q, k, v, *, scale: float, group):
     running one (``_merge_partials``). Returning the log-sum-exp lets a caller fold in partials
     of its own over other keys. Run eagerly under ``torch.compile``: the point-to-point calls do
     not trace.
+
+    ``local_partial``: a callable returning one more partial ``(out, lse)`` over keys this rank
+    holds outside the ring (``joint_ring_attention``'s replicated text), or ``None`` for no
+    keys. It runs in the first round, after that round's own partial, while the first transfer
+    is still on its way.
     """
     cp = dist.get_world_size(group)
     out = lse = None
@@ -177,6 +176,10 @@ def _ring_partials(q, k, v, *, scale: float, group):
             out, lse = o_r.float(), l_r
         else:
             lse = _merge_partials(out, lse, o_r, l_r)
+        if step == 0 and local_partial is not None:
+            extra = local_partial()
+            if extra is not None:
+                lse = _merge_partials(out, lse, *extra)
         if shift is not None:
             k, v = shift.wait()
     return out, lse
@@ -250,11 +253,86 @@ def _merge_partials(out, lse, o_r, l_r):
     return merged
 
 
-def joint_ring_attention(*args, **kwargs):
-    raise _cp_mode_not_implemented(
-        "ring attention over a joint text + image sequence (--cp-mode ring)",
-        "ulysses or gather_kv",
+def _masked_attention_with_lse(q, k, v, *, scale: float, valid_len):
+    """``_attention_with_lse`` with the keys of batch row ``b`` at or past ``valid_len[b]``
+    masked for every query (a right-padded text stream), in FP32: dense scores with a
+    key-index mask, for a key block as short as a prompt. ``valid_len`` (int ``[B]``) may live
+    on the host or the device; nothing waits on it.
+
+    A row with no valid key is the empty partial: output 0 and log-sum-exp ``-inf``, which
+    ``_merge_partials`` weighs 0. Subtracting a log-sum-exp floored at FP32's lowest finite
+    value keeps its exponentials at 0 rather than ``exp(-inf + inf)``, which is NaN; a row with
+    a valid key has a finite log-sum-exp, which the floor leaves as it is.
+    """
+    scores = torch.matmul(q.float(), k.float().transpose(-1, -2)).mul_(scale)
+    keys = torch.arange(k.shape[-2], device=k.device)
+    padding = keys >= valid_len.to(k.device).view(-1, 1, 1, 1)
+    scores.masked_fill_(padding, float("-inf"))
+    lse = torch.logsumexp(scores, dim=-1)
+    probs = scores.sub_(lse.clamp_min(torch.finfo(torch.float32).min).unsqueeze(-1)).exp_()
+    return torch.matmul(probs, v.float()), lse
+
+
+def joint_ring_attention(
+    q,
+    image_k,
+    image_v,
+    text_k,
+    text_v,
+    *,
+    scale: float,
+    causal: bool = False,
+    text_valid_len=None,
+    text_first: bool = False,
+    constmax_ok: bool = True,
+):
+    """Ring context-parallel joint (text + image) attention: image sharded, text replicated.
+
+    ``q``: this rank's joint queries, ``[B, H, S_txt + S_img/cp, d]``, the text and this
+    rank's image block in the caller's row order. ``image_k, image_v``: ``[B, H, S_img/cp,
+    d]``, this rank's image block. ``text_k, text_v``: ``[B, H, S_txt, d]``, the same on every
+    rank. Returns ``[B, H, q.shape[2], d]`` in ``q``'s row order. Every query row attends the
+    same keys, so the order of ``q``'s rows is the caller's: ``[text ‖ image]`` (Qwen-Image,
+    Flux) and ``[image ‖ text]`` (HunyuanVideo) both pass ``q`` as they built it, and
+    ``text_first``, which only the neuron backend's joint kernel needs, is ignored here, as is
+    ``constmax_ok``.
+
+    The image K/V go around the CP group as in ``ring_attention`` (``_ring_partials``), with
+    the whole joint query block. The text K/V give one more partial, computed once on each
+    rank in the ring's first round, never passed on: every rank already holds them, and passing
+    them around would count them ``cp`` times. The ``cp + 1`` partials merge by their
+    log-sum-exp into the softmax over all ``S_txt + S_img`` keys, up to rounding, as in
+    ``ring_attention``.
+
+    ``text_valid_len`` (int ``[B]``, optional): row ``b``'s text keys at or past
+    ``text_valid_len[b]`` are padding, masked for every query; the image keys are all valid. The
+    masked text partial is dense FP32 (``_masked_attention_with_lse``). A row with no valid text
+    key gets the image keys' softmax alone. At ``cp == 1`` this is one ``attention`` over the
+    joint keys. Non-causal only, as ``ring_attention``.
+    """
+    del text_first, constmax_ok
+    if causal:
+        raise NotImplementedError("joint_ring_attention supports non-causal attention only")
+    if get_mesh_spec().cp == 1:
+        k, v = (torch.cat(pair, dim=2) for pair in ((image_k, text_k), (image_v, text_v)))
+        mask = None
+        if text_valid_len is not None:
+            keys = torch.arange(k.shape[2], device=k.device)
+            valid = image_k.shape[2] + text_valid_len.to(k.device).view(-1, 1, 1, 1)
+            mask = keys < valid
+        return attention(q, k, v, scale=scale, attention_mask=mask)
+
+    def text_partial():
+        if text_k.shape[2] == 0:
+            return None
+        if text_valid_len is None:
+            return _attention_with_lse(q, text_k, text_v, scale=scale)
+        return _masked_attention_with_lse(q, text_k, text_v, scale=scale, valid_len=text_valid_len)
+
+    out, _ = _ring_partials(
+        q, image_k, image_v, scale=scale, group=get_cp_group(), local_partial=text_partial
     )
+    return out.to(q.dtype)
 
 
 #: How many head blocks ``ulysses_attention`` pipelines its exchange in: the all-to-alls of one

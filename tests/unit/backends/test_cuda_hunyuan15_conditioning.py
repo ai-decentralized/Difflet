@@ -142,6 +142,7 @@ def test_application_load_wires_policy_for_direct_pipe_and_generate(monkeypatch)
     app.dtype = torch.float32
     app.device = torch.device("cpu")
     app.local_files_only = True
+    app.teacache = None
     app.config = SimpleNamespace(out_channels=2)
     app.adapter = object()
     app.shape = dict(height=480, width=848, num_frames=121)

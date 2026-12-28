@@ -25,6 +25,8 @@ SPEC = ModelSpec(
     tp_degrees=(2, 4, 8),
     accepts_sequence_parallel=True,
     sequence_token_pixels=16,  # the VAE's 8x downscale, then 2x2 latent patches
+    # Gather-KV all-gathers K and V in the modeling; ring and Ulysses are the backend's ops.
+    cp_modes=("gather_kv", "ring", "ulysses"),
     refused_cli_flags=(
         ("shapes", "--shapes (bucketed request shapes)"),
         ("teacache_speedup", f"--teacache-speedup {_TEACACHE}"),

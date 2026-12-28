@@ -20,8 +20,8 @@ bit-identical.
 
 Use BF16 and one resident shape, on one GPU, on two with CFG-parallel, or split across GPUs
 with tensor parallelism. Height/width must be multiples of 32; frame count must be 8k+1.
-CP/SP parallelism, quantization,
-offload, TeaCache, TAEF1 and bucketed shapes are outside this CUDA implementation. With
+Of TeaCache, only the fixed cadence (`--teacache-cadence N`) runs. CP/SP parallelism,
+quantization, offload, TAEF1 and bucketed shapes are outside this CUDA implementation. With
 the default profile, `difflet run --dp 2 --requests` ran four requests on two H200 141 GB,
 each output identical to the same request on one card, with generation 1.95× faster than
 on one card. Other models' GPU behavior and Trainium/Neuron/TPU implementations are
@@ -164,6 +164,51 @@ guidance 4, seeds 0-3, one with a negative prompt); request times are the median
 a short warm-up request. With `--torch-compile`, TP2 takes 62.5 s against 61.0 s on one compiled
 GPU. Not run on a GPU: `--tp-degree 8`, and the audio stream end to end (the CLI does not write
 it; the forward check covers both streams).
+
+## Fixed-cadence TeaCache
+
+`difflet run --teacache-cadence N` (and the Python API's `teacache_cadence=N`) skips the
+transformer on a fixed schedule, in both generation profiles. Inside `[5, steps - 5)` every N-th
+step reuses the last full step's output plus its last change, for the video and the audio stream
+alike; at the default 40 steps with cadence 2 that is 25 full steps and 15 skipped. Each step's
+guidance pair is extrapolated before the loop combines it. Without guidance rescale, STG or
+modality guidance, which this application does not set, the combine is linear, so that equals
+extrapolating the guided velocity as LTX-2's Trainium loop does. The schedule depends on the step
+index alone: under `--cfg-parallel` and `--tp-degree` every GPU skips the same steps.
+`--teacache-speedup`, `--teacache-calibration` and `--teacache-online-delta` are refused, as are
+`--dp` with TeaCache and `difflet serve --teacache-cadence` on GPUs.
+
+Each pair ran one after the other on one RTX PRO 6000 96 GB, with the same prompt, seed and
+settings, `--teacache-cadence 2` against no cache. Distances are taken on frames in [0, 1] (this
+guide's other tables use [-1, 1], which reads 6.02 dB lower) and on the audio waveform.
+
+| No cache → cadence 2 | Full / skipped | Transformer time | Per call | Peak memory | Video PSNR / mean abs per px | Audio SNR / cosine |
+|---|---|---|---|---|---|---|
+| 512x768x121, 40 steps, guidance 4, seeds 0-3 | 25 / 15 | 68.2-68.4 → 42.7-42.8 s, 0.625× (0.625× expected) | 1.000× | 69.5-69.8 GiB, +0.01 | 18.03-28.79 dB / 0.023-0.076 | 8.5-11.3 dB / 0.927-0.962 |
+| the same, `--torch-compile`, seed 0 | 25 / 15 | 59.7 → 37.3 s, 0.624× | 0.999× | 69.5 GiB, +0.01 | 28.79 dB / 0.023 | 9.6 dB / 0.943 |
+| the same, `ltx_official_bf16` profile, seed 0 | 25 / 15 | 60.2 → 37.6 s, 0.624× | 0.999× | 68.4 GiB, +0.01 | 26.10 dB / 0.027 | 10.4 dB / 0.953 |
+| 480x704x49, 20 steps, guidance 1, seed 42 | 15 / 5 | 6.30 → 4.72 s, 0.750× (0.750×) | 1.000× | 65.5 GiB both | 38.16 dB / 0.0067 | 13.2 dB / 0.976 |
+
+The transformer ran on exactly the scheduled steps in every request (6, 8, ..., 34 skipped at 40
+steps; 6-14 even at 20), and `[teacache] stats` printed the counts. Its time shrinks with the
+steps that run, a call costs what it did without the cache, and the cache adds 0.01 GiB. A
+512x768x121 request takes 43.3-43.4 s instead of 68.9-69.1 s. Compiled seed 0 gives the same
+distances as eager seed 0, to every digit.
+
+The last row repeats the size, steps, guidance and seed of the TPU A/B, where cadence 2 skipped
+the same five steps for the same 0.75× at 37.9 dB and 0.0088 per px. At the default 40 steps and
+guidance 4 the skipped steps move the result much further. Per seed the videos land 28.79, 18.03,
+24.12 and 26.15 dB from the no-cache video: 22.8, 12.0, 18.1 and 20.1 dB on this guide's scale,
+under the 25.4-36.7 dB that toggling the BF16 reduction setting gives in the tensor-parallelism
+section's requests. Use the cadence where that change is acceptable; no Trainium or TPU
+measurement exists at this setting.
+
+Checked with torch 2.11.0 (CUDA 12.8), Diffusers 0.38.0 and checkpoint revision
+`64f65d09e0b76c96202b5bc09997673184cf9b5d`, prompt "a cat walking across a sunlit garden" for the
+512x768x121 rows. `difflet run --teacache-cadence 2` at the default shape printed 25 full / 15
+skipped and wrote its MP4; the refused flags exit before loading the model. Not run on GPUs:
+`--cfg-parallel` and `--tp-degree` with the cache, which a two- and four-process CPU test covers
+(every process skips the same steps and ends on equal latents).
 
 ## Audiovisual correctness and fair performance
 

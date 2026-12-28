@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from functools import partial
 
 import torch
 
@@ -10,6 +11,7 @@ from difflet.backends._torch_megatron.checkpoint import load_checkpoint_into
 from difflet.backends.cuda.ltx_2.dit_config import Ltx2DiTConfig
 from difflet.backends.cuda.ops_impl import parallel_mesh
 from difflet.backends.gpu.application import GpuComponent
+from difflet.backends.gpu.teacache import CadenceTeaCache
 from difflet.pipeline.parallel_mesh import MeshSpec
 
 
@@ -185,13 +187,20 @@ class Ltx2DiTAdapter(torch.nn.Module):
     calls its loaded inner transformer directly to preserve independent modality
     timesteps, sigmas, coordinates, masks and all upstream guidance arguments.
     Both profiles call it by keyword; under CFG-parallel the module splits the call.
+
+    ``teacache`` (``--teacache-cadence``) runs each call through the cadence: on a skipped step
+    the transformer does not run (nor, under CFG-parallel, its split and gather) and the call
+    returns the cached extrapolation of both streams.
     """
 
-    def __init__(self, app: CudaLtx2TransformerApplication):
+    def __init__(
+        self, app: CudaLtx2TransformerApplication, teacache: CadenceTeaCache | None = None
+    ):
         super().__init__()
         if not app.is_loaded or app.module is None:
             raise RuntimeError("LTX-2 transformer is not loaded; call load() first")
         self.app = app
+        self.teacache = teacache
 
     @property
     def config(self):
@@ -215,11 +224,15 @@ class Ltx2DiTAdapter(torch.nn.Module):
 
     @contextmanager
     def cache_context(self, name: str):
-        with self.app.module.transformer.cache_context(name):
+        """Both loops enter this around each call. Its name is also the TeaCache branch whose
+        cache the call uses."""
+        teacache = nullcontext() if self.teacache is None else self.teacache.branch(name)
+        with self.app.module.transformer.cache_context(name), teacache:
             yield
 
     def forward(self, **kwargs):
-        return self.app.module.transformer_call(**kwargs)
+        dit = partial(self.app.module.transformer_call, **kwargs)
+        return dit() if self.teacache is None else self.teacache(dit)
 
 
 __all__ = ["CudaLtx2TransformerApplication", "Ltx2DiTAdapter"]

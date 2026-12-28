@@ -104,19 +104,6 @@ def test_cross_attention_forces_tp_flags_off_and_no_causal():
     assert torch.allclose(out, CPU_A.attention(q, k, v, scale=1.0), atol=1e-5)
 
 
-@pytest.mark.parametrize(
-    ("name", "instead"),
-    [
-        ("joint_ring_attention", "--cp-mode ulysses or gather_kv"),
-    ],
-)
-def test_unimplemented_context_parallel_attention_names_the_mode_to_use(name, instead):
-    # The joint (text + image) ring attention is not implemented on the CUDA backend.
-    message = f"not implemented on the CUDA backend yet; use {instead}$"
-    with pytest.raises(NotImplementedError, match=message):
-        getattr(A, name)()
-
-
 @pytest.fixture
 def cp1_mesh():
     # Ulysses reads the CP degree from the mesh; cp=1 is the single-process case. Multi-rank
@@ -161,6 +148,22 @@ def test_ring_refuses_causal():
     q, k, v = _qkv()
     with pytest.raises(NotImplementedError, match="non-causal attention only"):
         A.ring_attention(q, k, v, scale=1.0, causal=True)
+
+
+@pytest.mark.parametrize("text_valid_len", [None, torch.tensor([1, 3])])
+def test_joint_ring_at_cp1_is_joint_attention_like_the_cpu_reference(cp1_mesh, text_valid_len):
+    q, k_img, v_img = _qkv(b=2, s=9, seed=1)
+    _, k_txt, v_txt = _qkv(b=2, s=3, seed=2)
+    args = (q, k_img, v_img, k_txt, v_txt)
+    out = A.joint_ring_attention(*args, scale=0.3, text_valid_len=text_valid_len)
+    ref = CPU_A.joint_ring_attention(*args, scale=0.3, text_valid_len=text_valid_len)
+    torch.testing.assert_close(out, ref)
+
+
+def test_joint_ring_refuses_causal():
+    q, k, v = _qkv()
+    with pytest.raises(NotImplementedError, match="non-causal attention only"):
+        A.joint_ring_attention(q, k, v, k, v, scale=1.0, causal=True)
 
 
 @pytest.mark.parametrize(

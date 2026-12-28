@@ -11,13 +11,16 @@ shared CP path, each so that a rank computes one GPU's numbers:
 - **Attention order.** One GPU attends ``[text ‖ image]``; the CP attention keeps that order
   (``_ContextParallelAttnProcessor``). Ulysses calls ``joint_ulysses_attention`` with
   ``text_first``; gather-KV all-gathers the image keys and values into
-  ``[text ‖ every image token]``.
+  ``[text ‖ every image token]``. Ring (``joint_ring_attention``) passes the image keys and
+  values around the CP group and folds in the text's; its partials merge by their log-sum-exp,
+  so ring matches one GPU to rounding, not bit for bit.
 - **Output.** The blocks' image rows are all-gathered before ``norm_out``, so ``norm_out`` and
   the 3072-to-64 ``proj_out`` run on every token, as on one GPU. On half of the rows cuBLAS may
   run that skinny projection as a split-K GEMM one GPU's does not use.
 - **Prompt padding.** The padding is trimmed as on one GPU (``_trim_text_padding``). Diffusers'
   joint key mask would cover only this rank's image rows, so each row's valid text length goes
-  to the attention instead, which masks a row whose prompt is shorter than the trimmed text.
+  to the attention instead, which masks a row whose prompt is shorter than the trimmed text
+  (ring: in its text partial).
 """
 
 from __future__ import annotations
@@ -35,6 +38,7 @@ from difflet.ops import (
     attention,
     gather_from_tensor_model_parallel_region_with_dim,
     get_cp_rank_spmd,
+    joint_ring_attention,
     joint_ulysses_attention,
     scatter_to_process_group_spmd,
 )
@@ -70,12 +74,29 @@ class _ContextParallelAttnProcessor(_QwenImageTrainiumAttnProcessor):
         constmax_ok: bool = True,
     ) -> torch.Tensor:
         """``[B, S, H, d]`` in (this rank's image rows, the whole text), ``[B, S_txt +
-        S_img/cp, H, d]`` out in ``[text ‖ image]`` order. ``cp_mode`` is ``ulysses`` or
-        ``gather_kv`` (the model's spec refuses the others)."""
+        S_img/cp, H, d]`` out in ``[text ‖ image]`` order. ``cp_mode`` is ``ulysses``, ``ring``
+        or ``gather_kv``."""
         del cm, constmax_ok  # the neuron backend's const-max attention
         scale = 1.0 / math.sqrt(txt_query.shape[-1])
         # A host tensor, so no device sync: mask only a row shorter than the trimmed text.
         padded = bool((text_valid_len < txt_query.shape[1]).any())
+        if self.cp_mode == "ring":
+            out = joint_ring_attention(
+                *(
+                    t.transpose(1, 2)
+                    for t in (
+                        torch.cat([txt_query, img_query], dim=1),
+                        img_key,
+                        img_value,
+                        txt_key,
+                        txt_value,
+                    )
+                ),
+                scale=scale,
+                text_valid_len=text_valid_len if padded else None,
+                text_first=True,
+            )
+            return out.transpose(1, 2)
         if self.cp_mode == "ulysses":
             img_out, txt_out = joint_ulysses_attention(
                 *(

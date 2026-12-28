@@ -22,8 +22,10 @@ Context parallelism (``config.cp_degree > 1``): each process carries one contigu
 the video tokens, with its rotary rows, through the blocks; the text context stays whole on
 every process. The joint attention attends the whole sequence across the CP group, by Ulysses
 (``joint_ulysses_attention``) or by all-gathering the video keys and values (``gather_kv``),
-with the same kernel choice as one GPU. The blocks' output is all-gathered before the output
-norm, so ``norm_out`` and ``proj_out`` see every token, as on one GPU.
+with the same kernel choice as one GPU, or by ring (``joint_ring_attention``), which passes the
+video keys and values around the CP group and folds in the context's, matching one GPU to
+rounding. The blocks' output is all-gathered before the output norm, so ``norm_out`` and
+``proj_out`` see every token, as on one GPU.
 
 At ``tp_degree`` > 1 the 54 dual-stream blocks are sharded over the tensor-parallel group as
 Trainium's HunyuanVideo 1.5 shards them: Q/K/V column-parallel (each rank keeps whole heads),
@@ -67,6 +69,7 @@ from difflet.ops import (
     gather_from_sequence_parallel_region,
     gather_from_tensor_model_parallel_region_with_dim,
     get_cp_group,
+    joint_ring_attention,
     joint_ulysses_attention,
     reduce_scatter_to_sequence_parallel_region,
     scatter_to_sequence_parallel_region,
@@ -200,7 +203,18 @@ def _context_parallel_attention(query, key, value, *, video: int, scale: float, 
     ``joint_ulysses_attention``; ``gather_kv`` all-gathers the video keys and values over the
     CP group and attends this rank's queries to ``[every video token | context]``. Either way
     each query sees the keys one GPU's ``[video | context]`` attention sees, in the same order.
+    ``ring`` hands every query row, the video keys and values and the context's to
+    ``joint_ring_attention``; the context holds only valid tokens (the callers trim it), so no
+    mask goes with it.
     """
+    if mode == "ring":
+        out = joint_ring_attention(
+            query.transpose(1, 2),
+            *(t[:, :video].transpose(1, 2) for t in (key, value)),
+            *(t[:, video:].transpose(1, 2) for t in (key, value)),
+            scale=scale,
+        )
+        return out.transpose(1, 2)
     if mode == "ulysses":
         streams = [
             (t[:, :video].transpose(1, 2), t[:, video:].transpose(1, 2))

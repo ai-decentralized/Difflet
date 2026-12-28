@@ -35,11 +35,11 @@ Statuses: **PASS** (ran end to end) / **LIMIT** (works with a documented constra
 | `serve --dp-degree 2` | PASS | PASS on 2 × A100 | PASS on 2 × H200, frames bit-identical, 1.97× | PASS on 2 × H200, frames bit-identical, 1.99× |
 | `--cfg-parallel` (2 GPUs) | N/A: one pass per step | N/A: guidance-distilled | PASS, bit-identical | PASS, bit-identical |
 | `--dp` × `--cfg-parallel` | N/A | N/A | NOT MEASURED (needs 4 GPUs) | NOT MEASURED |
-| `--cp-degree 2`, ulysses / gather_kv | PASS, bit-identical, 1.27× (gather_kv) at 1024×1024 | N/A: refused | PASS, bit-identical, 1.83× at 81 frames | PASS, bit-identical, 1.83× at 81 frames |
-| `--cp-degree 2 --cp-mode ring` | N/A: refused | N/A: refused | PASS, within the noise floor, 1.89× at 81 frames | LIMIT: 9 frames seed 1 0.2 dB under one GPU's attention-kernel floor; 1.89× at 81 frames |
+| `--cp-degree 2`, ulysses / gather_kv | PASS, bit-identical, 1.27× (gather_kv) at 1024×1024 | PASS, bit-identical, 1.24× (gather_kv) at 1024×1024 | PASS, bit-identical, 1.83× at 81 frames | PASS, bit-identical, 1.83× at 81 frames |
+| `--cp-degree 2 --cp-mode ring` | LIMIT: not bit-identical; seeds 0 and 1 of 12 under one GPU's memory-efficient-kernel distance, above its cuDNN one; 1.32× at 1024×1024 | LIMIT: not bit-identical; 5 of 12 seeds 0.2–1.2 dB under one GPU's attention-kernel distances, the 12-seed mean above both; 1.35× at 1024×1024 | PASS, within the noise floor, 1.89× at 81 frames | LIMIT: 9 frames seed 1 0.2 dB under one GPU's attention-kernel floor; 1.89× at 81 frames |
 | CP × `--cfg-parallel` | N/A: refused | N/A: refused | N/A: refused | N/A: refused |
 | TP, `--sp` | PASS on 2 GPUs (DiT forward gated) | PASS on 2 GPUs (and 4) | PASS on 2 GPUs, TP2 and TP2 with SP bit-identical, 1.38× at 81 frames | PASS on 2 GPUs at 9 frames |
-| TP × `--cfg-parallel` or `--cp-degree` | N/A: refused | N/A | N/A: refused | N/A: refused |
+| TP × `--cfg-parallel` or `--cp-degree` | N/A: refused | N/A: refused | N/A: refused | N/A: refused |
 
 Wan 2.1 (`Wan-AI/Wan2.1-T2V-14B-Diffusers`) runs Wan 2.2's application with its one transformer
 and Wan 2.2's spec defaults (40 steps, guidance 4.0); every Wan 2.1 number here uses its model
@@ -350,6 +350,35 @@ compiled TP2 lands 23.5 and 23.9 dB from compiled one GPU, where one GPU's compi
 are themselves 24.9 and 15.1 dB apart, and under compile TP2 with SP is not bit-identical to TP2
 (Inductor generates kernels per shape).
 
+## Fixed-cadence TeaCache for HunyuanVideo 1.5
+
+`difflet run --teacache-cadence N` for HunyuanVideo 1.5 on four RTX PRO 6000 Server Edition cards
+in `--tp-degree 2 --cfg-parallel`, the layout Trainium recommends for this model: 320×512×61, 50
+steps, guidance 6, torch 2.11.0+cu128, eager unless noted. Each pair ran one after the other with
+the same prompt, seed and settings, `--teacache-cadence 2` against no cache. Inside
+`[5, steps − 5)` every N-th step reuses each guidance branch's last full prediction plus its
+residual instead of running the DiT, so cadence 2 runs 30 of 50 steps, as on Trainium.
+
+| 320×512×61, no cache → cadence 2 | Full / skipped | Denoise | Per full step | Peak allocated per card | Latents cosine, seeds 42 / 0 / 1 |
+|---|---|---|---|---|---|
+| Eager, seeds 42, 0, 1 | 30 / 20 | 17.67–17.84 → 10.60–10.79 s, 0.600–0.605× (0.600× expected) | 1.000× | 30.76 GiB both | 0.894 / 0.961 / 0.974 |
+| Eager, from Trainium native's initial noise | 30 / 20 | 0.599–0.602× | 0.999–1.000× | 30.76 GiB both | 0.935 / 0.981 / 0.983 |
+| `--torch-compile`, seed 42 | 30 / 20 | 17.64 → 10.60 s, 0.601× | 1.003× | 30.73 GiB both | 0.886 |
+
+Every GPU skipped steps 6–44 (even) in every request and printed the same `[teacache] stats`
+counts. The denoise loop shrinks with the steps that run, a full step costs what it did with no
+cache, and the cache adds less than 1 MiB of memory. On Trainium, cadence 2 skips the same 20
+steps (−41% denoise).
+
+The CUDA generator draws different initial noise from Trainium's CPU generator for the same seed,
+so the second row starts from Trainium native's own noise (the fp32 CPU draw rounded to bf16,
+byte-identical to that run's). From there seed 42, with the prompt of Trainium's TeaCache run,
+lands at cosine 0.935 from the no-cache latents, between Trainium's 0.932 (native) and 0.939
+(AOT) in the [HunyuanVideo 1.5 Trainium evidence](hv15-aot-evidence.md#support-matrix). The
+[HunyuanVideo 1.5 guide](hunyuanvideo15-cuda.md#fixed-cadence-teacache) compares the per-branch
+cache with Trainium's cache of the guided prediction on the same GPUs and lists what was not run
+on GPUs.
+
 ## Tensor parallelism: LTX-2
 
 `difflet run --tp-degree 2` (and 4, and `--tp-degree 2 --cfg-parallel`) on four RTX PRO 6000s over
@@ -392,6 +421,52 @@ Six matched eager pairs measured 65.626 s versus 67.300 s for the unmodified Omn
 Diffusers adapter on a controlled common runtime. The modified compiled control is
 supplementary; an official compiled comparison remains unavailable. See the
 [HunyuanVideo CUDA guide](hunyuanvideo-cuda.md) for methodology and limits.
+
+## Fixed-cadence TeaCache for HunyuanVideo (original)
+
+`--teacache-cadence N` (`difflet run` and the Python API) on one RTX PRO 6000 Blackwell Server
+Edition 96 GB, torch 2.11.0 (CUDA 12.8), Diffusers 0.38.0, checkpoint revision
+`e8c2aaa66fe3742a32c11a6766aecbf07c56e773`, 320×512×61, 50 steps, guidance 6. Each pair ran one
+after the other on the same card with the same prompt, seed and settings, `--teacache-cadence 2`
+against no cache. Inside `[5, steps − 5)` every N-th step reuses the last full step's DiT output
+plus its last change instead of running the DiT, the schedule HunyuanVideo's Trainium loop runs.
+
+| 320×512×61, no cache → cadence 2 | Full / skipped | DiT time per request | Per full step | Peak memory |
+|---|---|---|---|---|
+| eager, seeds 0–3 and 42 | 30 / 20 | 67.4 → 40.4 s, 0.600× (0.600× expected) | 1347 ms, 1.000× | 47.49 GiB, +2 MiB |
+| `--torch-compile`, seed 42 | 30 / 20 | 62.4 → 37.4 s, 0.600× | 1247 ms, 1.000× | 47.49 GiB, +2 MiB |
+
+The DiT ran on exactly the scheduled steps in every request (6, 8, …, 44 skipped), and
+`[teacache] stats` printed 30 full / 20 skipped. A request takes 42.0 s instead of 69.0 s eager;
+a step costs what it did without the cache, and the two cached outputs add 2 MiB.
+
+| Seed | Final-latent cosine / rel-L1 | Video PSNR / mean abs per px |
+|---|---|---|
+| 0 | 0.99893 / 2.43e-2 | 31.3 dB / 0.0076 |
+| 1 | 0.99998 / 5.95e-3 | 45.2 dB / 0.0031 |
+| 2 | 0.99994 / 7.64e-3 | 46.1 dB / 0.0017 |
+| 3 | 0.99910 / 3.75e-2 | 34.6 dB / 0.0080 |
+| 42 (eager and compiled alike) | 0.99590 / 6.48e-2 | 28.8 dB / 0.0167 |
+| 42, from Trainium's initial noise | 0.99767 / 5.26e-2 | 27.8 dB / 0.0186 |
+
+Distances are against the no-cache run from the same seed, on frames in [0, 1]. How far the skipped
+steps move the video depends on the sample. On seed 0, with the tensor-parallel section's prompt, it
+lands 31.3 dB from the no-cache video, where diffusers against itself with its bf16 reduction flag
+flipped lands 37.0 dB apart (25.3–46.0 dB over seeds 0–7).
+
+Seed 42 uses the prompt of Trainium's report (`benchmark/trn2/hunyuan_video_neuron.md`), whose one
+cadence-2 row, on four NeuronCores, has final latents at cosine 0.99984 and rel-L1 1.51e-2 from its
+no-cache run. Started from the same initial noise (Trainium draws it on the CPU), CUDA lands at
+0.99767 and 5.26e-2, further from its no-cache run than Trainium on that sample. Both skip the same
+steps with the same extrapolation; the two chips' no-cache runs already differ in their bf16
+rounding, and Trainium reports only that one seed. On TPU, cadence 2 at 20 steps skipped 5 for
+0.75× at 36.9 dB and 0.0064 per px.
+
+`difflet run --teacache-cadence 2` printed the same counts and wrote its MP4. `--teacache-speedup`,
+`--teacache-calibration` and `--teacache-online-delta` are refused for HunyuanVideo on this backend
+with a message naming the flag, as are `--dp` with TeaCache and `serve --teacache-cadence` on GPUs.
+Not run on GPUs: `--tp-degree 2` (with or without `--sp`) and `--cp-degree 2` with the cache, which
+a two-process CPU test covers (every process skips the same steps and ends on equal latents).
 
 ## Data parallelism for HunyuanVideo 1.0/1.5, LTX-2 and MiniMax-H3
 
@@ -555,6 +630,120 @@ its own but hung the model's run. The forward's speedup grows with the shape: 1.
 928×1664, 1.56× (gather-KV) and 1.59× (Ulysses) at 2048×2048. For throughput rather than one
 image's latency, two replicas (`--dp 2`) use the two cards better.
 
+### Ring
+
+`--cp-mode ring` keeps each GPU's queries (the prompt and its half of the image) and attends them
+to its own image keys and values while handing them to the other GPU, then to the other GPU's; the
+prompt's keys and values, which both GPUs hold, join as one more partial on each. The partials
+merge in FP32 by their log-sum-exp. Each partial leaves SDPA's flash kernel in BF16 before the
+merge, so ring images are not bit-identical to one GPU's. The bar, as for Wan's ring: per seed,
+PSNR against one GPU at or above the documented 35 dB, or at or above one GPU's own distance from
+itself when its DiT runs SDPA's memory-efficient kernel instead of flash, or its GEMMs reduce in
+FP32; and one DiT forward no further from one GPU than those two. Same two cards, the controls on
+one of them; 1024×1024, 50 steps, the four prompts above cycled over seeds 0–11.
+
+| Seed | Ring vs one GPU | One GPU, memory-efficient kernel | One GPU, cuDNN kernel |
+|---|---|---|---|
+| 0 | 30.61 dB | 44.21 dB | 30.32 dB |
+| 1 | 30.42 dB | 31.01 dB | 30.12 dB |
+| 2 / 3 | 45.16 / 38.29 dB | 52.65 / 44.82 dB | 52.87 / 31.71 dB |
+| 4–11 | 39.53–52.72 dB | 36.62–52.92 dB | 40.46–52.15 dB |
+| Mean of 12 | 43.24 dB | 44.19 dB | 42.98 dB |
+
+Ten of twelve seeds pass. Seeds 0 and 1 are under 35 dB and under the memory-efficient kernel's
+distance, and above the cuDNN kernel's: one GPU's own image of seed 0 moves 30.3 dB with one kernel
+swap and 44.2 dB with the other, and ring lands with the first. FP32 GEMM reductions leave seeds 0
+and 1 unchanged on one GPU. One DiT forward (37 prompt tokens) differs from one GPU's by a relative
+L1 of 1.62 × 10⁻² at t = 0.95 and 2.31 × 10⁻³ at t = 0.4, against 1.80 × 10⁻² and 1.99 × 10⁻³ on
+the memory-efficient kernel and 1.83 × 10⁻² and 1.56 × 10⁻³ with FP32 reductions: 0.88× and 1.16×
+the larger of the two.
+
+| Shape, steps | One GPU | `--cp-mode ring` | `--cp-mode gather_kv` | `--cp-mode ulysses` |
+|---|---|---|---|---|
+| 1024×1024, 50 | 16.6 s | 12.6 s (1.32×) | 13.2 s (1.26×) | 14.1 s (1.18×) |
+
+Medians of three requests after a warm-up, the four columns one after another on the same two
+cards; Ulysses and gather-KV images were again bit-identical to one GPU's. Peak memory per card
+is one GPU's (60.0 GiB on one GPU, 60.1 GiB with ring). Ring with `--torch-compile` was not run on
+a GPU.
+
+## Context parallelism for FLUX.1-dev
+
+`difflet run --cp-degree 2 --cp-mode gather_kv` (or `ulysses`) runs one FLUX.1-dev image on two
+GPUs under `torchrun`. In the 19 double-stream blocks each GPU carries half of the image tokens
+(2048 of 4096 at 1024×1024) with the whole 512-token prompt; the 38 single-stream blocks split the
+joint `[text ‖ image]` sequence evenly (2304 tokens each), so no prompt row is computed twice. Both
+modes attend in one GPU's key order, and the rows are all-gathered before `norm_out`. Each card
+keeps the whole model. Eager, BF16, torch 2.11.0+cu128, checkpoint revision
+`3de623fc3c33e44ffbe2bad470d0f45bccf2eb21`, two RTX PRO 6000 Server Edition cards on PCIe Gen5
+with peer-to-peer access (no NVLink).
+
+Accuracy, against one GPU at the same seed (28 steps, guidance 3.5, seeds 0–3, four prompts, one
+asking for rendered text):
+
+- 1024×1024: every image pixel- and PNG-byte-identical in both modes (8 of 8 requests).
+- One DiT forward (timesteps 0.95 and 0.4): equal at double blocks 0, 1, 9 and 18, single blocks
+  0, 19 and 37 and at the output, in both modes. Running `norm_out` and `proj_out` on half of the
+  rows instead changes the output; FP32 GEMM reductions (Wan's CP setting) do not, in either mode.
+
+The first run was not bit-identical (37.9–41.6 dB against one GPU, the same in both modes). The
+projections from 12288 to 3072 features without a bias (the image stream's feed-forward output and
+the single blocks' `proj_out_mlp`) rounded differently: for that GEMM cuBLAS picks one kernel at
+one GPU's 4096 (or 4608) rows and another at a rank's 2048 (2304), and FP32 reductions do not change
+the choice. Through cuBLASLt's bias epilogue it picks one GPU's kernel at both, so on a CP rank
+those projections run with a zero bias. The text stream's projection, which runs on all 512 rows
+on every rank, keeps the bias-free call.
+
+| Shape, steps | One GPU | `--cp-mode gather_kv` | `--cp-mode ulysses` |
+|---|---|---|---|
+| 1024×1024, 28 | 8.9 s | 7.2 s (1.24×) | 7.4 s (1.20×) |
+| 1024×1024, 28, `--torch-compile` | 7.2 s | 6.1 s (1.18×) | 6.3 s (1.14×) |
+
+Each time is the median of three requests after a warm-up request. Compiled CP images are not
+bit-identical to one GPU's compiled images (each rank compiles its blocks for its share of the
+tokens): 41.0–44.4 dB.
+
+One DiT forward takes 303.1 ms on one GPU, 242.1 ms with gather-KV and 251.0 ms with Ulysses. Half
+of the rows take 64% of one GPU's GEMM time (118.7 of 184.3 ms); the kernel cuBLAS would choose at a
+rank's rows for the 12288-to-3072 projections is faster (107 ms of GEMM time in all, 230.5 ms per
+forward with gather-KV), but it does not give one GPU's result. NCCL moves about 14 GB/s each way between these cards, as for Qwen-Image.
+
+### Ring
+
+`--cp-mode ring` runs the double-stream blocks as Qwen-Image's ring does (each GPU's prompt and
+image queries attend its own image keys and values, then the other GPU's, with the prompt's as one
+more partial) and the single-stream blocks as a plain ring over the two halves of the joint
+sequence. The partials merge in FP32 by their log-sum-exp after leaving SDPA's flash kernel in
+BF16, so ring images are not bit-identical to one GPU's. The bar, as for Qwen-Image's ring: per
+seed, PSNR against one GPU at or above one GPU's own distance from itself on SDPA's
+memory-efficient kernel instead of flash, or with FP32 GEMM reductions (seeds 0–3); one DiT
+forward no further from one GPU than those two. Same two cards, the controls on one of them;
+1024×1024, 28 steps, guidance 3.5, the four prompts above cycled over seeds 0–11.
+
+| Seed | Ring vs one GPU | Memory-efficient kernel | cuDNN kernel | FP32 GEMM reductions |
+|---|---|---|---|---|
+| 0 | 39.17 dB | 41.21 dB | 40.97 dB | 40.34 dB |
+| 1 | 41.79 dB | 42.68 dB | 43.44 dB | 43.66 dB |
+| 4 / 5 / 6 | 46.41 / 40.10 / 38.54 dB | 46.84 / 41.81 / 38.75 dB | 46.97 / 41.30 / 43.31 dB | |
+| 2, 3, 7–11 | 39.87–46.59 dB | 33.25–47.56 dB | 31.70–41.70 dB | 38.38–39.53 dB (2, 3) |
+| Mean of 12 | 42.76 dB | 42.02 dB | 40.20 dB | |
+
+Seven of twelve seeds pass; seeds 0, 1, 4, 5 and 6 are 0.2–1.2 dB under the nearest control. Over
+the twelve seeds ring is closer to one GPU on average than either kernel swap, and its farthest
+image (38.5 dB) is closer than theirs (33.2 and 31.7 dB). One DiT forward differs from one GPU's by
+a relative L1 of 5.66 × 10⁻³ at t = 0.95 and 6.05 × 10⁻³ at t = 0.4, against 4.82 × 10⁻³ and
+5.29 × 10⁻³ on the memory-efficient kernel and 4.31 × 10⁻³ and 4.77 × 10⁻³ with FP32 reductions:
+1.17× and 1.14× the larger of the two. A ring partial rounds to BF16 once more than one attention
+call, and a double block merges three of them.
+
+| Shape, steps | One GPU | `--cp-mode ring` | `--cp-mode gather_kv` | `--cp-mode ulysses` |
+|---|---|---|---|---|
+| 1024×1024, 28 | 8.9 s | 6.6 s (1.35×) | 7.1 s (1.25×) | 7.4 s (1.20×) |
+
+Medians of three requests after a warm-up, the four columns one after another on the same two
+cards; Ulysses and gather-KV images were again bit-identical to one GPU's. Peak memory per card is
+one GPU's (37.5 GiB). Ring with `--torch-compile` was not run on a GPU.
+
 ## Fixed-cadence TeaCache for FLUX.1-dev
 
 This section covers `--teacache-cadence N` for FLUX.1-dev, through `difflet run` and the Python API.
@@ -676,3 +865,10 @@ compiled on reduced and larger workloads. Upstream default native compilation fa
 and is not a qualified performance baseline. Larger warm medians are 20.795/15.026 seconds
 for Difflet and 20.445/15.204 seconds for native. See the [LTX-2 guide](ltx2-cuda.md) for matched
 settings, cold/compile cost, memory, limitations and frontend versus model coverage.
+
+`--teacache-cadence 2` on one RTX PRO 6000 skips exactly the scheduled steps in both profiles,
+eager and compiled: 15 of 40 at 512x768x121 (0.625× transformer time, 43.4 s instead of 69.1 s
+per request) and 5 of 20 at 480x704x49 (0.750×, as on TPU), with the same time per call and
+memory. At the TPU A/B's setting the video lands 38.2 dB from the no-cache one (TPU: 37.9 dB); at
+40 steps and guidance 4 it lands 18.0-28.8 dB away, further than BF16 rounding moves it. See
+the [LTX-2 guide](ltx2-cuda.md#fixed-cadence-teacache).

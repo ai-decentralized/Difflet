@@ -201,6 +201,22 @@ def test_cfg_parallel_runs_one_branch_per_rank_under_torchrun(monkeypatch, tmp_p
     assert launches == [(2, ["-m", "difflet.cli.main", "generate", *flags])]
 
 
+def test_teacache_cadence_reaches_the_application(monkeypatch, tmp_path):
+    loads = []
+
+    def pipeline(*args, **kwargs):
+        loads.append(kwargs)
+        app = SimpleNamespace(generate=lambda prompt, **_: torch.zeros(1, 3, 9, 32, 32))
+        return SimpleNamespace(app=app, compiled_path="compiled")
+
+    monkeypatch.setattr(
+        "difflet.pipeline.difflet_pipeline.DiffletPipeline.from_pretrained", pipeline
+    )
+    flags = ("--prompt", "a cat", "--output", str(tmp_path / "v.pt"), "--teacache-cadence", "2")
+    _orchestrator(*flags).generate()
+    assert loads[0]["application_kwargs"] == {"teacache_cadence": 2}
+
+
 def test_ltx2_download_uses_registered_checkpoint_subset(monkeypatch):
     calls = []
     monkeypatch.setattr(

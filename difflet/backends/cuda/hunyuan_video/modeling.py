@@ -12,9 +12,10 @@ block of the video tokens, with its rotary rows, through the dual- and single-st
 blocks; the text stream and the key mask stay whole on every process. Each joint
 attention attends the whole sequence across the CP group, by Ulysses
 (``joint_ulysses_attention``) or by all-gathering the video keys and values
-(``gather_kv``), with the same keys in the same order as one GPU. The blocks' output is
-all-gathered before the output norm, so ``norm_out`` and ``proj_out`` see every token,
-as on one GPU.
+(``gather_kv``), with the same keys in the same order as one GPU, or by passing the video
+keys and values around the group (``ring``, ``joint_ring_attention``) and merging the
+partial attentions. The blocks' output is all-gathered before the output norm, so
+``norm_out`` and ``proj_out`` see every token, as on one GPU.
 """
 
 from __future__ import annotations
@@ -35,7 +36,11 @@ from difflet.models.hunyuan_video.modeling_hunyuan_video import (
     _flatten_attention_mask,
     _sp_unbias,
 )
-from difflet.backends.cuda.ops_impl.attention import attention, joint_ulysses_attention
+from difflet.backends.cuda.ops_impl.attention import (
+    attention,
+    joint_ring_attention,
+    joint_ulysses_attention,
+)
 from difflet.backends.cuda.ops_impl.collectives import (
     gather_from_sequence_parallel_region,
     gather_from_tensor_model_parallel_region_with_dim,
@@ -137,8 +142,24 @@ def context_parallel_attention(
     streams to ``joint_ulysses_attention`` with that count of valid keys; ``gather_kv``
     all-gathers the video keys and values over the CP group and attends this rank's queries to
     every key. Either way each query sees the keys one GPU's attention sees, in the same order.
-    Opaque to the compiler, so the collectives run outside the compiled blocks' graphs.
+    ``ring`` hands this rank's ``[video | text]`` queries to ``joint_ring_attention``, which
+    passes the video keys and values around the group and masks the text keys past the text's
+    valid count; its partials merge in FP32, so it rounds differently from one GPU's single
+    attention. Opaque to the compiler, so the collectives run outside the compiled blocks'
+    graphs.
     """
+    if mode == "ring":
+        video, text = latent_q.shape[1], context_k.shape[1]
+        out = joint_ring_attention(
+            torch.cat((latent_q, context_q), dim=1).transpose(1, 2),
+            latent_k.transpose(1, 2),
+            latent_v.transpose(1, 2),
+            context_k.transpose(1, 2),
+            context_v.transpose(1, 2),
+            scale=scale,
+            text_valid_len=(attention_mask[:, 0, 0, -text:] == 0).sum(dim=-1),
+        ).transpose(1, 2)
+        return out[:, :video], out[:, video:]
     if mode == "ulysses":
         keep = attention_mask[:, 0, 0] == 0
         q_img, q_txt, k_img, v_img, k_txt, v_txt = (
