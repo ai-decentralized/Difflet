@@ -479,6 +479,21 @@ def test_cp_kernel_is_refused_at_profile_resolution_where_it_does_not_apply(
         _cp_kernel_profile(model_id, cp_kernel, **options)
 
 
+@pytest.mark.parametrize("platform, model_id, attention, expect", [
+    ("trn2", HV, "const-max", "graph"),
+    ("trn2", WAN21, "const-max", "const-max"),
+    ("trn3", HV, "const-max", "const-max"),
+    ("trn2", WAN21, None, None),  # const-max kernel without const-max attention: mode default
+    (None, HV, "const-max", None),  # platform unknown: the mode default
+])
+def test_auto_is_recorded_as_the_kernel_it_resolves_to(on_neuron, monkeypatch, platform,
+                                                        model_id, attention, expect):
+    monkeypatch.setattr("difflet.serving.options.detected_platform", lambda: platform)
+    extra = {"attention": attention} if attention else {}
+    profile = _cp_kernel_profile(model_id, "auto", **extra)
+    assert profile.cp_kernel == expect
+
+
 def test_cp_kernel_is_refused_off_the_native_backend(monkeypatch):
     monkeypatch.setattr(model_registry, "current_backend", lambda: "trainium")
     monkeypatch.setattr("difflet.backends.registry.current_backend", lambda: "trainium")

@@ -28,7 +28,7 @@ CP_MODES: tuple[str, ...] = ("gather_kv", "ring", "ulysses")
 
 # ``--cp-kernel``: what runs the CP attention of a mode on the neuron backend. Single source of
 # truth for the CLI and serve parsers, like CP_MODES.
-CP_KERNELS: tuple[str, ...] = ("graph", "loop", "running-max", "const-max", "const-max-nosplit")
+CP_KERNELS: tuple[str, ...] = ("graph", "loop", "running-max", "const-max", "const-max-nosplit", "auto")
 # The switches the neuron attention module reads once, at its import. Repeated here as strings
 # because the CLI must not import a backend module; test_neuron_gather_kv_kernel.py pins them
 # to the module's names.
@@ -50,6 +50,56 @@ _CP_KERNEL_TABLE: dict[tuple[str, str], tuple[tuple[str, ...], frozenset[str] | 
     ("ring", "const-max"): ((), _JOINT_RING_MODELS | {"wan", "flux"}),
     ("ring", "const-max-nosplit"): (("DIFFLET_NEURON_JOINT_RING_TEXT_SPLIT",), _JOINT_RING_MODELS),
 }
+
+
+# ``--cp-kernel auto``: the measured choice per (platform, cp_mode, model type), DiT step of the
+# kernel against the graph path under --attention const-max at the same layout.
+#   trn2 (2026-12-28, NKI 0.8, two runs each): Wan 2.2 TP4xCP4 -0.9%, HunyuanVideo 1.5 TP4xCP2
+#   -0.4%, Qwen-Image TP4xCP4 -2.0%, HunyuanVideo TP4xCP4 +1.4% (the kernel slower).
+#   trn3 (CP-attention report, NKI 0.7): -2.7% to -6.1% for all four.
+# A combination without an entry keeps the mode's default (as without --cp-kernel).
+_CP_KERNEL_AUTO: dict[tuple[str, str, str], str] = {
+    ("trn2", "gather_kv", "wan"): "const-max",
+    ("trn2", "gather_kv", "hunyuan_video_15"): "const-max",
+    ("trn2", "gather_kv", "qwen_image"): "const-max",
+    ("trn2", "gather_kv", "hunyuan_video"): "graph",
+    ("trn3", "gather_kv", "wan"): "const-max",
+    ("trn3", "gather_kv", "hunyuan_video_15"): "const-max",
+    ("trn3", "gather_kv", "qwen_image"): "const-max",
+    ("trn3", "gather_kv", "hunyuan_video"): "const-max",
+}
+
+
+def resolve_cp_kernel_auto(
+    *, platform: str | None, model_type: str | None, cp_mode: str, cp_degree: int,
+    const_max: bool,
+) -> str | None:
+    """The kernel ``--cp-kernel auto`` stands for, or None: no CP (CP 1), no measured entry for
+    the platform, mode and model, or a const-max choice without ``--attention const-max`` (the
+    gather-KV kernel needs it). None keeps the mode's default switches, as without the flag."""
+    if cp_degree <= 1 or platform is None or model_type is None:
+        return None
+    kernel = _CP_KERNEL_AUTO.get((platform, cp_mode, model_type))
+    if kernel == "const-max" and cp_mode == "gather_kv" and not const_max:
+        return None
+    return kernel
+
+
+def detected_platform() -> str | None:
+    """``trn2``, ``trn3`` ...: the host's Neuron platform (``neuron-ls``; the planner's probe), or
+    None when it cannot be told (no Neuron tools and no torch_neuronx)."""
+    try:
+        from difflet.planner.hardware import detect_hardware
+
+        profile = detect_hardware()
+    except Exception:
+        return None
+    if profile.source.startswith("fallback") and profile.instance_type.endswith(".unknown"):
+        # The fallback names a platform only when torch_neuronx reported one.
+        from difflet.planner.hardware import _platform_target_via_torch
+
+        return _platform_target_via_torch()
+    return profile.platform_target or None
 
 
 def cp_kernel_switches(

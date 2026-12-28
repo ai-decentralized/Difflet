@@ -42,6 +42,9 @@ variants:
   C1t4x2c_E1: {args: {vae-cores: 1, attention: const-max, teacache-online-delta: 0.6, tp-degree: 4, cp-degree: 2, cp-mode: gather_kv, cfg-parallel: true}}
   C2t4x2c: {args: {vae-cores: 1, attention: const-max, teacache-cadence: 2, tp-degree: 4, cp-degree: 2, cp-mode: ring, cfg-parallel: true}}
   C2t4x2c_E1: {args: {vae-cores: 1, attention: const-max, teacache-online-delta: 0.6, tp-degree: 4, cp-degree: 2, cp-mode: ring, cfg-parallel: true}}
+  # Trn2 kernel-vs-graph A/B (2026-12-28): TP4 x CP2 on 2 devices, const-max, no TeaCache.
+  G42: {args: {vae-cores: 1, attention: const-max, tp-degree: 4, cp-degree: 2, cp-mode: gather_kv, cp-kernel: graph, steps: 20}}
+  K42: {args: {vae-cores: 1, attention: const-max, tp-degree: 4, cp-degree: 2, cp-mode: gather_kv, cp-kernel: const-max, steps: 20}}
 order: sequential
 repeats: 2
 quality_ref: none   # dump only; scored offline against the CPU fp32 reference and against A/B
