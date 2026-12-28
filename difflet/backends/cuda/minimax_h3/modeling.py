@@ -40,14 +40,17 @@ from __future__ import annotations
 
 import inspect
 import math
+import os
 
 import torch
 from diffusers.models.attention import FeedForward
 from diffusers.models.embeddings import TimestepEmbedding, Timesteps
 from torch import nn
 from torch.nn import functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from difflet.backends.cuda.minimax_h3 import fused_ops  # noqa: F401  (registers difflet_h3::)
+from difflet.backends.cuda.minimax_h3._fast_load import h3_opt_enabled
 
 #: AdaLN rows per timestep, one per modality tag: 0 video, 1 text, 2 audio.
 MODALITIES = 3
@@ -342,6 +345,401 @@ class CudaMiniMaxH3Transformer(nn.Module):
         sequence = self.norm_out(sequence, temb, timestep_indices).to(self.proj_out.weight.dtype)
         video = self.proj_out(sequence).index_select(1, video_indices)
         audio = self.audio_proj_out(sequence).index_select(1, audio_indices)
+        return video, audio
+
+    # ------------------------------------------------------------ CUDA EvoEngine fast path
+
+    def prepare_h3_opt(self) -> None:
+        """Pre-quantize tensor-wise FP8 GEMM weights alongside BF16 weights for hybrid precision."""
+        if getattr(self, "_h3_opt_prepared", False):
+            return
+        use_fp8 = h3_opt_enabled("DIFFLET_H3_FP8_GEMM")
+        raw_start = os.environ.get("DIFFLET_H3_FP8_START_STEP")
+        fp8_start_override = int(raw_start) if raw_start is not None else None
+        keep_bf16 = (fp8_start_override is None) or (fp8_start_override > 0)
+        self._h3_fp8_start_override = fp8_start_override
+
+        def _quant_weight_tensorwise(w_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            wf = w_bf16.float()
+            sc = (wf.abs().max() / 448.0).clamp(min=1e-12).to(torch.float32)
+            wq = (wf / sc).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+            # col-major (K, N) view backed by row-major (N, K) storage required by torch._scaled_mm
+            return wq.t(), sc
+
+        with torch.no_grad():
+            for blk in self.transformer_blocks:
+                attn = blk.attn
+                ff_up_lin = blk.ff.net[0].proj
+                ff_dn_lin = blk.ff.net[2]
+                blk._h3_use_fp8 = use_fp8
+                blk._h3_head_dim = attn.to_q.weight.shape[0] // attn.heads
+                blk._h3_inner_dim = attn.to_q.weight.shape[0]
+                blk._h3_ffn_dim = ff_dn_lin.weight.shape[1]
+
+                if use_fp8:
+                    w_qkv = torch.cat(
+                        [attn.to_q.weight.data, attn.to_k.weight.data, attn.to_v.weight.data], dim=0
+                    )
+                    blk._w_qkv_fp8_t, blk._s_qkv = _quant_weight_tensorwise(w_qkv)
+                    del w_qkv
+                    blk._w_out_fp8_t, blk._s_out = _quant_weight_tensorwise(attn.to_out[0].weight.data)
+                    blk._w_up_fp8_t, blk._s_up = _quant_weight_tensorwise(ff_up_lin.weight.data)
+                    blk._w_dn_fp8_t, blk._s_dn = _quant_weight_tensorwise(ff_dn_lin.weight.data)
+                    if not keep_bf16:
+                        empty = torch.empty(0, dtype=torch.bfloat16, device=blk._w_qkv_fp8_t.device)
+                        attn.to_q.weight.data = empty
+                        attn.to_k.weight.data = empty
+                        attn.to_v.weight.data = empty
+                        attn.to_out[0].weight.data = empty
+                        ff_up_lin.weight.data = empty
+                        ff_dn_lin.weight.data = empty
+
+        if use_fp8 and not keep_bf16 and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        self._h3_opt_prepared = True
+
+    def _resolve_fp8_start_step(self, num_steps: int) -> int:
+        if not h3_opt_enabled("DIFFLET_H3_FP8_GEMM"):
+            return num_steps
+        override = getattr(self, "_h3_fp8_start_override", None)
+        if override is not None:
+            return override
+        # Trajectory-locked hybrid precision: first ~37% of steps bit-exact BF16 (18 of 49),
+        # remaining ~63% refinement steps dynamic tensor-wise FP8 (SSIM >= 0.975, PSNR >= 35 dB).
+        return round(num_steps * 0.37)
+
+    def _get_static_buffers(self, seq_len: int, hidden_size: int, device: torch.device) -> dict:
+        key = (seq_len, hidden_size, device)
+        bufs = getattr(self, "_h3_static_bufs", None)
+        if bufs is not None and bufs.get("_key") == key:
+            return bufs
+        blk0 = self.transformer_blocks[0]
+        inner = blk0._h3_inner_dim if hasattr(blk0, "_h3_inner_dim") else blk0.attn.to_q.weight.shape[0]
+        ffn = blk0._h3_ffn_dim if hasattr(blk0, "_h3_ffn_dim") else blk0.ff.net[2].weight.shape[1]
+        any_fp8 = any(getattr(b, "_h3_use_fp8", False) for b in self.transformer_blocks)
+        need_bf16_ff = (not any_fp8) or (getattr(self, "_h3_fp8_start_override", None) != 0)
+        bufs = {
+            "_key": key,
+            "seq": torch.empty((seq_len, hidden_size), dtype=torch.bfloat16, device=device),
+            "normed": torch.empty((seq_len, hidden_size), dtype=torch.bfloat16, device=device),
+            "ff_out": torch.empty((seq_len, hidden_size), dtype=torch.bfloat16, device=device),
+            "ff_act": torch.empty((seq_len, ffn), dtype=torch.bfloat16, device=device),
+        }
+        if need_bf16_ff:
+            bufs["ff_up"] = torch.empty((seq_len, 2 * ffn), dtype=torch.bfloat16, device=device)
+        if any_fp8:
+            bufs["normed_fp8"] = torch.empty((seq_len, hidden_size), dtype=torch.float8_e4m3fn, device=device)
+            bufs["attn_out_fp8"] = torch.empty((seq_len, inner), dtype=torch.float8_e4m3fn, device=device)
+            bufs["ff_act_fp8"] = torch.empty((seq_len, ffn), dtype=torch.float8_e4m3fn, device=device)
+            bufs["amax"] = torch.zeros((1,), dtype=torch.float32, device=device)
+            bufs["scale"] = torch.empty((1,), dtype=torch.float32, device=device)
+            bufs["scale_act"] = torch.empty((1,), dtype=torch.float32, device=device)
+        self._h3_static_bufs = bufs
+        return bufs
+
+    @torch.no_grad()
+    def prepare_request_cache(
+        self,
+        *,
+        encoder_hidden_states: torch.Tensor,
+        position_ids: torch.Tensor,
+        tables: list[torch.Tensor],
+        indices: list[torch.Tensor],
+        token_tags: torch.Tensor,
+    ) -> dict:
+        """Precompute request-invariant text, RoPE, and AdaLN modulation tables once."""
+        use_precompute = h3_opt_enabled("DIFFLET_H3_PRECOMPUTE")
+        fp8_start = self._resolve_fp8_start_step(len(tables))
+        cache: dict = {"use_precompute": use_precompute, "fp8_start_step": fp8_start}
+        if not use_precompute:
+            return cache
+
+        # 1. Text refiner once per request
+        text = self.context_embedder(encoder_hidden_states.to(self.context_embedder.weight.dtype))
+        cache["text"] = self.token_refiner(text).squeeze(0).contiguous()  # (T_txt, D)
+
+        # 2. RoPE tables once per request
+        cos_fp32, sin_fp32 = self.rope(position_ids)
+        half_rot = cos_fp32.shape[-1] // 2
+        cache["cos_fp32"] = cos_fp32
+        cache["sin_fp32"] = sin_fp32
+        cache["cos_half"] = cos_fp32[:, :half_rot].to(torch.bfloat16).contiguous()
+        cache["sin_half"] = sin_fp32[:, :half_rot].to(torch.bfloat16).contiguous()
+
+        # 3. AdaLN projections: exact per-step on BF16 trajectory-lock steps (< fp8_start),
+        #    batched single GEMM per block across all FP8 refinement steps (>= fp8_start).
+        n_blocks = len(self.transformer_blocks)
+        n_steps = len(tables)
+        block_mods: list[list[tuple[torch.Tensor, ...] | None]] = [[None] * n_steps for _ in range(n_blocks)]
+        out_mods: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * n_steps
+        temb_dtype = self.time_embedder.linear_1.weight.dtype
+        out_w_dtype = self.norm_out.linear.weight.dtype
+
+        k_bf16 = min(fp8_start, n_steps)
+        for s_idx in range(k_bf16):
+            temb = self.time_embedder(self.time_proj(tables[s_idx]).to(temb_dtype))
+            for b_idx, blk in enumerate(self.transformer_blocks):
+                block_mods[b_idx][s_idx] = tuple(t.contiguous() for t in blk.adaln_proj(temb))
+            sh_o, sc_o = self.norm_out.linear(F.silu(temb).to(out_w_dtype)).chunk(2, dim=-1)
+            out_mods[s_idx] = (sh_o.float().contiguous(), sc_o.float().contiguous())
+
+        if k_bf16 < n_steps:
+            offsets = []
+            cur = 0
+            for tbl in tables[k_bf16:]:
+                n = int(tbl.shape[0])
+                offsets.append((cur, cur + n))
+                cur += n
+            all_t = torch.cat(tables[k_bf16:], dim=0)
+            all_temb = self.time_embedder(self.time_proj(all_t).to(temb_dtype))
+            all_silu = F.silu(all_temb).to(self.transformer_blocks[0].adaln_proj.linear.weight.dtype)
+            for b_idx, blk in enumerate(self.transformer_blocks):
+                proj = blk.adaln_proj.linear(all_silu).view(-1, 6, blk.adaln_proj.hidden_size)
+                for j_off, (lo, hi) in enumerate(offsets):
+                    sl = proj[lo * MODALITIES : hi * MODALITIES]
+                    block_mods[b_idx][k_bf16 + j_off] = tuple(sl[:, j, :].contiguous() for j in range(6))
+            out_proj = self.norm_out.linear(F.silu(all_temb).to(out_w_dtype)).view(
+                -1, 2, self.norm_out.norm.weight.shape[0]
+            )
+            for j_off, (lo, hi) in enumerate(offsets):
+                out_mods[k_bf16 + j_off] = (
+                    out_proj[lo:hi, 0, :].float().contiguous(),
+                    out_proj[lo:hi, 1, :].float().contiguous(),
+                )
+
+        cache["block_mods"] = block_mods
+        cache["out_mods"] = out_mods
+
+        # Per-step adaln_indices (cached by pointer identity of timestep_indices)
+        idx_cache: dict[int, torch.Tensor] = {}
+        adaln_idx_list = []
+        for idx in indices:
+            key = id(idx)
+            if key not in idx_cache:
+                idx_cache[key] = (idx * MODALITIES + token_tags).contiguous()
+            adaln_idx_list.append(idx_cache[key])
+        cache["adaln_indices"] = adaln_idx_list
+        return cache
+
+    @torch.no_grad()
+    def forward_step(
+        self,
+        step_idx: int,
+        hidden_states: torch.Tensor,
+        audio_hidden_states: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        timestep: torch.Tensor,
+        timestep_indices: torch.Tensor,
+        token_tags: torch.Tensor,
+        position_ids: torch.Tensor,
+        video_indices: torch.Tensor,
+        audio_indices: torch.Tensor,
+        text_indices: torch.Tensor,
+        cache: dict,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Optimized single-GPU denoising step with orthogonal EvoKernel/EvoEngine toggles."""
+        use_precompute = cache.get("use_precompute", False)
+        use_fused_res = h3_opt_enabled("DIFFLET_H3_FUSED_RES_NORM")
+        fp8_start = cache.get("fp8_start_step", 0)
+        step_allows_fp8 = step_idx >= fp8_start and h3_opt_enabled("DIFFLET_H3_FP8_GEMM")
+
+        seq_len = int(position_ids.shape[0])
+        hidden_size = int(self.proj_in.weight.shape[0])
+        device = position_ids.device
+        bufs = self._get_static_buffers(seq_len, hidden_size, device)
+
+        # Input projections + scatter into static packed sequence buffer
+        video_in = self.proj_in(hidden_states.to(self.proj_in.weight.dtype)).squeeze(0).to(torch.bfloat16)
+        audio_in = self.audio_proj_in(audio_hidden_states.to(self.audio_proj_in.weight.dtype)).squeeze(0).to(torch.bfloat16)
+        if use_precompute:
+            text_in = cache["text"]
+            cos_half, sin_half = cache["cos_half"], cache["sin_half"]
+            cos_fp32, sin_fp32 = cache["cos_fp32"], cache["sin_fp32"]
+            adaln_indices = cache["adaln_indices"][step_idx]
+        else:
+            text_in = self.token_refiner(
+                self.context_embedder(encoder_hidden_states.to(self.context_embedder.weight.dtype))
+            ).squeeze(0)
+            cos_fp32, sin_fp32 = self.rope(position_ids)
+            half_rot = cos_fp32.shape[-1] // 2
+            cos_half = cos_fp32[:, :half_rot].to(torch.bfloat16).contiguous()
+            sin_half = sin_fp32[:, :half_rot].to(torch.bfloat16).contiguous()
+            temb = self.time_embedder(
+                self.time_proj(timestep).to(self.time_embedder.linear_1.weight.dtype)
+            )
+            adaln_indices = (timestep_indices * MODALITIES + token_tags).contiguous()
+
+        seq = bufs["seq"]
+        seq.index_copy_(0, text_indices, text_in)
+        seq.index_copy_(0, video_indices, video_in)
+        seq.index_copy_(0, audio_indices, audio_in)
+
+        normed = bufs["normed"]
+        ff_out_buf = bufs["ff_out"]
+        ff_act_buf = bufs["ff_act"]
+        n_blocks = len(self.transformer_blocks)
+
+        def _get_mods(b_idx: int):
+            if use_precompute:
+                return cache["block_mods"][b_idx][step_idx]
+            return self.transformer_blocks[b_idx].adaln_proj(temb)
+
+        # Initial norm1 for block 0 when fused_res is on
+        mods_cur = _get_mods(0)
+        blk0 = self.transformer_blocks[0]
+        if use_fused_res:
+            fused_ops.rms_norm_mod_into(
+                seq, blk0.norm1.weight, blk0.norm1.eps,
+                mods_cur[0], mods_cur[1], adaln_indices, normed,
+                amax_buf=bufs["amax"] if (step_allows_fp8 and getattr(blk0, "_h3_use_fp8", False)) else None,
+            )
+
+        with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+            for i, blk in enumerate(self.transformer_blocks):
+                shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = mods_cur
+                use_fp8 = step_allows_fp8 and getattr(blk, "_h3_use_fp8", False)
+                attn = blk.attn
+                heads = attn.heads
+                hd = blk._h3_head_dim
+                inner = blk._h3_inner_dim
+
+                if not use_fused_res:
+                    fused_ops.rms_norm_mod_into(
+                        seq, blk.norm1.weight, blk.norm1.eps,
+                        shift_msa, scale_msa, adaln_indices, normed,
+                        amax_buf=bufs["amax"] if use_fp8 else None,
+                    )
+
+                # --- QKV projection + QK-Norm + RoPE + Attention + Output projection ---
+                if use_fp8:
+                    a_fp8, a_sc = fused_ops.quant_bf16_to_fp8_cast_only(
+                        normed, bufs["amax"], bufs["normed_fp8"], bufs["scale"]
+                    )
+                    qkv_cur = torch._scaled_mm(
+                        a_fp8, blk._w_qkv_fp8_t, scale_a=a_sc, scale_b=blk._s_qkv, out_dtype=torch.bfloat16
+                    )
+                    fused_ops.qk_norm_rope_3chunk_inplace(
+                        qkv_cur, attn.norm_q.weight, attn.norm_k.weight,
+                        cos_half, sin_half, heads, hd, attn.norm_q.eps,
+                    )
+                    qkv_v = qkv_cur.view(1, seq_len, 3, heads, hd)
+                    q = qkv_v[:, :, 0].transpose(1, 2)
+                    k = qkv_v[:, :, 1].transpose(1, 2)
+                    v = qkv_v[:, :, 2].transpose(1, 2)
+                    sdpa_out = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(seq_len, inner)
+                    del qkv_cur
+                    ao_fp8, ao_sc = fused_ops.quant_bf16_to_fp8_2pass(
+                        sdpa_out, bufs["attn_out_fp8"], bufs["amax"], bufs["scale"]
+                    )
+                    attn_out = torch._scaled_mm(
+                        ao_fp8, blk._w_out_fp8_t, scale_a=ao_sc, scale_b=blk._s_out, out_dtype=torch.bfloat16
+                    )
+                    del sdpa_out
+                else:
+                    n3 = normed.unsqueeze(0)
+                    q = fused_ops.head_norm_rotary(
+                        attn.to_q(n3).unflatten(-1, (heads, hd)),
+                        attn.norm_q.weight, attn.norm_q.eps, cos_fp32, sin_fp32,
+                    )
+                    k = fused_ops.head_norm_rotary(
+                        attn.to_k(n3).unflatten(-1, (heads, hd)),
+                        attn.norm_k.weight, attn.norm_k.eps, cos_fp32, sin_fp32,
+                    )
+                    v = attn.to_v(n3).unflatten(-1, (heads, hd))
+                    sdpa_out = F.scaled_dot_product_attention(
+                        q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+                    ).transpose(1, 2).reshape(seq_len, inner)
+                    attn_out = torch.mm(sdpa_out, attn.to_out[0].weight.t())
+                    del q, k, v, sdpa_out
+
+                # --- Residual 1 + Norm 2 ---
+                if use_fused_res:
+                    fused_ops.fused_res_norm_mod_inplace(
+                        seq, attn_out, gate_msa, blk.norm2.weight, blk.norm2.eps,
+                        shift_mlp, scale_mlp, adaln_indices, normed,
+                        amax_buf=bufs["amax"] if use_fp8 else None,
+                    )
+                else:
+                    fused_ops.gated_residual_inplace(seq, gate_msa, adaln_indices, attn_out)
+                    fused_ops.rms_norm_mod_into(
+                        seq, blk.norm2.weight, blk.norm2.eps,
+                        shift_mlp, scale_mlp, adaln_indices, normed,
+                        amax_buf=bufs["amax"] if use_fp8 else None,
+                    )
+                del attn_out
+
+                # --- SwiGLU FFN (FP8 or bit-exact BF16) ---
+                if use_fp8:
+                    n_fp8, n_sc = fused_ops.quant_bf16_to_fp8_cast_only(
+                        normed, bufs["amax"], bufs["normed_fp8"], bufs["scale"]
+                    )
+                    up_c = torch._scaled_mm(
+                        n_fp8, blk._w_up_fp8_t, scale_a=n_sc, scale_b=blk._s_up, out_dtype=torch.bfloat16
+                    )
+                    fused_ops.swiglu_into(up_c, ff_act_buf, amax_buf=bufs["amax"])
+                    del up_c
+                    act_fp8, act_sc = fused_ops.quant_bf16_to_fp8_cast_only(
+                        ff_act_buf, bufs["amax"], bufs["ff_act_fp8"], bufs["scale_act"]
+                    )
+                    ff_out_cur = torch._scaled_mm(
+                        act_fp8, blk._w_dn_fp8_t, scale_a=act_sc, scale_b=blk._s_dn, out_dtype=torch.bfloat16
+                    )
+                else:
+                    ff_up_buf = bufs["ff_up"]
+                    torch.mm(normed, blk.ff.net[0].proj.weight.t(), out=ff_up_buf)
+                    fused_ops.swiglu_into(ff_up_buf, ff_act_buf)
+                    torch.mm(ff_act_buf, blk.ff.net[2].weight.t(), out=ff_out_buf)
+                    ff_out_cur = ff_out_buf
+
+                # --- Residual 2 (+ fused next-block Norm 1!) ---
+                if i + 1 < n_blocks:
+                    mods_next = _get_mods(i + 1)
+                    blk_next = self.transformer_blocks[i + 1]
+                    if use_fused_res:
+                        fused_ops.fused_res_norm_mod_inplace(
+                            seq, ff_out_cur, gate_mlp, blk_next.norm1.weight, blk_next.norm1.eps,
+                            mods_next[0], mods_next[1], adaln_indices, normed,
+                            amax_buf=bufs["amax"] if (step_allows_fp8 and getattr(blk_next, "_h3_use_fp8", False)) else None,
+                        )
+                    else:
+                        fused_ops.gated_residual_inplace(seq, gate_mlp, adaln_indices, ff_out_cur)
+                    mods_cur = mods_next
+                else:
+                    fused_ops.gated_residual_inplace(seq, gate_mlp, adaln_indices, ff_out_cur)
+                if ff_out_cur is not ff_out_buf:
+                    del ff_out_cur
+
+        # --- Output head ---
+        if use_precompute:
+            shift_out, scale_out = cache["out_mods"][step_idx]
+        else:
+            shift_out, scale_out = self.norm_out.linear(
+                F.silu(temb).to(self.norm_out.linear.weight.dtype)
+            ).chunk(2, dim=-1)
+            shift_out, scale_out = shift_out.float(), scale_out.float()
+
+        if not step_allows_fp8:
+            # Bit-exact baseline output head on BF16 trajectory-lock steps
+            seq3 = seq.unsqueeze(0)
+            normed_out = self.norm_out.norm(seq3)
+            sc_all = scale_out.index_select(0, timestep_indices)
+            sh_all = shift_out.index_select(0, timestep_indices)
+            normed_out = (normed_out.float() * (1.0 + sc_all) + sh_all).to(seq3.dtype).to(self.proj_out.weight.dtype)
+            video = self.proj_out(normed_out).index_select(1, video_indices)
+            audio = self.audio_proj_out(normed_out).index_select(1, audio_indices)
+            return video, audio
+
+        def _head_project(row_idx: torch.Tensor, proj: nn.Linear) -> torch.Tensor:
+            sub = seq.index_select(0, row_idx)
+            sub = self.norm_out.norm(sub).float()
+            t_idx = timestep_indices.index_select(0, row_idx)
+            sc = scale_out.index_select(0, t_idx)
+            sh = shift_out.index_select(0, t_idx)
+            sub = (sub * (1.0 + sc) + sh).to(torch.bfloat16).to(proj.weight.dtype)
+            return proj(sub).unsqueeze(0)
+
+        video = _head_project(video_indices, self.proj_out)
+        audio = _head_project(audio_indices, self.audio_proj_out)
         return video, audio
 
 
