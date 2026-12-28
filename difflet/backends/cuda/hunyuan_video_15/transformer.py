@@ -100,19 +100,61 @@ class CudaHunyuanVideo15TransformerApplication(GpuComponent):
         return state
 
     def apply_load_time_swaps(self, module):
-        # On the device and before compile: one QKV GEMM per stream for the joint attention
-        # path (weights become views; memory and keys unchanged). Eager only: the joint path
-        # trims the context to its valid tokens, so static-shape compiled blocks would
-        # recompile per prompt length; they keep the prefix path, one graph for every length.
+        from difflet.backends.cuda.hunyuan_video_15.fused_adaln import (
+            install_fast_runner,
+            opt_enabled,
+        )
         from difflet.backends.cuda.hunyuan_video_15.modeling import joint_attention_supported
 
+        mode_label = "compiled" if self.torch_compile else "eager"
         attn = module.transformer_blocks[0].attn
-        if not self.torch_compile and joint_attention_supported(
+        if not opt_enabled():
+            if not self.torch_compile and joint_attention_supported(
+                attn.to_q.weight, attn.norm_q.weight.shape[0]
+            ):
+                module.pack_attention_projections()
+            print(
+                f"[difflet hv15 candidate] load mode={mode_label} opt=False",
+                flush=True,
+            )
+            return
+
+        packed_joint = False
+        if joint_attention_supported(
             attn.to_q.weight, attn.norm_q.weight.shape[0]
         ):
             module.pack_attention_projections()
+            packed_joint = True
+            orig_ready = module._joint_attention_ready
+            seen_joint = [False]
+
+            def _tracked_joint_ready(hidden_states):
+                ready = orig_ready(hidden_states)
+                if ready and not seen_joint[0]:
+                    seen_joint[0] = True
+                    print(
+                        f"[difflet hv15 candidate] runtime_hit joint_attention=True "
+                        f"mode={mode_label} video_tokens={hidden_states.shape[1]}",
+                        flush=True,
+                    )
+                return ready
+
+            module._joint_attention_ready = _tracked_joint_ready
+
+        runner = install_fast_runner(module, mode_label=mode_label) if packed_joint else None
+        fused_adaln_blocks = len(module.transformer_blocks) if runner is not None else 0
+        print(
+            f"[difflet hv15 candidate] load mode={mode_label} opt=True "
+            f"packed_joint_qkv={packed_joint} fused_adaln_blocks={fused_adaln_blocks} "
+            f"fused_gelu={bool(runner and runner.use_fused_gelu)} "
+            f"mod_table={bool(runner and runner.use_mod_table)} "
+            f"cudagraph={bool(runner and runner.use_cudagraph)}",
+            flush=True,
+        )
 
     def repeated_blocks(self, module):
+        if getattr(module, "_fast_runner", None) is not None:
+            return []
         return [module.transformer_blocks]
 
     def get_example_inputs(self):
