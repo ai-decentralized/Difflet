@@ -11,18 +11,22 @@ across it.
 
 ``FluxDiTAdapter`` gives the application the call signature ``FluxPipeline`` uses for
 its transformer (ids instead of a rope tensor, optional guidance, ``return_dict``),
-doing on the host what Trainium's ``ModelWrapperFluxBackbone.forward`` does.
+doing on the host what Trainium's ``ModelWrapperFluxBackbone.forward`` does. With a
+``CadenceTeaCache`` (``difflet/backends/gpu/teacache.py``) it also skips the DiT on the
+cadence's steps.
 """
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from functools import partial
 
 import torch
 from diffusers.models.modeling_outputs import Transformer2DModelOutput
 
 from difflet.backends._torch_megatron.checkpoint import build_weight_map
 from difflet.backends.gpu.application import GpuComponent
+from difflet.backends.gpu.teacache import CadenceTeaCache
 from difflet.layers.embeddings import FluxPosEmbed
 from difflet.models.flux.dit_config import FluxDiTConfig
 from difflet.pipeline.parallel_mesh import MeshSpec
@@ -145,11 +149,17 @@ class FluxDiTAdapter(torch.nn.Module):
     enters ``cache_context(name)``, and calls the transformer with ``txt_ids``/``img_ids``;
     the Difflet DiT takes the stacked ``(S, head_dim, 2)`` rope instead, computed here
     with ``FluxPosEmbed`` and cast to the model dtype (as the Trainium wrapper does).
+
+    ``teacache`` (``--teacache-cadence``) runs each call through the cadence: on a skipped step
+    the DiT does not run and the call returns the cached extrapolation.
     """
 
-    def __init__(self, app: CudaFluxTransformerApplication):
+    def __init__(
+        self, app: CudaFluxTransformerApplication, teacache: CadenceTeaCache | None = None
+    ):
         super().__init__()
         self.app = app
+        self.teacache = teacache
         self.config = app.dit_config
         self.dtype = app.dit_config.torch_dtype
         self.pos_embed = FluxPosEmbed(theta=ROPE_THETA, axes_dim=self.config.axes_dims_rope)
@@ -164,9 +174,10 @@ class FluxDiTAdapter(torch.nn.Module):
 
     @contextmanager
     def cache_context(self, name: str):
-        """FluxPipeline enters this around each forward; nothing is cached across it here."""
-        del name
-        yield
+        """FluxPipeline enters this around each forward. Its name is the TeaCache branch whose
+        cache the forward uses; without TeaCache nothing is cached across it."""
+        with nullcontext() if self.teacache is None else self.teacache.branch(name):
+            yield
 
     def rotary_embedding(self, txt_ids: torch.Tensor, img_ids: torch.Tensor) -> torch.Tensor:
         """The DiT's ``image_rotary_emb`` for these ids, cached per ids shape."""
@@ -204,6 +215,31 @@ class FluxDiTAdapter(torch.nn.Module):
         **ignored,
     ):
         del joint_attention_kwargs, ignored
+        dit = partial(
+            self._dit,
+            hidden_states,
+            encoder_hidden_states,
+            pooled_projections,
+            timestep,
+            img_ids,
+            txt_ids,
+            guidance,
+        )
+        out = dit() if self.teacache is None else self.teacache(dit)
+        if not return_dict:
+            return (out,)
+        return Transformer2DModelOutput(sample=out)
+
+    def _dit(
+        self,
+        hidden_states,
+        encoder_hidden_states,
+        pooled_projections,
+        timestep,
+        img_ids,
+        txt_ids,
+        guidance,
+    ):
         device = self.app.device
         if guidance is None:
             guidance = torch.tensor([], dtype=self.dtype, device=device)
@@ -211,7 +247,7 @@ class FluxDiTAdapter(torch.nn.Module):
             guidance = torch.tensor([guidance], dtype=self.dtype, device=device)
         else:
             guidance = guidance.to(self.dtype)
-        out = self.app(
+        return self.app(
             hidden_states,
             encoder_hidden_states,
             pooled_projections,
@@ -219,9 +255,6 @@ class FluxDiTAdapter(torch.nn.Module):
             guidance,
             self.rotary_embedding(txt_ids, img_ids),
         )
-        if not return_dict:
-            return (out,)
-        return Transformer2DModelOutput(sample=out)
 
 
 __all__ = ["CudaFluxTransformerApplication", "FluxDiTAdapter", "TEXT_SEQ_LEN"]

@@ -6,10 +6,19 @@ CLIP, T5, the scheduler, the DiT and the VAE on one device. Only the DiT is Diff
 
 ``__call__`` accepts a ``FluxDiTInputBundle`` or the six DiT tensors as keywords (parity
 scripts), and ``prompt=`` for the whole text-to-image path.
+
+**TeaCache.** ``teacache_cadence`` (``--teacache-cadence N``) is the probe-free fixed cadence
+of the Trainium and TPU loops: inside ``[warmup, steps - cooldown)`` every N-th step reuses the
+last full step's prediction plus its residual instead of running the DiT. FluxPipeline's loop is
+stock diffusers, so the adapter does the skipping (``difflet/backends/gpu/teacache.py``). The
+decision depends on the step index alone, so under tensor and sequence parallelism every rank
+skips the same steps. The modes that need a calibration file or a per-step signal are refused
+(``SPEC``).
 """
 
 from __future__ import annotations
 
+import contextlib
 from typing import Any
 
 import torch
@@ -34,6 +43,16 @@ class CudaFluxApplication(GpuApplication):
         if kwargs.get("fuse_proj_out") and int(self.parallel.tp_degree) > 1:
             # The fused gemm would drop the reduce of the split projections' partials.
             raise ValueError("fuse_proj_out runs at tp_degree 1 only")
+        cadence = kwargs.get("teacache_cadence")
+        self.teacache = None
+        if cadence is not None:
+            from difflet.backends.gpu.teacache import CadenceTeaCache
+
+            self.teacache = CadenceTeaCache(
+                int(cadence),
+                model=self.spec.model_type,
+                shape_label=f"{self.shape['height']}x{self.shape['width']}",
+            )
         self.adapter = None
         self.pipe = None
 
@@ -58,7 +77,7 @@ class CudaFluxApplication(GpuApplication):
             torch_compile=self.torch_compile,
             fuse_proj_out=bool(self.kwargs.get("fuse_proj_out", False)),
         )
-        self.adapter = FluxDiTAdapter(self.transformer)
+        self.adapter = FluxDiTAdapter(self.transformer, teacache=self.teacache)
 
     # ------------------------------------------------ encoders / VAE / loop
 
@@ -148,17 +167,22 @@ class CudaFluxApplication(GpuApplication):
         generator = None
         if seed is not None:
             generator = torch.Generator(device=self.device).manual_seed(int(seed))
-        out = self.pipe(
-            prompt=prompt,
-            height=int(height or self.shape["height"]),
-            width=int(width or self.shape["width"]),
-            num_inference_steps=int(num_inference_steps),
-            guidance_scale=float(guidance_scale),
-            generator=generator,
-            latents=latents,
-            output_type=output_type,
-            max_sequence_length=MAX_SEQUENCE_LENGTH,
+        steps = int(num_inference_steps)
+        teacache = (
+            contextlib.nullcontext() if self.teacache is None else self.teacache.request(steps)
         )
+        with teacache:
+            out = self.pipe(
+                prompt=prompt,
+                height=int(height or self.shape["height"]),
+                width=int(width or self.shape["width"]),
+                num_inference_steps=steps,
+                guidance_scale=float(guidance_scale),
+                generator=generator,
+                latents=latents,
+                output_type=output_type,
+                max_sequence_length=MAX_SEQUENCE_LENGTH,
+            )
         if output_type in {"pt", "latent"}:
             return out
         return out.images
