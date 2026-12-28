@@ -138,7 +138,38 @@ class CudaQwenImageTransformerApplication(GpuComponent):
             strict=True,
         )
 
+    def apply_load_time_swaps(self, module: torch.nn.Module) -> None:
+        from difflet.backends.cuda.qwen_image.fused_ops import (
+            install_fast_runner,
+            opt_enabled,
+        )
+
+        mode_label = "compiled" if self.torch_compile else "eager"
+        if not opt_enabled():
+            print(
+                f"[difflet qwen candidate] load mode={mode_label} opt=False",
+                flush=True,
+            )
+            return
+        runner = install_fast_runner(module, mode_label=mode_label)
+        if runner is not None:
+            print(
+                f"[difflet qwen candidate] load mode={mode_label} opt=True "
+                f"packed_qkv=True fused_adaln_blocks={runner._num_blocks} "
+                f"fused_gelu={runner.use_fused_gelu} "
+                f"fused_qk_rope={runner.use_fused_qk_rope} "
+                f"mod_table={runner.use_mod_table} "
+                f"cudagraph={runner.use_cudagraph}",
+                flush=True,
+            )
+
     def repeated_blocks(self, module: torch.nn.Module) -> list[torch.nn.ModuleList]:
+        from difflet.backends.cuda.qwen_image.fused_ops import opt_enabled
+
+        # When FastQwenImageRunner is active, the full 60-block body already runs
+        # inside a hand-fused CUDA Graph; skip redundant per-block Inductor compile.
+        if opt_enabled() and getattr(module, "_fast_runner", None) is not None:
+            return []
         # Each block is compiled on its own: one graph reused 60x, and the prompt trim's host
         # sync stays outside the graph, so ``self.module`` is still the trace module.
         return [module.transformer.transformer_blocks]
