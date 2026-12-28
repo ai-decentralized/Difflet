@@ -8,7 +8,13 @@ import sys
 from difflet import envs
 from difflet.cli.quant import add_quant_flags as _add_quant_flags
 from difflet.cli.quant import validate_quant
-from difflet.pipeline.parallel_config import CP_KERNELS, CP_MODES, cp_kernel_switches
+from difflet.pipeline.parallel_config import (
+    CP_KERNELS,
+    CP_MODES,
+    cp_kernel_switches,
+    detected_platform,
+    resolve_cp_kernel_auto,
+)
 from difflet.quant.spec import ATTN_QUANT_ENV
 
 VALID_MODELS = {
@@ -389,8 +395,10 @@ def _add_serve_profile_flags(p: argparse.ArgumentParser) -> None:
         "eligible). --cp-mode gather_kv: 'graph' or 'const-max' (the gather-KV const-max kernel; "
         "needs --attention const-max). --cp-mode ring: 'loop', 'running-max' (Wan, FLUX.1-dev), "
         "'const-max', 'const-max-nosplit' (HunyuanVideo, HunyuanVideo-1.5); at most 16,384 rows "
-        "per rank. Part of the profile identity. Set for every rank before it loads; do "
-        "not export the DIFFLET_NEURON_* kernel switches yourself.",
+        "per rank. 'auto': the measured choice for this host's platform, the model and the "
+        "mode (recorded in the profile as the kernel it resolves to; without a measurement, "
+        "the mode default). Part of the profile identity. Set for every rank before it loads; "
+        "do not export the DIFFLET_NEURON_* kernel switches yourself.",
     )
     p.add_argument(
         "--quant",
@@ -632,7 +640,9 @@ def _add_backend_flags(p: argparse.ArgumentParser) -> None:
         "running-max ring kernel (Wan, FLUX.1-dev); 'const-max', the const-max ring kernel for "
         "the layers the table allows (the default; the joint const-max ring kernel on "
         "Qwen-Image, HunyuanVideo and HunyuanVideo-1.5); 'const-max-nosplit', that joint kernel "
-        "with every rank computing all text queries. A ring kernel takes at most 16,384 rows "
+        "with every rank computing all text queries. 'auto': the measured choice for this "
+        "host's platform (neuron-ls), the model and the mode, printed at start; without a "
+        "measurement, the mode default. A ring kernel takes at most 16,384 rows "
         "per rank; a call over that runs the permute loop. A value that does not apply to the "
         "model or the --cp-mode is refused. Pass it to compile and generate alike. Exported to "
         "every stage as DIFFLET_NEURON_GATHER_KV_KERNEL, DIFFLET_NEURON_RING_KERNEL, "
@@ -739,6 +749,18 @@ def _apply_cp_kernel(args: argparse.Namespace) -> None:
             file=sys.stderr,
         )
         raise SystemExit(2)
+    if kernel == "auto":
+        platform = detected_platform()
+        kernel = resolve_cp_kernel_auto(
+            platform=platform, model_type=_MODEL_TYPE.get(args.model_id),
+            cp_mode=args.cp_mode or "gather_kv", cp_degree=args.cp_degree or 1,
+            const_max=os.environ.get(CONSTMAX_ENV) == "1",
+        )
+        print(f"[difflet] --cp-kernel auto on {platform or 'an unknown platform'}: "
+              f"{kernel or 'the mode default'}", file=sys.stderr)
+        if kernel is None:
+            return
+        args.cp_kernel = kernel
     try:
         switches = cp_kernel_switches(
             kernel,

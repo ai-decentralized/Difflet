@@ -11,7 +11,12 @@ from pathlib import Path
 from typing import Any
 
 from difflet.common.registry.base import TeaCacheMode
-from difflet.pipeline.parallel_config import DiffletParallelConfig, cp_kernel_switches
+from difflet.pipeline.parallel_config import (
+    DiffletParallelConfig,
+    cp_kernel_switches,
+    detected_platform,
+    resolve_cp_kernel_auto,
+)
 from difflet.registry import ModelEntry
 from difflet.serving.errors import invalid_extra_body
 from difflet.serving.types import OutputModality, ServingPlacement, ServingProfile
@@ -480,6 +485,14 @@ def _resolve_cp_kernel(
         raise invalid_extra_body(
             "--cp-kernel runs on the native neuron backend only (DIFFLET_BACKEND=neuron)."
         )
+    if cp_kernel == "auto":
+        # The profile records the resolved kernel (its identity names what runs), or None.
+        cp_kernel = resolve_cp_kernel_auto(
+            platform=detected_platform(), model_type=model_type, cp_mode=parallel.cp_mode,
+            cp_degree=parallel.cp_degree, const_max=attention == "const-max",
+        )
+        if cp_kernel is None:
+            return None
     try:
         cp_kernel_switches(
             cp_kernel, model_type=model_type, cp_mode=parallel.cp_mode,

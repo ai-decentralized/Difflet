@@ -56,7 +56,7 @@ def _switches():
 
 @pytest.mark.parametrize("command", ["compile", "generate", "run"])
 def test_cp_kernel_parses_on_compile_generate_and_run_and_is_absent_by_default(command):
-    assert CP_KERNELS == ("graph", "loop", "running-max", "const-max", "const-max-nosplit")
+    assert CP_KERNELS == ("graph", "loop", "running-max", "const-max", "const-max-nosplit", "auto")
     for kernel in CP_KERNELS:
         assert _parse(command, "--model-id", WAN, "--cp-kernel", kernel).cp_kernel == kernel
     assert _parse(command, "--model-id", WAN).cp_kernel is None  # absent: the environment's
@@ -243,3 +243,39 @@ def test_the_cp_kernel_help_names_what_each_value_runs_and_what_it_exports():
         assert words in help_of("cp_kernel"), words
     assert "gather-KV const-max kernel (--cp-kernel)" in help_of("attention")
     assert "--cp-kernel picks what gather_kv and ring run" in help_of("cp_mode")
+
+
+@pytest.mark.parametrize("platform, model, expect", [
+    ("trn2", HV, "graph"),       # the kernel measured slower on trn2
+    ("trn2", WAN, "const-max"),
+    ("trn3", HV, "const-max"),
+])
+def test_auto_writes_the_switches_of_the_measured_kernel(env, monkeypatch, platform, model, expect):
+    env.setenv("DIFFLET_BACKEND", "neuron")
+    env.setenv(CONSTMAX_ENV, "1")
+    monkeypatch.setattr(_main(), "detected_platform", lambda: platform)
+    args = _args(model, "auto", cp_degree=4)
+    _main()._apply_cp_kernel(args)
+    assert args.cp_kernel == expect
+    _main()._apply_cp_kernel(_args(model, expect, cp_degree=4))  # the same switches by name
+    by_name = _switches()
+    for name in CP_KERNEL_ENVS:
+        env.delenv(name)
+    _main()._apply_cp_kernel(_args(model, "auto", cp_degree=4))
+    assert _switches() == by_name
+
+
+@pytest.mark.parametrize("platform, model, cp_degree, const_max", [
+    (None, WAN, 4, True),        # platform unknown
+    ("trn2", FLUX, 4, True),     # no measurement for the model
+    ("trn2", WAN, 1, True),      # no CP
+    ("trn2", WAN, 4, False),     # the gather-KV kernel needs --attention const-max
+])
+def test_auto_without_a_measurement_keeps_the_ambient_switches(env, monkeypatch, platform,
+                                                                model, cp_degree, const_max):
+    env.setenv("DIFFLET_BACKEND", "neuron")
+    if const_max:
+        env.setenv(CONSTMAX_ENV, "1")
+    monkeypatch.setattr(_main(), "detected_platform", lambda: platform)
+    _main()._apply_cp_kernel(_args(model, "auto", cp_degree=cp_degree))
+    assert _switches() == (None,) * len(CP_KERNEL_ENVS)
