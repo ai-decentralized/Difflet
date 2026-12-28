@@ -191,6 +191,8 @@ class CudaQwenImageApplication(GpuApplication):
                 num_inference_steps=int(num_inference_steps),
                 image_seq_len=int(latents.shape[1]),
             ).to(self.device)
+            # Every block's modulation for the whole schedule in one pass (``fused_block``).
+            self.transformer.prefill_modulation(timesteps, int(latents.shape[0]))
         # The Trainium CLI fills the ignored guidance tensor with this value; mirrored so the
         # DiT inputs are identical, not because it changes the image.
         guidance_scale = (
