@@ -98,6 +98,7 @@ class CudaHunyuanVideo15Application(GpuApplication):
 
     def load_companions(self):
         from diffusers import HunyuanVideo15Pipeline
+        from difflet.backends.cuda.hunyuan_video_15.fused_adaln import _sub_enabled
 
         base = HunyuanVideo15Pipeline.from_pretrained(
             self.model_path,
@@ -106,13 +107,49 @@ class CudaHunyuanVideo15Application(GpuApplication):
             local_files_only=self.local_files_only,
         )
         # Diffusers' native overlapping spatial tiles (256 px, 25% overlap) keep the decode
-        # within one GPU at 121 frames.
-        base.vae.enable_tiling()
+        # within one GPU at 121 frames. On >=120 GiB GPUs at <=480x848x49, untiled decode
+        # stays well under 60 GiB peak and avoids redundant overlap convolutions.
+        use_untiled_vae = False
+        if _sub_enabled("DIFFLET_HV15_UNTILED_VAE", True) and self.device.type == "cuda":
+            total_vram = torch.cuda.get_device_properties(self.device).total_memory
+            voxel_count = (
+                self.shape["height"] * self.shape["width"] * self.shape["num_frames"]
+            )
+            if total_vram >= 120 * (1024**3) and voxel_count <= 480 * 848 * 49:
+                use_untiled_vae = True
+        if use_untiled_vae:
+            base.vae.disable_tiling()
+            print(
+                f"[difflet hv15 candidate] runtime_hit untiled_vae=True "
+                f"shape={self.shape['height']}x{self.shape['width']}x{self.shape['num_frames']}",
+                flush=True,
+            )
+        else:
+            base.vae.enable_tiling()
         for name in ("text_encoder", "text_encoder_2", "vae"):
             getattr(base, name).to(self.device).requires_grad_(False).eval()
         self.pipe = HunyuanVideo15Pipeline(**{**base.components, "transformer": self.adapter})
         configure_conditioning(self.pipe)
         self._guider_config = dict(base.guider.config)
+        self._postproc_pin_buf = None
+        self._logged_fast_postproc = False
+
+        # Hook scheduler.set_timesteps so deterministic schedules precompute AdaLN modulations once.
+        mod = getattr(self.transformer, "module", None)
+        if mod is not None and hasattr(mod, "precompute_modulation_table"):
+            from functools import wraps
+
+            orig_set_timesteps = self.pipe.scheduler.set_timesteps
+
+            @wraps(orig_set_timesteps)
+            def _precomputing_set_timesteps(*args, **kwargs):
+                res = orig_set_timesteps(*args, **kwargs)
+                ts = getattr(self.pipe.scheduler, "timesteps", None)
+                if ts is not None and isinstance(ts, torch.Tensor) and ts.numel() > 0:
+                    mod.precompute_modulation_table(ts)
+                return res
+
+            self.pipe.scheduler.set_timesteps = _precomputing_set_timesteps
 
     def dit_input_contract(self):
         c = self._require_transformer("input contract").dit_config
@@ -186,4 +223,17 @@ class CudaHunyuanVideo15Application(GpuApplication):
         ).frames
         if output_type == "latent":
             return output
+        from difflet.backends.cuda.hunyuan_video_15.fused_adaln import _sub_enabled
+
+        if _sub_enabled("DIFFLET_HV15_FAST_POSTPROC", True) and output.is_cuda:
+            if not getattr(self, "_logged_fast_postproc", False):
+                self._logged_fast_postproc = True
+                print("[difflet hv15 candidate] runtime_hit fast_postproc=True", flush=True)
+            gpu_fp32 = (output.float() * 2.0 - 1.0).permute(0, 2, 1, 3, 4).contiguous()
+            pin_buf = getattr(self, "_postproc_pin_buf", None)
+            if pin_buf is None or tuple(pin_buf.shape) != tuple(gpu_fp32.shape):
+                pin_buf = torch.empty(gpu_fp32.shape, dtype=torch.float32, pin_memory=True)
+                self._postproc_pin_buf = pin_buf
+            pin_buf.copy_(gpu_fp32, non_blocking=False)
+            return pin_buf.clone()
         return output.permute(0, 2, 1, 3, 4).to(device="cpu", dtype=torch.float32) * 2 - 1
