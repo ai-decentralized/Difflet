@@ -210,6 +210,35 @@ def test_stock_pipeline_joint_oracle_supplied_paired_latents(loaded, guidance, o
         torch.testing.assert_close(video, expected.frames.permute(0, 2, 1, 3, 4) * 2 - 1)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+        ),
+    ],
+)
+def test_generate_scales_frames_bit_for_bit_like_the_cpu_formula(device, dtype):
+    import types
+
+    from difflet.backends.cuda.ltx_2.application import CudaLtx2Application
+
+    g = torch.Generator().manual_seed(5)
+    frames = torch.rand(1, 9, 3, 16, 24, generator=g).to(dtype)
+    frames[0, 0, 0, 0, :4] = torch.tensor([0.0, 1.0, 0.5, 2**-9])  # bounds and tiny steps
+    decoded = frames.to(device)
+    stub = types.SimpleNamespace(
+        generate_audio_video=lambda *a, **k: types.SimpleNamespace(frames=decoded)
+    )
+    video = CudaLtx2Application.generate(stub, "a prompt")
+    expected = frames.to(torch.float32).permute(0, 2, 1, 3, 4).contiguous() * 2 - 1
+    assert video.device.type == "cpu" and video.dtype is torch.float32 and video.is_contiguous()
+    assert torch.equal(video, expected)
+    assert torch.equal(decoded.cpu(), frames)  # the decoded frames are left as they were
+
+
 def test_repeated_seed_requests_match_stock_for_both_modalities(loaded):
     app, reference, _ = loaded
     kw = dict(num_inference_steps=2, guidance_scale=4.0, output_type="latent", **_conditioning())

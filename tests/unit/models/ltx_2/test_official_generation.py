@@ -368,6 +368,8 @@ def _application(tmp_path, **kwargs):
     )
     app.pipe = _pipe()
     app.transformer = SimpleNamespace(
+        prompt_cache=nullcontext,
+        release_prompt_cache=lambda: None,
         dit_config=SimpleNamespace(
             video_seq_len=2,
             in_channels=2,
@@ -375,7 +377,7 @@ def _application(tmp_path, **kwargs):
             latent_height=1,
             latent_width=1,
             audio_seq_len=2,
-        )
+        ),
     )
     return app
 
@@ -412,6 +414,9 @@ def test_stock_default_still_calls_existing_pipeline_with_no_profile_arguments(t
     assert "generation_profile" not in app.pipe.seen and "sigmas" not in app.pipe.seen
     assert app.pipe.seen["max_sequence_length"] == 4
     assert app.pipe.seen["latents"] is request["latents"]
+    # The stock pipeline also gets the step callback that frees the prompt's cached keys and
+    # values after the last step.
+    assert callable(app.pipe.seen["callback_on_step_end"])
 
 
 def test_stock_profile_refuses_final_sigmas_instead_of_reshifting_them(tmp_path):

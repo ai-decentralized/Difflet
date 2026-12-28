@@ -10,6 +10,8 @@ from diffusers.models.normalization import RMSNorm as DiffusersRMSNorm
 from torch import nn
 from torch.nn import functional as F
 
+from . import block_norm
+
 
 @torch.library.custom_op("difflet_ltx2::native_rms_norm", mutates_args=())
 def _native_rms_norm(
@@ -50,6 +52,9 @@ def _diffusers_rms_norm(
     bias: torch.Tensor | None,
     eps: float,
 ) -> torch.Tensor:
+    # The block norms' one-pass kernel computes the stock result bit for bit (``block_norm``).
+    if block_norm.supports(hidden_states, weight, bias):
+        return block_norm.rms_norm(hidden_states, eps)
     return _stock_diffusers_norm(hidden_states, weight, bias, eps)
 
 
