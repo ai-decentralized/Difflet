@@ -191,6 +191,11 @@ class CudaQwenImageApplication(GpuApplication):
                 num_inference_steps=int(num_inference_steps),
                 image_seq_len=int(latents.shape[1]),
             ).to(self.device)
+            # Precompute all 120 AdaLN modulation linears once at M=num_steps when enabled.
+            mod = getattr(self.transformer, "module", None)
+            precompute = getattr(mod, "precompute_modulation_table", None)
+            if callable(precompute):
+                precompute(timesteps)
         # The Trainium CLI fills the ignored guidance tensor with this value; mirrored so the
         # DiT inputs are identical, not because it changes the image.
         guidance_scale = (
