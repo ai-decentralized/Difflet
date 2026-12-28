@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import torch
 
+from difflet.backends.cuda.minimax_h3._fast_load import h3_opt_enabled
 from difflet.backends.cuda.minimax_h3.keyframe import LATENT_CHANNELS
 from difflet.models.minimax_h3.contracts import (
     AUDIO_CHANNELS,
@@ -132,20 +133,65 @@ def denoise(
     if keyframe_rows is not None:
         keyframe_rows = keyframe_rows.reshape(1, -1, keyframe_rows.shape[-1]).to(device)
     num_keyframe_rows = layout.num_condition_video_rows
-    steps = zip(video_scheduler.timesteps, audio_scheduler.timesteps, tables, indices)
-    for video_t, audio_t, table, row_index in steps:
-        model_video_rows = (
-            video_rows if keyframe_rows is None else torch.cat([keyframe_rows, video_rows], dim=1)
+    use_fast = (
+        h3_opt_enabled()
+        and hasattr(transformer, "module")
+        and getattr(transformer, "_mesh", lambda: None)() is not None
+        and transformer._mesh().tp == 1
+        and hasattr(transformer.module, "forward_step")
+    )
+    if use_fast:
+        mod = transformer.module
+        if not getattr(mod, "_h3_opt_prepared", False):
+            mod.prepare_h3_opt()
+        token_tags, position_ids, video_indices, audio_indices, text_indices = fixed
+        req_cache = mod.prepare_request_cache(
+            encoder_hidden_states=text,
+            position_ids=position_ids,
+            tables=tables,
+            indices=indices,
+            token_tags=token_tags,
         )
-        video_prediction, audio_prediction = transformer(
-            model_video_rows, audio_rows, text, table, row_index, *fixed
-        )
-        video_rows = video_scheduler.step(
-            video_prediction[:, num_keyframe_rows:].float(), video_t, video_rows, return_dict=False
-        )[0]
-        audio_rows = audio_scheduler.step(
-            audio_prediction.float(), audio_t, audio_rows, return_dict=False
-        )[0]
+        steps = enumerate(zip(video_scheduler.timesteps, audio_scheduler.timesteps, tables, indices))
+        for step_idx, (video_t, audio_t, table, row_index) in steps:
+            model_video_rows = (
+                video_rows if keyframe_rows is None else torch.cat([keyframe_rows, video_rows], dim=1)
+            )
+            video_prediction, audio_prediction = mod.forward_step(
+                step_idx,
+                model_video_rows,
+                audio_rows,
+                text,
+                table,
+                row_index,
+                token_tags,
+                position_ids,
+                video_indices,
+                audio_indices,
+                text_indices,
+                req_cache,
+            )
+            video_rows = video_scheduler.step(
+                video_prediction[:, num_keyframe_rows:].float(), video_t, video_rows, return_dict=False
+            )[0]
+            audio_rows = audio_scheduler.step(
+                audio_prediction.float(), audio_t, audio_rows, return_dict=False
+            )[0]
+    else:
+        steps = zip(video_scheduler.timesteps, audio_scheduler.timesteps, tables, indices)
+        for video_t, audio_t, table, row_index in steps:
+            model_video_rows = (
+                video_rows if keyframe_rows is None else torch.cat([keyframe_rows, video_rows], dim=1)
+            )
+            video_prediction, audio_prediction = transformer(
+                model_video_rows, audio_rows, text, table, row_index, *fixed
+            )
+            video_rows = video_scheduler.step(
+                video_prediction[:, num_keyframe_rows:].float(), video_t, video_rows, return_dict=False
+            )[0]
+            audio_rows = audio_scheduler.step(
+                audio_prediction.float(), audio_t, audio_rows, return_dict=False
+            )[0]
 
     video_latents = unpatchify_video_latents(
         video_rows,

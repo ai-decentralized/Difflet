@@ -39,8 +39,9 @@ from diffusers.models.attention import FeedForward
 from torch import nn
 from torch.nn import functional as F
 
-from difflet.backends._torch_megatron.checkpoint import load_checkpoint_into
 from difflet.backends._torch_megatron.weights import materialize_meta_
+from difflet.backends.cuda.minimax_h3._fast_load import fast_load_checkpoint_into, h3_opt_enabled
+from difflet.backends.cuda.minimax_h3 import fused_ops as _h3_ops
 
 # The reference's ImageNet pixel normalization, undone after decoding.
 _PIXEL_MEAN = (0.485, 0.456, 0.406)
@@ -503,6 +504,150 @@ class VideoDecoder(nn.Module):
             return self.decoder(self.post_quant_conv(latents))
 
 
+def _prepare_fast_decoder(decoder: VideoDecoder):
+    """Cache FP16 packed weights for the 36 ViT blocks (keeping conv/proj_in/norm_out/proj_out FP32)."""
+    packed = getattr(decoder, "_h3_fast_packed", None)
+    if packed is not None:
+        return packed
+    vit = decoder.decoder
+    packed = []
+    for blk in vit.transformer_blocks:
+        attn = blk.attn
+        w_qkv = torch.cat([attn.to_q.weight, attn.to_k.weight, attn.to_v.weight], dim=0).to(torch.float16).contiguous()
+        b_qkv = torch.cat([attn.to_q.bias, attn.to_k.bias, attn.to_v.bias], dim=0).to(torch.float16).contiguous()
+        w_out = attn.to_out[0].weight.to(torch.float16).contiguous()
+        b_out = attn.to_out[0].bias.to(torch.float16).contiguous()
+        w_up = blk.ff.net[0].proj.weight.to(torch.float16).contiguous()
+        b_up = blk.ff.net[0].proj.bias.to(torch.float16).contiguous()
+        w_dn = blk.ff.net[2].weight.to(torch.float16).contiguous()
+        b_dn = blk.ff.net[2].bias.to(torch.float16).contiguous()
+        packed.append({
+            "norm1_w": blk.norm1.weight.contiguous(),
+            "norm1_eps": float(blk.norm1.eps),
+            "norm2_w": blk.norm2.weight.contiguous(),
+            "norm2_eps": float(blk.norm2.eps),
+            "qk_eps": float(attn.norm_q.eps),
+            "scale1": blk.scale1.to(torch.float16).contiguous(),
+            "scale2": blk.scale2.to(torch.float16).contiguous(),
+            "w_qkv": w_qkv, "b_qkv": b_qkv,
+            "w_out": w_out, "b_out": b_out,
+            "w_up": w_up, "b_up": b_up,
+            "w_dn": w_dn, "b_dn": b_dn,
+            "heads": attn.heads,
+            "head_dim": w_out.shape[1] // attn.heads,
+        })
+    decoder._h3_fast_packed = packed
+    return packed
+
+
+def _run_fast_vit_batch(decoder: VideoDecoder, packed, latents_tile_batch: torch.Tensor) -> torch.Tensor:
+    import triton
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    vit = decoder.decoder
+    dev = decoder.post_quant_conv.weight.device
+    latents_tile_batch = latents_tile_batch.to(dev)
+    with torch.autocast(dev.type, dtype=torch.float16):
+        hidden_states = decoder.post_quant_conv(latents_tile_batch)
+    B, C, T, H, W = hidden_states.shape
+    hidden_states = hidden_states.permute(0, 2, 3, 4, 1).reshape(B, T * H * W, C)
+    hidden_states = F.linear(hidden_states.float(), vit.proj_in.weight, vit.proj_in.bias).to(torch.float16)
+    num_patches = hidden_states.shape[1]
+    reg = vit.register_tokens.to(torch.float16).expand(B, -1, -1)
+    cls_tok = torch.zeros((B, 1, hidden_states.shape[-1]), dtype=torch.float16, device=dev)
+    hidden_states = torch.cat([hidden_states, reg, cls_tok], dim=1).contiguous()
+    S = hidden_states.shape[1]
+    D = hidden_states.shape[2]
+
+    key = (T, H, W, dev)
+    cache = getattr(vit, "_h3_fast_rope_cache", None)
+    if cache is None:
+        cache = {}
+        vit._h3_fast_rope_cache = cache
+    if key not in cache:
+        grids = [
+            2.0 * (torch.arange(0.5, size, dtype=torch.float16, device=dev) / size) - 1.0
+            for size in (T, H, W)
+        ]
+        pos = torch.stack(torch.meshgrid(*grids, indexing="ij"), dim=-1).flatten(0, 2).unsqueeze(0)
+        pos = torch.cat([pos, pos.new_zeros((1, vit.num_register_tokens + 1, 3))], dim=1)
+        cos, sin = vit.rope(pos)
+        half_rot = cos.shape[-1] // 2
+        cache[key] = (
+            cos[0, :, 0, :half_rot].to(torch.float16).contiguous(),
+            sin[0, :, 0, :half_rot].to(torch.float16).contiguous(),
+        )
+    cos_half, sin_half = cache[key]
+    half_rot = cos_half.shape[-1]
+
+    M = B * S
+    h_flat = hidden_states.view(M, D)
+    heads = packed[0]["heads"]
+    hd = packed[0]["head_dim"]
+    inner = heads * hd
+    pass_dim = hd - 2 * half_rot
+    ffn = packed[0]["w_dn"].shape[1]
+
+    normed = torch.empty((M, D), dtype=torch.float16, device=dev)
+    qkv_buf = torch.empty((M, 3 * inner), dtype=torch.float16, device=dev)
+    ff_up_buf = torch.empty((M, 2 * ffn), dtype=torch.float16, device=dev)
+    ff_act_buf = torch.empty((M, ffn), dtype=torch.float16, device=dev)
+
+    _h3_ops._fp16_rmsnorm_kernel[(M,)](
+        h_flat, packed[0]["norm1_w"], normed, D, packed[0]["norm1_eps"],
+        BLOCK=triton.next_power_of_2(D), num_warps=8,
+    )
+    half_rot_pad = triton.next_power_of_2(half_rot)
+    pass_pad = max(1, triton.next_power_of_2(pass_dim))
+    d_pad = triton.next_power_of_2(D)
+
+    with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+        for i, p in enumerate(packed):
+            torch.addmm(p["b_qkv"], normed, p["w_qkv"].t(), out=qkv_buf)
+            _h3_ops._fp16_qk_norm_rope_3chunk_kernel[(M, triton.cdiv(heads, 8), 2)](
+                qkv_buf, cos_half, sin_half, S, p["qk_eps"],
+                INNER_DIM=inner, HEADS=heads, DH=hd,
+                HALF_ROT=half_rot, HALF_ROT_PAD=half_rot_pad,
+                PASS_DIM=pass_dim, PASS_PAD=pass_pad,
+                BLOCK_H=8, num_warps=2,
+            )
+            qkv_v = qkv_buf.view(B, S, 3, heads, hd)
+            q = qkv_v[:, :, 0].transpose(1, 2)
+            k = qkv_v[:, :, 1].transpose(1, 2)
+            v = qkv_v[:, :, 2].transpose(1, 2)
+            attn_out = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(M, inner)
+            attn_proj = torch.addmm(p["b_out"], attn_out, p["w_out"].t())
+
+            _h3_ops._fp16_scale_res_rmsnorm_kernel[(M,)](
+                h_flat, attn_proj, p["scale1"], p["norm2_w"], normed, D, p["norm2_eps"],
+                BLOCK=d_pad, num_warps=8,
+            )
+            torch.addmm(p["b_up"], normed, p["w_up"].t(), out=ff_up_buf)
+            _h3_ops._fp16_swiglu_kernel[(M, triton.cdiv(ffn, 1024))](
+                ff_up_buf, ff_act_buf, ffn, BLOCK=1024, num_warps=4,
+            )
+            ff_out = torch.addmm(p["b_dn"], ff_act_buf, p["w_dn"].t())
+
+            if i + 1 < len(packed):
+                _h3_ops._fp16_scale_res_rmsnorm_kernel[(M,)](
+                    h_flat, ff_out, p["scale2"], packed[i + 1]["norm1_w"], normed, D,
+                    packed[i + 1]["norm1_eps"], BLOCK=d_pad, num_warps=8,
+                )
+            else:
+                h_flat.add_(ff_out * p["scale2"])
+
+    hidden_states = h_flat.view(B, S, D)
+    hidden_states = F.layer_norm(
+        hidden_states.float(), (D,), vit.norm_out.weight, vit.norm_out.bias, vit.norm_out.eps
+    )
+    hidden_states = F.linear(hidden_states, vit.proj_out.weight, vit.proj_out.bias)
+    hidden_states = hidden_states[:, :num_patches, :]
+    ps, pst = vit.patch_size, vit.patch_size_t
+    hidden_states = hidden_states.view(B, T, H, W, vit.out_channels, pst, ps, ps)
+    hidden_states = hidden_states.permute(0, 4, 1, 5, 2, 6, 3, 7).contiguous()
+    return hidden_states.reshape(B, vit.out_channels, T * pst, H * ps, W * ps)
+
+
 @torch.no_grad()
 def decode_video(decoder: VideoDecoder, normalized_latents: torch.Tensor) -> torch.Tensor:
     """``(1, 3, F, H, W)`` pixels in [0, 1] on the latents' device, from normalized
@@ -523,7 +668,39 @@ def decode_video(decoder: VideoDecoder, normalized_latents: torch.Tensor) -> tor
     y_starts, y_lengths, y_overlaps = _split_tiles(latents.shape[-2] * spatial, alignment=spatial)
     x_starts, x_lengths, x_overlaps = _split_tiles(latents.shape[-1] * spatial, alignment=spatial)
 
+    use_fast_vae = (
+        _h3_ops.HAS_TRITON
+        and normalized_latents.is_cuda
+        and h3_opt_enabled("DIFFLET_H3_FAST_VAE")
+        and len(set(y_lengths)) == 1
+        and len(set(x_lengths)) == 1
+    )
+    packed = _prepare_fast_decoder(decoder) if use_fast_vae else None
+
     def decode_clip(clip: torch.Tensor) -> torch.Tensor:
+        if use_fast_vae:
+            tiles = []
+            for y_start, y_length in zip(y_starts, y_lengths):
+                y0, y1 = y_start // spatial, (y_start + y_length) // spatial
+                for x_start, x_length in zip(x_starts, x_lengths):
+                    x0, x1 = x_start // spatial, (x_start + x_length) // spatial
+                    tiles.append(clip[..., y0:y1, x0:x1])
+            batched = torch.cat(tiles, dim=0)
+            max_tile_batch = 28
+            outs = []
+            for s0 in range(0, batched.shape[0], max_tile_batch):
+                outs.append(_run_fast_vit_batch(decoder, packed, batched[s0 : s0 + max_tile_batch]).float().to(device))
+            decoded_all = torch.cat(outs, dim=0)
+            rows = []
+            k = 0
+            for _ in range(len(y_starts)):
+                row = []
+                for _ in range(len(x_starts)):
+                    row.append(decoded_all[k : k + 1])
+                    k += 1
+                rows.append(row)
+            return _stitch_tiles(rows, y_overlaps, x_overlaps)
+
         rows = []
         for y_start, y_length in zip(y_starts, y_lengths):
             y0, y1 = y_start // spatial, (y_start + y_length) // spatial
@@ -589,7 +766,7 @@ def load_fp32(module_cls, model_path, *, device) -> nn.Module:
     with init_empty_weights(include_buffers=False):
         module = module_cls(config)
     materialize_meta_(module, device=device, dtype=torch.float32)
-    load_checkpoint_into(module, str(model_path), tp_size=1, tp_rank=0, strict=True)
+    fast_load_checkpoint_into(module, str(model_path), tp_size=1, tp_rank=0, strict=True)
     return module.to(device).eval().requires_grad_(False)
 
 

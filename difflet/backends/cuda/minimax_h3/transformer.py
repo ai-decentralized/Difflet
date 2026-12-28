@@ -12,6 +12,7 @@ from pathlib import Path
 import torch
 
 from difflet.backends._torch_megatron.checkpoint import build_weight_map, load_checkpoint_into
+from difflet.backends.cuda.minimax_h3._fast_load import fast_load_checkpoint_into, h3_opt_enabled
 from difflet.backends.cuda.ops_impl import parallel_mesh
 from difflet.backends.gpu.application import GpuComponent, _fp32_gemm_reductions
 from difflet.pipeline.parallel_mesh import MeshSpec
@@ -78,19 +79,30 @@ class CudaMiniMaxH3TransformerApplication(GpuComponent):
             for name, layer in module.named_modules()
             if isinstance(layer, SwiGLUProjection)
         }
-        report = load_checkpoint_into(
-            module,
-            self.model_path,
-            tp_size=self._mesh().tp,
-            tp_rank=parallel_mesh.get_tp_rank(),
-            strict=not swiglu,
-            rename=(lambda name: _READ_SEPARATELY if name in swiglu else name) if swiglu else None,
-        )
+        if self._mesh().tp == 1 and not swiglu:
+            report = fast_load_checkpoint_into(
+                module,
+                self.model_path,
+                tp_size=1,
+                tp_rank=0,
+                strict=True,
+            )
+        else:
+            report = load_checkpoint_into(
+                module,
+                self.model_path,
+                tp_size=self._mesh().tp,
+                tp_rank=parallel_mesh.get_tp_rank(),
+                strict=not swiglu,
+                rename=(lambda name: _READ_SEPARATELY if name in swiglu else name) if swiglu else None,
+            )
         missing = sorted(set(report["missing"]) - set(swiglu))
         if missing:
             raise ValueError(f"{len(missing)} parameters had no checkpoint entry: {missing[:5]}")
         if swiglu:
             _load_swiglu_rows(swiglu, self.model_path)
+        if self._mesh().tp == 1 and h3_opt_enabled():
+            module.prepare_h3_opt()
 
     def _forward_scope(self):
         """At tp > 1 the forward's GEMMs keep their split-K partial sums in FP32, as a context-
@@ -101,6 +113,8 @@ class CudaMiniMaxH3TransformerApplication(GpuComponent):
         return super()._forward_scope()
 
     def repeated_blocks(self, module):
+        if self._mesh().tp == 1 and h3_opt_enabled():
+            return []
         return [module.token_refiner.refiner_blocks, module.transformer_blocks]
 
 
