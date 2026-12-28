@@ -90,16 +90,38 @@ class CudaFluxTransformerApplication(GpuComponent):
         )
 
     def apply_load_time_swaps(self, module: torch.nn.Module) -> None:
-        if not self.fuse_proj_out:
-            return
-        # Opt-in (see ``proj_out.py``); the base class runs swaps before any compile, so the
-        # graph sees the fused layer.
-        from difflet.backends.cuda.flux.proj_out import fuse_proj_out
+        from difflet.backends.cuda.flux.fused_ops import install_fast_runner, opt_enabled
 
-        for block in module.single_transformer_blocks:
-            fuse_proj_out(block)
+        mode_label = "compiled" if self.torch_compile else "eager"
+        if self.fuse_proj_out:
+            # Opt-in (see ``proj_out.py``); the base class runs swaps before any compile, so the
+            # graph sees the fused layer.
+            from difflet.backends.cuda.flux.proj_out import fuse_proj_out
+
+            for block in module.single_transformer_blocks:
+                fuse_proj_out(block)
+        if not opt_enabled():
+            print(f"[difflet flux candidate] load mode={mode_label} opt=False", flush=True)
+            return
+        runner = install_fast_runner(module, mode_label=mode_label)
+        if runner is None:
+            print(f"[difflet flux candidate] load mode={mode_label} opt=False", flush=True)
+            return
+        print(
+            f"[difflet flux candidate] load mode={mode_label} opt=True "
+            f"fused_qk_rope={runner.use_fused_qk_rope} fused_adaln={runner.use_triton_adaln} "
+            f"double_fused_adaln={runner.use_double_fused_adaln} "
+            f"fused_gelu={runner.use_fused_gelu} mod_table={runner.use_mod_table} "
+            f"cudagraph={runner.use_cudagraph}",
+            flush=True,
+        )
 
     def repeated_blocks(self, module: torch.nn.Module) -> list[torch.nn.ModuleList]:
+        from difflet.backends.cuda.flux.fused_ops import opt_enabled
+
+        # The fused runner already owns the 57-block body; skip redundant per-block Inductor compile.
+        if opt_enabled() and getattr(module, "_fast_runner", None) is not None:
+            return []
         # One static shape per process, so the compile is static (dynamic=False).
         return [module.transformer_blocks, module.single_transformer_blocks]
 
