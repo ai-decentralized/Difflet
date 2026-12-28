@@ -24,6 +24,7 @@ from pathlib import Path
 
 import torch
 
+from difflet.backends.cuda.minimax_h3._fast_load import H3_OPT_HITS, h3_opt_enabled
 from difflet.backends.cuda.minimax_h3.audio_vae import decode_audio, load_audio_decoder
 from difflet.backends.cuda.minimax_h3.denoise import denoise
 from difflet.backends.cuda.minimax_h3.spec import SPEC
@@ -188,9 +189,35 @@ class CudaMiniMaxH3Application(GpuApplication):
             text_token_tags=text_tags,
             keyframe_rows=keyframe_rows,
         )
-        video = decode_video(self.video_decoder, latents.video_latents).cpu()
+        video_t = decode_video(self.video_decoder, latents.video_latents)
+        if h3_opt_enabled("DIFFLET_H3_FAST_D2H") and video_t.is_cuda:
+            pins = getattr(self, "_h3_video_cpu_pins", None)
+            if pins is None or pins[0].shape != video_t.shape or pins[0].dtype != video_t.dtype:
+                pins = [
+                    torch.empty(video_t.shape, dtype=video_t.dtype, pin_memory=True),
+                    torch.empty(video_t.shape, dtype=video_t.dtype, pin_memory=True),
+                ]
+                self._h3_video_cpu_pins = pins
+                self._h3_video_pin_idx = 0
+            idx = self._h3_video_pin_idx
+            self._h3_video_pin_idx = idx ^ 1
+            video = pins[idx]
+            video.copy_(video_t, non_blocking=False)
+        else:
+            video = video_t.cpu()
         audio = decode_audio(self.audio_decoder, latents.audio_latents).cpu()
         sample_rate = int(self.audio_decoder.config.sampling_rate)
+        if h3_opt_enabled():
+            print(
+                "[difflet minimax_h3 candidate] runtime_hit "
+                f"fast_load={H3_OPT_HITS['fast_load'] > 0} "
+                f"precompute={h3_opt_enabled('DIFFLET_H3_PRECOMPUTE')} "
+                f"fused_res_norm={h3_opt_enabled('DIFFLET_H3_FUSED_RES_NORM')} "
+                f"fp8_gemm={h3_opt_enabled('DIFFLET_H3_FP8_GEMM')} "
+                f"fast_vae={h3_opt_enabled('DIFFLET_H3_FAST_VAE')} "
+                f"fast_d2h={h3_opt_enabled('DIFFLET_H3_FAST_D2H')}",
+                flush=True,
+            )
         return MiniMaxH3Output(video=video, audio=audio, sample_rate=sample_rate)
 
 

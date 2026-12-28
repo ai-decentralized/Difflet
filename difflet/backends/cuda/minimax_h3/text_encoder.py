@@ -19,8 +19,8 @@ import copy
 
 import torch
 
-from difflet.backends._torch_megatron.checkpoint import load_checkpoint_into
 from difflet.backends._torch_megatron.weights import materialize_meta_
+from difflet.backends.cuda.minimax_h3._fast_load import fast_load_checkpoint_into
 
 _SELECTED_LAYER = 50
 
@@ -95,7 +95,7 @@ def load_text_encoder(
         _split_language_layers(encoder, tp_degree, tp_rank)
     # Allocate on the device, then stream one checkpoint tensor at a time.
     materialize_meta_(encoder, device=device, dtype=dtype)
-    load_checkpoint_into(
+    fast_load_checkpoint_into(
         encoder,
         model_dir,
         tp_size=1,
