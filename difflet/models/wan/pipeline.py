@@ -363,6 +363,9 @@ class WanOrchestrator:
         cfg_parallel = bool(
             getattr(_component_config(self.transformer), "cfg_parallel_enabled", False)
         )
+        # The stacked [uncond, cond] text, built once per request and dtype: the same tensor
+        # every step, which a component may key per-request work on.
+        stacked_embeds: dict[torch.dtype, torch.Tensor] = {}
         if cfg_parallel:
             teacache_on = (self._teacache_controller is not None
                            and not self._teacache_controller.needs_signal())
@@ -429,15 +432,20 @@ class WanOrchestrator:
 
             if should_skip:
                 noise_pred = ctrl.skip_noise_pred(mod_input=mod_input)
-            elif cfg_parallel:
-                # Stack [uncond, cond] into batch=2; the transformer scatters one
-                # branch to each DP rank and gathers the result back to batch=2.
+            # A component with ``batched_cfg`` (the CUDA DiT on one GPU) takes a guided step's
+            # two branches as the stacked batch-2 call too: one forward per step, not two.
+            elif cfg_parallel or (scale > 1.0 and getattr(current_model, "batched_cfg", False)):
+                # Stack [uncond, cond] into batch=2: under CFG parallel the transformer
+                # scatters one branch to each DP rank and gathers the result back to batch=2;
+                # a batched_cfg component runs both on its own device.
                 if negative_prompt_embeds is None:
                     negative_prompt_embeds = self._negative_prompt_embeds(prompt_embeds)
                 batched_latents = torch.cat([latents, latents], dim=0).to(dtype=model_dtype)
-                batched_embeds = torch.cat(
-                    [negative_prompt_embeds, prompt_embeds], dim=0
-                ).to(dtype=model_dtype)
+                if model_dtype not in stacked_embeds:
+                    stacked_embeds[model_dtype] = torch.cat(
+                        [negative_prompt_embeds, prompt_embeds], dim=0
+                    ).to(dtype=model_dtype)
+                batched_embeds = stacked_embeds[model_dtype]
                 batched_timestep = _batch_timestep(timestep, 2, latents.device, timestep_dtype)
                 out = _first_tensor(
                     current_model(batched_latents, batched_timestep, batched_embeds)
