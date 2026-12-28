@@ -109,6 +109,9 @@ class CudaFluxApplication(GpuApplication):
             if module is not None:
                 module.to(self.device)
         self.pipe = FluxPipeline(**{**base.components, "transformer": self.adapter})
+        runner = getattr(self.transformer.module, "_fast_runner", None) if self.transformer.module is not None else None
+        if runner is not None:
+            runner.bind_scheduler(self.pipe.scheduler)
 
     # ------------------------------------------------------------- DiT API
 
