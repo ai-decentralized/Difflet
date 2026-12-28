@@ -156,6 +156,7 @@ class CudaLtx2TransformerModule(nn.Module):
         from diffusers.models.transformers.transformer_ltx2 import LTX2VideoTransformer3DModel
 
         self.config = config
+        self.fast_runner = None  # set at load for the official profile (``fused_ops.py``)
         self.cfg_group = None
         if config.cfg_parallel_enabled:
             # The component initialised the cfg=2 mesh before building this module.
@@ -252,6 +253,8 @@ class CudaLtx2TransformerModule(nn.Module):
         A batch of 1 (a request without guidance) has no pair to split: every rank runs it
         whole, so the result is one GPU's.
         """
+        if self.fast_runner is not None and self.fast_runner.accepts(kwargs):
+            return self.fast_runner(kwargs)
         if self.cfg_group is None or kwargs["hidden_states"].shape[0] == 1:
             return self.transformer(**kwargs)
         for name in _CFG_BATCHED:
