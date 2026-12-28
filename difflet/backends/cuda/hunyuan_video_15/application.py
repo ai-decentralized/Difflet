@@ -99,6 +99,8 @@ class CudaHunyuanVideo15Application(GpuApplication):
     def load_companions(self):
         from diffusers import HunyuanVideo15Pipeline
 
+        from difflet.backends.cuda.hunyuan_video_15.vae import fuse_decoder
+
         base = HunyuanVideo15Pipeline.from_pretrained(
             self.model_path,
             transformer=None,
@@ -108,6 +110,9 @@ class CudaHunyuanVideo15Application(GpuApplication):
         # Diffusers' native overlapping spatial tiles (256 px, 25% overlap) keep the decode
         # within one GPU at 121 frames.
         base.vae.enable_tiling()
+        # The decoder's RMS norms (and the SiLU after them) as one Triton pass each, with
+        # Diffusers' rounding points, and its causal attention mask built in one pass.
+        fuse_decoder(base.vae)
         for name in ("text_encoder", "text_encoder_2", "vae"):
             getattr(base, name).to(self.device).requires_grad_(False).eval()
         self.pipe = HunyuanVideo15Pipeline(**{**base.components, "transformer": self.adapter})

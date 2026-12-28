@@ -137,6 +137,8 @@ def test_application_load_wires_policy_for_direct_pipe_and_generate(monkeypatch)
             return SimpleNamespace(frames=torch.zeros(1))
 
     monkeypatch.setattr(diffusers, "HunyuanVideo15Pipeline", Pipe)
+    # The stand-in VAE has no decoder to fuse.
+    monkeypatch.setattr("difflet.backends.cuda.hunyuan_video_15.vae.fuse_decoder", lambda vae: 0)
     app = object.__new__(CudaHunyuanVideo15Application)
     app.model_path = "unused"
     app.dtype = torch.float32

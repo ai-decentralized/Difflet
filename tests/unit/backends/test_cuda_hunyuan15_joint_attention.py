@@ -238,22 +238,39 @@ def test_joint_path_needs_packed_projections_and_one_sample(monkeypatch):
     assert calls == []
 
 
+@pytest.mark.parametrize("mesh", [(1, 1), (2, 1), (1, 2)])
 @pytest.mark.parametrize("torch_compile", [False, True])
 @pytest.mark.parametrize("supported", [False, True])
-def test_load_packs_only_eager_blocks_on_a_supported_device(monkeypatch, torch_compile, supported):
-    # The load-time swap hook runs on the device, before compile (GpuComponent). Compiled
-    # blocks keep the prefix path: a trimmed context would recompile per prompt length.
+def test_load_packs_and_fuses_by_mode_and_mesh(monkeypatch, torch_compile, supported, mesh):
+    # The load-time swap hook runs on the device, before compile (GpuComponent). On one
+    # device the blocks are packed and fused in both modes, compiled ones with a dynamic
+    # context length; eager CP blocks fuse around their own attention; eager TP blocks are
+    # packed only; compiled TP or CP blocks keep the prefix path, one static graph.
+    from difflet.backends.cuda.hunyuan_video_15 import fused_block
     from difflet.backends.cuda.hunyuan_video_15.transformer import (
         CudaHunyuanVideo15TransformerApplication,
     )
+    from difflet.pipeline.parallel_mesh import MeshSpec
 
+    tp, cp = mesh
     _, candidate = _pair()
     monkeypatch.setattr(modeling, "joint_attention_supported", lambda weight, d: supported)
     app = CudaHunyuanVideo15TransformerApplication.__new__(CudaHunyuanVideo15TransformerApplication)
     app.torch_compile = torch_compile
+    app.config = MeshSpec(tp=tp, cp=cp)
     app.apply_load_time_swaps(candidate)
+    one_device = tp == 1 and cp == 1
     packed = hasattr(candidate.transformer_blocks[0].attn, "_packed_qkv_weight")
-    assert packed == (supported and not torch_compile)
+    fused = [
+        getattr(b.forward, "__func__", None) is fused_block.fused_block_forward
+        for b in candidate.transformer_blocks
+    ]
+    assert packed == (supported and (one_device or not torch_compile))
+    fused_cp = supported and cp > 1 and not torch_compile
+    assert fused == [supported and one_device or fused_cp] * len(fused)
+    joint = [getattr(b, "_fused_joint_attention", None) for b in candidate.transformer_blocks]
+    assert joint == [True if supported and one_device else False if fused_cp else None] * len(joint)
+    assert candidate.dynamic_context == (supported and one_device and torch_compile)
 
 
 def _f32(value):

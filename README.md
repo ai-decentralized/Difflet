@@ -165,8 +165,8 @@ TeaCache (adaptive), TAEF1, and `--host-vae` are refused on GPUs for these model
    HunyuanVideo 1.5 path. Classifier-free guidance runs both branches in sequence on one GPU,
    or one per GPU with `--cfg-parallel`: on two RTX PRO 6000 a 480×848×121 video finishes
    1.94× faster.
-   On one RTX PRO 6000, eager and compiled output meet a relative accuracy bar against
-   vLLM-Omni and warm latency is within 10% of it; see the
+   On one RTX PRO 6000 a 480×848×121 video takes 382 s in eager mode and 380 s compiled,
+   0.92× and 0.96× vLLM-Omni 0.34's time; see the
    [HunyuanVideo 1.5 CUDA guide](docs/verification/hunyuanvideo15-cuda.md).
 10. Single-GPU BF16 text-to-video and first-frame image-to-video (`--first-frame`, a
    `first_frame` upload) with a stereo audio track, for `MiniMaxAI/MiniMax-H3`; on one GPU every
