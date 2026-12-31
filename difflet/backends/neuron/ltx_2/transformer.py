@@ -56,10 +56,8 @@ import torch
 
 from difflet.backends.neuron.core.application_base import TorchNeuronApplicationBase
 from difflet.backends.neuron.core.config_checks import (
-    check_flag_matches,
-    check_tp_matches,
+    check_against_parallel,
     require_bf16_on_device,
-    resolve_cp_degree,
     truncated_block_prefixes,
 )
 from difflet.backends.neuron.ltx_2.config import NeuronLtx2Config
@@ -398,20 +396,19 @@ class NeuronLtx2TransformerApplication(TorchNeuronApplicationBase):
                     "--quant mxfp8 quantizes the row-parallel layers per rank K range; unset "
                     "DIFFLET_LTX2_TP_REPLICATE_ATTN / _MLP"
                 )
-        name = "NeuronLtx2Config"
-        check_tp_matches(name, config, self.parallel)
-        check_flag_matches(name, config, self.parallel, "cfg_parallel_enabled")
+        # Refused before the shared check: the composed application's config carries no
+        # sp_enabled, so an SP launch would read there as a flag mismatch.
         dp = int(getattr(self.parallel, "dp_degree", 1) or 1)
         if dp > 1:
             raise NotImplementedError(
                 "the LTX-2 DiT on the neuron backend runs tensor, CFG and context parallelism; "
                 f"got dp_degree={dp} (data parallelism runs as separate replicas)"
             )
-        config = resolve_cp_degree(name, config, self.parallel)
         if bool(getattr(self.parallel, "sp_enabled", False)):
             raise NotImplementedError(
                 "the LTX-2 DiT on the neuron backend has no sequence parallelism (sp_enabled)"
             )
+        config = check_against_parallel("NeuronLtx2Config", config, self.parallel)
         config.validate()
         require_bf16_on_device("LTX-2", self.device.type, self.dtype)
         self.config = config

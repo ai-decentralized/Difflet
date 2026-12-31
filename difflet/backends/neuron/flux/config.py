@@ -18,7 +18,12 @@ from types import SimpleNamespace
 
 import torch
 
-from difflet.pipeline.parallel_config import CP_MODES
+from difflet.backends.neuron.core.config_checks import (
+    check_cp_mode,
+    check_heads_divide_tp,
+    check_ulysses_heads,
+    exclusive_modes,
+)
 
 
 @dataclass
@@ -91,8 +96,7 @@ class NeuronFluxConfig:
             if value <= 0 or value % multiple:
                 raise ValueError(f"Flux {name}={value} must be a positive multiple of {multiple}")
         heads, tp = int(self.num_attention_heads), int(self.tp_degree)
-        if heads % tp:
-            raise ValueError(f"Flux has {heads} attention heads, which does not divide tp={tp}")
+        check_heads_divide_tp("Flux", heads, tp)
         if int(self.dp_degree) > 1:
             raise NotImplementedError(f"dp_degree={self.dp_degree}: data parallelism runs "
                                       "replicas of a dp_degree=1 config")
@@ -101,9 +105,9 @@ class NeuronFluxConfig:
                 "FLUX.1-dev is guidance-distilled (one forward per step, guidance as an input); "
                 "CFG parallelism needs two-pass classifier-free guidance and does not apply")
         if self.sp_enabled and self.context_parallel_enabled:
-            raise ValueError("sp_enabled and context_parallel_enabled are mutually exclusive")
-        if self.cp_mode not in CP_MODES:
-            raise ValueError(f"cp_mode must be one of {CP_MODES}, got {self.cp_mode!r}")
+            raise exclusive_modes("Flux", "sp_enabled", "context_parallel_enabled",
+                                  "both shard the sequence dimension")
+        check_cp_mode(self.cp_mode)
         cp = None if self.cp_degree is None else int(self.cp_degree)
         if self.context_parallel_enabled and cp is not None and cp > 1:
             # Flux shards both streams along the CP group (each rank holds [text || image]).
@@ -111,9 +115,8 @@ class NeuronFluxConfig:
                                  ("text_seq_len", int(self.text_seq_len))):
                 if length % cp:
                     raise ValueError(f"Flux {name}={length} is not divisible by cp_degree={cp}")
-            if self.cp_mode == "ulysses" and (heads // tp) % cp:
-                raise ValueError(f"cp_mode='ulysses' needs num_attention_heads={heads} divisible "
-                                 f"by tp_degree * cp_degree = {tp * cp}")
+            if self.cp_mode == "ulysses":
+                check_ulysses_heads(heads, tp, cp)
 
     @classmethod
     def from_pretrained(cls, transformer_path, **overrides) -> "NeuronFluxConfig":

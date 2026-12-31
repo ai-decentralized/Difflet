@@ -35,23 +35,19 @@ is unsupported there and the application raises for it.
 
 from __future__ import annotations
 
-import os
-
 import torch
 import torch.nn as nn
 
-from neuronx_distributed.trace.model_builder import BaseModelInstance
-from difflet.backends.trainium.core.application_base import NeuronApplicationBase
-from difflet.backends.trainium.core.model_wrapper import ModelWrapper
+from difflet.backends.trainium.core.teacache_probe import (
+    FusedProbeLifecycle,
+    FusedProbeWrapper,
+    _ProbeModelInstance,
+)
 from difflet.backends.trainium.hunyuan_video.backbone15 import (
     HunyuanVideo15BackboneInferenceConfig,
     NeuronHunyuanVideo15BackboneApplication,
     _HunyuanVideo15TraceModule,
 )
-
-#: Tensors the probe adds on top of the backbone trace module; aliased in place,
-#: so NEFF state rather than checkpoint weights.
-PROBE_STATE_TENSORS: frozenset[str] = frozenset({"prev_mod"})
 
 
 class HunyuanVideo15TeacacheProbeFusedModel(_HunyuanVideo15TraceModule):
@@ -100,15 +96,6 @@ class HunyuanVideo15TeacacheProbeFusedModel(_HunyuanVideo15TraceModule):
         return rel_l1, mod_input
 
 
-class _HV15FusedProbeModelInstance(BaseModelInstance):
-    def __init__(self, module_builder):
-        super().__init__(module_builder, input_output_aliases={})
-
-    def get(self, bucket_rank, **kwargs):
-        # out 0 = rel_l1 (kept); out 1 = mod_input aliased to prev_mod (in-place).
-        return self.module, {self.module.prev_mod: 1}
-
-
 def _probe_seq_len(config) -> int:
     return (
         (int(config.latent_frames) // int(config.patch_size_t))
@@ -117,13 +104,7 @@ def _probe_seq_len(config) -> int:
     )
 
 
-class ModelWrapperHunyuanVideo15TeacacheProbeFused(ModelWrapper):
-    def __init__(self, config, model_cls, tag="", compiler_args=None,
-                 priority_model_idx=None, model_init_kwargs=None):
-        super().__init__(config, model_cls, tag, compiler_args,
-                         priority_model_idx, model_init_kwargs or {})
-        self.bucket_config = None
-
+class ModelWrapperHunyuanVideo15TeacacheProbeFused(FusedProbeWrapper):
     def input_generator(self):
         bs = int(getattr(self.config.neuron_config, "batch_size", 1))
         dtype = self.config.neuron_config.torch_dtype
@@ -157,7 +138,7 @@ class ModelWrapperHunyuanVideo15TeacacheProbeFused(ModelWrapper):
             )
             return m.to(dtype=dtype).eval()
 
-        return _HV15FusedProbeModelInstance(module_builder=_create)
+        return _ProbeModelInstance(module_builder=_create)
 
     def forward(self, hidden_states, timestep, timestep_r):
         if self.model is None:
@@ -168,50 +149,21 @@ class ModelWrapperHunyuanVideo15TeacacheProbeFused(ModelWrapper):
         )
 
 
-class NeuronHunyuanVideo15TeacacheProbeFusedApplication(NeuronApplicationBase):
+class NeuronHunyuanVideo15TeacacheProbeFusedApplication(FusedProbeLifecycle):
     """HV-1.5 fused-A probe app (monolithic only)."""
 
     _model_cls = HunyuanVideo15TeacacheProbeFusedModel
-    state_tensor_names = PROBE_STATE_TENSORS
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.model_wrapper = ModelWrapperHunyuanVideo15TeacacheProbeFused
-        self.model = self.model_wrapper(
-            config=self.config,
-            model_cls=self._model_cls,
-            tag=self._model_cls.__name__,
-            compiler_args=self.get_compiler_args(),
-            priority_model_idx=0,
-        )
-        self.models.append(self.model)
-        self.dtype = self.config.neuron_config.torch_dtype
-        self.teacache_probe_fused = True
+    wrapper_cls = ModelWrapperHunyuanVideo15TeacacheProbeFused
 
     @classmethod
     def get_config_cls(cls):
         return HunyuanVideo15BackboneInferenceConfig
-
-    def forward(self, *model_inputs, **kwargs):
-        return self.models[0](*model_inputs, **kwargs)
-
-    def get_compiler_args(self) -> str:
-        os.environ["LOCAL_WORLD_SIZE"] = str(self.config.neuron_config.world_size)
-        return "--model-type=transformer -O1 --auto-cast=none"
 
     # Same weights under the same names (transformer.*) => the backbone's
     # converter object. prev_mod is never expected from the checkpoint.
     convert_hf_to_neuron_state_dict = staticmethod(
         NeuronHunyuanVideo15BackboneApplication.convert_hf_to_neuron_state_dict
     )
-
-    @staticmethod
-    def update_state_dict_for_tied_weights(state_dict):
-        pass
-
-    def teacache_delta(self, hidden_states, timestep, timestep_r):
-        out = self.models[0](hidden_states, timestep, timestep_r)
-        return out[0] if isinstance(out, (tuple, list)) else out
 
     def reset_state(self) -> None:
         """Zero the on-device ``prev_mod`` on every local rank (start of a request).
@@ -225,7 +177,7 @@ class NeuronHunyuanVideo15TeacacheProbeFusedApplication(NeuronApplicationBase):
         if self.traced_model is None:
             return
         for states in self.traced_model.nxd_model.state:
-            for key in PROBE_STATE_TENSORS:
+            for key in self.state_tensor_names:
                 if key in states:
                     buf = states[key]
                     buf.copy_(torch.zeros(buf.shape, dtype=buf.dtype))

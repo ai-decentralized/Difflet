@@ -42,10 +42,8 @@ import torch
 
 from difflet.backends.neuron.core.application_base import TorchNeuronApplicationBase
 from difflet.backends.neuron.core.config_checks import (
-    check_flag_matches,
-    check_tp_matches,
+    check_against_parallel,
     require_bf16_on_device,
-    resolve_cp_degree,
     truncated_block_prefixes,
 )
 from difflet.backends.neuron.qwen_image.config import NeuronQwenImageConfig
@@ -196,14 +194,7 @@ class NeuronQwenImageTransformerApplication(TorchNeuronApplicationBase):
             device=device,
             **kwargs,
         )
-        name = "NeuronQwenImageConfig"
-        check_tp_matches(name, config, self.parallel)
-        check_flag_matches(name, config, self.parallel, "cfg_parallel_enabled")
-        # The mesh carries no SP flag (MeshSpec drops it), so the module is the only place SP
-        # takes effect: a config without it would build the dense model under an SP launch,
-        # and one with it would shard where the caller asked for none.
-        check_flag_matches(name, config, self.parallel, "sp_enabled")
-        config = resolve_cp_degree(name, config, self.parallel)
+        config = check_against_parallel("NeuronQwenImageConfig", config, self.parallel)
         config.validate()
         require_bf16_on_device("Qwen-Image", self.device.type, self.dtype)
         self.config = config

@@ -21,9 +21,8 @@ import torch
 
 from difflet.backends.neuron.core.application_base import TorchNeuronApplicationBase
 from difflet.backends.neuron.core.config_checks import (
-    check_tp_matches,
+    check_against_parallel,
     require_bf16_on_device,
-    resolve_cp_degree,
     truncated_block_prefixes,
 )
 from difflet.backends.neuron.ops_impl.fp8_linear import _FP8LinearBase
@@ -48,9 +47,9 @@ def checkpoint_key(name: str) -> str:
 class NeuronWanTransformerApplication(TorchNeuronApplicationBase):
     """One Wan DiT expert, sharded across the TP group, at the config's static shape.
 
-    ``model_path`` is the expert's directory (``<model>/transformer``); ``config.tp_degree``
-    must equal ``parallel.tp_degree`` (the module is sized by the config, the mesh by
-    ``parallel``). On the neuron device the dtype must be ``torch.bfloat16`` (decision D42:
+    ``model_path`` is the expert's directory (``<model>/transformer``); ``config.tp_degree``,
+    ``sp_enabled`` and ``cfg_parallel_enabled`` must equal the parallel config's (the config
+    sizes the module). On the neuron device the dtype must be ``torch.bfloat16`` (decision D42:
     Wan passes ``reduce_dtype=dtype`` to its TP linears and the neuron layers ignore it,
     all-reducing in the activation dtype; that matches NxD for the bf16 runs the ruling was
     made for, and this check stops any other dtype from reaching the device unexamined).
@@ -99,10 +98,7 @@ class NeuronWanTransformerApplication(TorchNeuronApplicationBase):
             device=device,
             **kwargs,
         )
-        check_tp_matches("NeuronWanConfig", config, self.parallel)
-        # As for Qwen-Image: the config sizes the module and the parallel config the mesh, and
-        # WanTransformer3DModel calls init_parallel_mesh(config) again under CP/CFG.
-        config = resolve_cp_degree("NeuronWanConfig", config, self.parallel)
+        config = check_against_parallel("NeuronWanConfig", config, self.parallel)
         config.validate()
         require_bf16_on_device("Wan", self.device.type, self.dtype)
         self.config = config

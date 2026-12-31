@@ -218,6 +218,7 @@ class TorchNeuronFluxApplication:
             cp_degree=int(getattr(parallel, "cp_degree", 1) or 1),
             context_parallel_enabled=int(getattr(parallel, "cp_degree", 1) or 1) > 1,
             cp_mode=getattr(parallel, "cp_mode", "gather_kv") or "gather_kv",
+            cfg_parallel_enabled=bool(getattr(parallel, "cfg_parallel_enabled", False)),
             sp_enabled=bool(getattr(parallel, "sp_enabled", False)))
         self.quant, dit_path = self._resolve_quant(opts, self._path("transformer"))
         dit = NeuronFluxTransformerApplication(model_path=dit_path, config=config,

@@ -58,6 +58,22 @@ def test_config_rejects_what_flux_does_not_support():
     NeuronFluxConfig().validate()
 
 
+def test_application_refuses_a_disagreeing_parallel_config(tiny):
+    from difflet.pipeline.parallel_config import DiffletParallelConfig
+
+    def make(parallel, **config):
+        return NeuronFluxTransformerApplication(
+            model_path=tiny, config=NeuronFluxConfig.from_pretrained(tiny, **TINY_SHAPE, **config),
+            parallel=parallel, dtype=torch.float32, device="cpu")
+
+    with pytest.raises(ValueError, match="tp_degree=2 but the parallel config has tp_degree=1"):
+        make(DiffletParallelConfig(), tp_degree=2)
+    with pytest.raises(ValueError, match="sp_enabled=False but .* sp_enabled=True"):
+        make(DiffletParallelConfig(tp_degree=2, sp_enabled=True), tp_degree=2)
+    with pytest.raises(ValueError, match="context_parallel_enabled=False but .* cp_degree=2"):
+        make(DiffletParallelConfig(tp_degree=2, cp_degree=2), tp_degree=2)
+
+
 def test_nxd_explicit_tp_group_api():
     # Flux's single-stream blocks all-reduce with process_group=layer.tensor_parallel_group.
     from difflet.backends.neuron.ops_impl.linear import ColumnParallelLinear, RowParallelLinear

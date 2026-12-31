@@ -25,23 +25,19 @@ see ``NeuronQwenImageTeacacheProbeFusedApplication.state_tensor_names``.
 
 from __future__ import annotations
 
-import os
-
 import torch
 import torch.nn as nn
 
-from neuronx_distributed.trace.model_builder import BaseModelInstance
-from difflet.backends.trainium.core.application_base import NeuronApplicationBase
-from difflet.backends.trainium.core.model_wrapper import ModelWrapper
+from difflet.backends.trainium.core.teacache_probe import (
+    FusedProbeLifecycle,
+    FusedProbeWrapper,
+    _ProbeModelInstance,
+)
 from difflet.backends.trainium.qwen_image.transformer import (
     NeuronQwenImageTransformerApplication,
     QwenImageTransformerInferenceConfig,
     _QwenImageTransformerTraceModule,
 )
-
-#: Tensors the probe adds on top of the backbone trace module; aliased in place,
-#: so NEFF state rather than checkpoint weights.
-PROBE_STATE_TENSORS: frozenset[str] = frozenset({"prev_mod"})
 
 
 class QwenImageTeacacheProbeFusedModel(_QwenImageTransformerTraceModule):
@@ -82,26 +78,11 @@ class QwenImageTeacacheProbeFusedModel(_QwenImageTransformerTraceModule):
         return rel_l1, mod_input
 
 
-class _QwenFusedProbeModelInstance(BaseModelInstance):
-    def __init__(self, module_builder):
-        super().__init__(module_builder, input_output_aliases={})
-
-    def get(self, bucket_rank, **kwargs):
-        # out 0 = delta (kept); out 1 = mod_input aliased to prev_mod (in-place).
-        return self.module, {self.module.prev_mod: 1}
-
-
 def _seq_len(config) -> int:
     return int(config.packed_height) * int(config.packed_width)
 
 
-class ModelWrapperQwenImageTeacacheProbeFused(ModelWrapper):
-    def __init__(self, config, model_cls, tag="", compiler_args=None,
-                 priority_model_idx=None, model_init_kwargs=None):
-        super().__init__(config, model_cls, tag, compiler_args,
-                         priority_model_idx, model_init_kwargs or {})
-        self.bucket_config = None
-
+class ModelWrapperQwenImageTeacacheProbeFused(FusedProbeWrapper):
     def input_generator(self):
         bs = int(getattr(self.config.neuron_config, "batch_size", 1))
         dtype = self.config.neuron_config.torch_dtype
@@ -130,7 +111,7 @@ class ModelWrapperQwenImageTeacacheProbeFused(ModelWrapper):
             )
             return m.to(dtype=dtype).eval()
 
-        return _QwenFusedProbeModelInstance(module_builder=_create)
+        return _ProbeModelInstance(module_builder=_create)
 
     def forward(self, hidden_states, timestep, encoder_hidden_states,
                 encoder_hidden_states_mask, guidance):
@@ -142,50 +123,18 @@ class ModelWrapperQwenImageTeacacheProbeFused(ModelWrapper):
         )
 
 
-class NeuronQwenImageTeacacheProbeFusedApplication(NeuronApplicationBase):
+class NeuronQwenImageTeacacheProbeFusedApplication(FusedProbeLifecycle):
     """Qwen-Image fused-A probe app."""
 
     _model_cls = QwenImageTeacacheProbeFusedModel
-    state_tensor_names = PROBE_STATE_TENSORS
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.model_wrapper = ModelWrapperQwenImageTeacacheProbeFused
-        self.model = self.model_wrapper(
-            config=self.config,
-            model_cls=self._model_cls,
-            tag=self._model_cls.__name__,
-            compiler_args=self.get_compiler_args(),
-            priority_model_idx=0,
-        )
-        self.models.append(self.model)
-        self.dtype = self.config.neuron_config.torch_dtype
+    wrapper_cls = ModelWrapperQwenImageTeacacheProbeFused
 
     @classmethod
     def get_config_cls(cls):
         return QwenImageTransformerInferenceConfig
-
-    def forward(self, *model_inputs, **kwargs):
-        return self.models[0](*model_inputs, **kwargs)
-
-    def get_compiler_args(self) -> str:
-        os.environ["LOCAL_WORLD_SIZE"] = str(self.config.neuron_config.world_size)
-        return "--model-type=transformer -O1 --auto-cast=none"
 
     # Same weights under the same names => the backbone's converter object
     # (transformer.* prefix + the CP-only global_rank.rank marker).
     convert_hf_to_neuron_state_dict = staticmethod(
         NeuronQwenImageTransformerApplication.convert_hf_to_neuron_state_dict
     )
-
-    @staticmethod
-    def update_state_dict_for_tied_weights(state_dict):
-        pass
-
-    def teacache_delta(self, hidden_states, timestep, encoder_hidden_states,
-                       encoder_hidden_states_mask, guidance):
-        out = self.models[0](
-            hidden_states, timestep, encoder_hidden_states,
-            encoder_hidden_states_mask, guidance,
-        )
-        return out[0] if isinstance(out, (tuple, list)) else out

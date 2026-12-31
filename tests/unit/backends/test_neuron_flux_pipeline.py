@@ -54,6 +54,16 @@ def test_unknown_options_are_rejected(root):
                                    bogus=1)
 
 
+def test_cfg_parallel_is_refused_as_guidance_distilled(root):
+    # The launch's flag reaches the DiT config, so its own refusal speaks, not a flag mismatch.
+    a = TorchNeuronFluxApplication(model_path=root, dtype=torch.float32, device="cpu",
+                                   parallel=DiffletParallelConfig(cfg_parallel_enabled=True),
+                                   shape={"height": PIPE_HW, "width": PIPE_HW},
+                                   exec_mode="eager", text_seq_len=8, decode_vae=False)
+    with pytest.raises(NotImplementedError, match="guidance-distilled"):
+        a.load()
+
+
 def test_without_the_vae_the_application_returns_diffusers_latents(root):
     a = TorchNeuronFluxApplication(model_path=root, parallel=DiffletParallelConfig(tp_degree=1),
                                    dtype=torch.float32, shape={"height": PIPE_HW, "width": PIPE_HW},
