@@ -91,7 +91,7 @@ Probe-free TeaCache (`--teacache-cadence` / `--teacache-online-delta`) works in 
 | [hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v](https://huggingface.co/hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v) | Text-to-video | 480×848×121 | 3-stage (encode → transformer → vae); true CFG (6.0), default `--tp-degree 2 --cfg-parallel`; on Trainium the VAE decodes on the host ¹⁶ |
 | [Lightricks/LTX-2](https://huggingface.co/Lightricks/LTX-2) | Text-to-video | 512×768×121 | Single-process; TP only; exports `.mp4` |
 | [MiniMaxAI/MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) | Text-to-video with audio | 768×1344×124 ⚠️ ¹³ | Verified at **256×448×124**; TP4; 4-stage CLI (text → generate → video_vae → audio_vae); `.mp4` with stereo audio |
-| [inclusionAI/LLaDA2.0-mini](https://huggingface.co/inclusionAI/LLaDA2.0-mini) | Text (block-diffusion LM) | 8 requests × 2048 tokens | Native Trainium2 backend, TP4; Python API only ([docs](docs/llada2.md)) |
+| [inclusionAI/LLaDA2.0-mini](https://huggingface.co/inclusionAI/LLaDA2.0-mini) | Text (block-diffusion LM) | 8 requests × 2048 tokens | Native Trainium2 backend, TP4; Python API and `difflet serve-text` ([docs](docs/llada2.md)) |
 
 ## Feature support
 
@@ -735,6 +735,7 @@ paths, and stage core counts are in [docs/cli-staged-commands.md](docs/cli-stage
 | `difflet compile` | AOT-compile the model and cache it on disk |
 | `difflet generate` | Run inference against a prior `compile` |
 | `difflet serve` | Start the OpenAI-compatible image and video server |
+| `difflet serve-text` | Start the OpenAI-compatible chat server for text models ([docs](docs/llada2.md#serve)) |
 | `difflet gateway` | Start several `difflet serve` backends and one endpoint routing by model ([docs](docs/serving/gateway.md)) |
 | `difflet plan` | Rank the parallel configurations this host and model allow |
 | `difflet cache ls` | List compiled artifacts with their shapes, TP, and dtype |

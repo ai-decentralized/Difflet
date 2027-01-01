@@ -62,6 +62,8 @@ NEUTRAL = [
     "difflet.models.llada2.scheduler",
     "difflet.models.llada2.application",
     "difflet.models.llada2.lockstep",
+    "difflet.serving.text.engine",
+    "difflet.serving.text.api",
     "difflet.ops.moe",
     "difflet.backends.cpu.ops_impl.moe",
     "difflet.models.flux.pipeline",

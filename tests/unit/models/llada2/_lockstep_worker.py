@@ -23,6 +23,7 @@ def main(rank: int, job_file: str) -> None:
     link = Lockstep(sizes["slots"], sizes["block"], torch.device("cpu"))
     if rank == 0:
         sched = BlockDiffusionScheduler(model, on_forward=link.send, **sizes)
+        link.ping()  # an idle server's keep-alive: the follower ignores it
         done, stats = sched.run([TextRequest(str(i), p, 24) for i, p in enumerate(job["prompts"])])
         link.stop()
         result = {

@@ -39,6 +39,25 @@ DIFFLET_BACKEND=neuron torchrun --nproc-per-node 4 generate.py
 | `moe_kernel` | per backend | `nki` (nkilib `moe_tkg`) on Trainium, `reference` (torch) elsewhere |
 | `attention` | `mask` | `mask` (masked SDPA) or `bounds` (bounded `attention_cte` kernel) |
 
+## Serve
+
+`difflet serve-text` keeps the model resident behind an OpenAI-compatible chat endpoint. Requests that
+arrive while others are running join at the next step:
+
+```bash
+torchrun --nproc-per-node 4 -m difflet.cli.main serve-text --backend neuron \
+  --model-id inclusionAI/LLaDA2.0-mini --slots 8 --tau 0.8 --port 8000
+
+curl localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages": [{"role": "user", "content": "What is 2 + 3?"}], "max_tokens": 256}'
+```
+
+- Routes: `POST /v1/chat/completions`, `GET /v1/models`, `/health`, `/ready`, `/stats`.
+- Streaming is not supported yet: `"stream": true` is refused, and the answer arrives when it is done.
+- Up to `--max-queued` requests (default 256) wait for a slot; more get `429`. A client that
+  disconnects frees its slot.
+- `--api-key` or `DIFFLET_API_KEY` protects the `/v1` routes, as in `difflet serve`.
+
 ## Batching
 
 Requests are batched per step. Every forward carries one block of each running request, whether that

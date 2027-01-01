@@ -18,7 +18,7 @@ import torch.distributed as dist
 
 from .scheduler import HOST, one_hot_write
 
-FORWARD, STOP = 1, 0
+FORWARD, STOP, PING = 1, 0, 2
 
 
 def run_forward(model, cache, ids, starts, s_max: int, topk: int):
@@ -35,7 +35,9 @@ def run_forward(model, cache, ids, starts, s_max: int, topk: int):
 
 
 class Lockstep:
-    """Rank 0 sends (FORWARD, ids, starts) or STOP; the other ranks receive and follow."""
+    """Rank 0 sends (FORWARD, ids, starts) or STOP; the other ranks receive and follow. PING does
+    nothing: an idle server sends it so the followers' pending receive never reaches the process
+    group's timeout."""
 
     def __init__(self, rows: int, block: int, device: torch.device, group=None):
         self.rows, self.block, self.group = rows, block, group
@@ -55,8 +57,13 @@ class Lockstep:
     def stop(self) -> None:
         self._bcast(torch.full((self.size,), STOP, dtype=torch.int64))
 
+    def ping(self) -> None:
+        self._bcast(torch.full((self.size,), PING, dtype=torch.int64))
+
     def recv(self):
         buf = self._bcast(torch.zeros(self.size, dtype=torch.int64))
+        while int(buf[0]) == PING:
+            buf = self._bcast(torch.zeros(self.size, dtype=torch.int64))
         if int(buf[0]) == STOP:
             return None
         n = self.rows * self.block

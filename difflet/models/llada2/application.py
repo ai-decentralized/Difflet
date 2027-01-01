@@ -204,6 +204,11 @@ class LLaDA2Application:
             raise RuntimeError("follow() is for ranks 1.. of a multi-rank launch")
         return follow(self.model, self.lockstep, self.s_max)
 
+    def keepalive(self) -> None:
+        """Rank 0, while no request runs: a no-op message, so the waiting followers do not time out."""
+        if self.rank == 0 and self.lockstep is not None:
+            self.lockstep.ping()
+
     def close(self) -> None:
         """Rank 0: release the followers (they return from follow())."""
         if self.rank == 0 and self.lockstep is not None:
