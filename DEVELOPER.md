@@ -126,6 +126,8 @@ Rules:
   `difflet/backends/cuda/ops_impl/`. `rocm/` is reserved. The Furiosa RNGD backend implements no op: its
   models are compiled in `furiosa-opt-engine`, and `difflet/backends/furiosa/` holds the serving
   flow that calls it.
+- `moe_experts` / `moe_prepare` (routed mixture-of-experts, used by LLaDA2) have a native Neuron
+  kernel; CPU and CUDA share a torch reference, and the other backends have none yet.
 - The Megatron-style parallel layers, the shard-at-load helpers and the safetensors loader are
   shared by the torch backends in `difflet/backends/_torch_megatron/`; TPU and CUDA each bind
   them to their own collectives (`build_parallel_layers(collectives)`).

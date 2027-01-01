@@ -17,6 +17,8 @@ _EXPORTS = {
     "joint_gather_kv_attention": ("attention", "joint_gather_kv_attention"),
     "ulysses_attention": ("attention", "ulysses_attention"),
     "joint_ulysses_attention": ("attention", "joint_ulysses_attention"),
+    "moe_experts": ("moe", "moe_experts"),
+    "moe_prepare": ("moe", "moe_prepare"),
     "apply_rotary_emb": ("embeddings", "apply_rotary_emb"),
     "apply_rotary_emb_fp32": ("embeddings", "apply_rotary_emb_fp32"),
     "ModuleMarkerStartWrapper": ("markers", "ModuleMarkerStartWrapper"),
