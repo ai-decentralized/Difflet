@@ -1678,6 +1678,11 @@ def main(argv: list[str] | None = None) -> None:
         from difflet.bench.cli import main as bench_main
 
         raise SystemExit(bench_main(raw[1:]))
+    if raw[:1] == ["serve-text"]:
+        # Text models have their own engine and flags; see difflet/cli/serve_text.py.
+        from difflet.cli.serve_text import main as serve_text_main
+
+        raise SystemExit(serve_text_main(raw[1:]))
 
     parser = _build_parser()
     args = parser.parse_args(argv)

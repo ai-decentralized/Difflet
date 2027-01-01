@@ -62,7 +62,7 @@ Three entry points share one engine:
 |---|---|---|---|---|---|
 | NVIDIA GPUs | `cuda` | ✅ Supported (subset) | FLUX.1-dev, Qwen-Image, Wan 2.1/2.2, HunyuanVideo 1.0/1.5, LTX-2, MiniMax-H3 | DP, CFG-parallel (Wan, LTX-2, HunyuanVideo 1.5), CP (Wan, HunyuanVideo 1.0/1.5, Qwen-Image), TP and SP (FLUX.1-dev, Qwen-Image, Wan, HunyuanVideo 1.0/1.5), TP (LTX-2, MiniMax-H3) | [GPU features](#nvidia-gpus) |
 | AWS Trainium2 (AOT) | `trainium` | ✅ Supported | All [supported models](#supported-models) | TP, CP, SP, CFG-parallel, DP | [Trainium features](#trainium) |
-| AWS Trainium2 / Trainium3 (native PyTorch) | `neuron` | ✅ Supported | FLUX.1-dev, Qwen-Image, Wan 2.1/2.2, HunyuanVideo 1.0/1.5, LTX-2 | TP, CP, SP, CFG-parallel, DP; FP8 (`--quant mxfp8`) on Trainium3 | [Native backend results](docs/verification/neuron-backend-results.md) |
+| AWS Trainium2 / Trainium3 (native PyTorch) | `neuron` | ✅ Supported | FLUX.1-dev, Qwen-Image, Wan 2.1/2.2, HunyuanVideo 1.0/1.5, LTX-2, LLaDA2.0-mini (text, Trainium2) | TP, CP, SP, CFG-parallel, DP; FP8 (`--quant mxfp8`) on Trainium3 | [Native backend results](docs/verification/neuron-backend-results.md) |
 | Cloud TPU | `tpu` | 🧪 Experimental | FLUX.1-dev, Qwen-Image, Wan, HunyuanVideo, LTX-2 (`difflet serve` and the benchmark runners) | TP | [v5e benchmarks](benchmark/v5e/RESULTS.md) |
 | Furiosa RNGD | `furiosa` | 🧪 Experimental | MiniMax-H3 text-to-video | TP, DP | [RNGD features](#furiosa-rngd) |
 | AMD ROCm | `rocm` | Planned | — | — | — |
@@ -91,6 +91,7 @@ Probe-free TeaCache (`--teacache-cadence` / `--teacache-online-delta`) works in 
 | [hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v](https://huggingface.co/hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v) | Text-to-video | 480×848×121 | 3-stage (encode → transformer → vae); true CFG (6.0), default `--tp-degree 2 --cfg-parallel`; on Trainium the VAE decodes on the host ¹⁶ |
 | [Lightricks/LTX-2](https://huggingface.co/Lightricks/LTX-2) | Text-to-video | 512×768×121 | Single-process; TP only; exports `.mp4` |
 | [MiniMaxAI/MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) | Text-to-video with audio | 768×1344×124 ⚠️ ¹³ | Verified at **256×448×124**; TP4; 4-stage CLI (text → generate → video_vae → audio_vae); `.mp4` with stereo audio |
+| [inclusionAI/LLaDA2.0-mini](https://huggingface.co/inclusionAI/LLaDA2.0-mini) | Text (block-diffusion LM) | 8 requests × 2048 tokens | Native Trainium2 backend, TP4; Python API and `difflet serve-text` ([docs](docs/llada2.md)) |
 
 ## Feature support
 
@@ -734,6 +735,7 @@ paths, and stage core counts are in [docs/cli-staged-commands.md](docs/cli-stage
 | `difflet compile` | AOT-compile the model and cache it on disk |
 | `difflet generate` | Run inference against a prior `compile` |
 | `difflet serve` | Start the OpenAI-compatible image and video server |
+| `difflet serve-text` | Start the OpenAI-compatible chat server for text models ([docs](docs/llada2.md#serve)) |
 | `difflet gateway` | Start several `difflet serve` backends and one endpoint routing by model ([docs](docs/serving/gateway.md)) |
 | `difflet plan` | Rank the parallel configurations this host and model allow |
 | `difflet cache ls` | List compiled artifacts with their shapes, TP, and dtype |
